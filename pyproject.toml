@@ -1,5 +1,5 @@
 [project]
-authors = [{name = "Johannes Gawron", email = "Johannes.Gawron@bsse.ethz.ch"}]
+authors = [{name = "Johannes Gawron Wegner", email = "Johannes.Gawron@bsse.ethz.ch"}]
 dependencies = []
 name = "INSCITE-py"
 requires-python = ">= 3.11"
@@ -9,27 +9,33 @@ version = "0.1.0"
 build-backend = "hatchling.build"
 requires = ["hatchling"]
 
-[dependency-groups]
-test = ["pytest", "pytest-cov"]
-
 [tool.pixi.workspace]
 channels = ["conda-forge"]
-platforms = ["linux-64"]
+platforms = ["linux-64", "osx-arm64", "osx-64"]
 
 [tool.pixi.pypi-dependencies]
 inscite_py = { path = ".", editable = true }
-
-[tool.pixi.tasks]
 
 [tool.pixi.dependencies]
 polars = ">=1.37.1,<2"
 matplotlib = ">=3.10.8,<4"
 jax = ">=0.7.2,<0.8"
 
+[tool.pixi.tasks]
+
+
+##################################
+### Specify other environments ###
+##################################
 [tool.pixi.environments]
 default = { solve-group = "default" }
 test = { features = ["test"], solve-group = "default" }
+docs = { features = ["docs"], solve-group = "default" }
 
+
+##################################
+#### Define test environment #####
+##################################
 [tool.pixi.feature.test.tasks]
 test = "pytest --cov-report=term-missing --cov=src"
 typecheck = "pyright src/"
@@ -38,3 +44,31 @@ typecheck-ci = "mypy src/"
 [tool.pixi.feature.test.dependencies]
 pyright = ">=1.1.408,<2"
 mypy = ">=1.19.1,<2"
+pytest = ">=9.1"
+pytest-cov = ">=7.1"
+
+##################################
+#### Define docs environment #####
+##################################
+[tool.pixi.feature.docs.tasks]
+docs = "quarto render notebooks/ && mv notebooks/_site docs/exploration"
+
+
+
+[tool.pixi.feature.docs.dependencies]
+quarto = ">=1.4"
+ipykernel = ">=6.0"    # Required for Quarto to find Python kernel
+jupyter = ">=1.0"
+pyyaml = ">=6.0"       # Required by Quarto's jupyter integration
+matplotlib = ">=3.7"
+seaborn = ">=0.12"
+
+# =============================================================================
+# B
+# =============================================================================
+##################################
+###### Build configuration #######
+##################################
+[tool.hatch.version]
+# Version from git tags (e.g., v0.1.0 -> 0.1.0)
+source = "vcs"
