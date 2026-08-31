@@ -1,10 +1,6 @@
 import matplotlib
 matplotlib.use('Agg')
 from inscite_py.model.plot_fish import (
-    get_cappseq_variants,
-    filter_scDNA_df_to_cappseq_variants,
-    filter_cappseq_tables_to_scDNA_variants,
-    convert_cappseq_data,
     create_independent_vaf_objective,
     setup_ctDNA_model,
     optimize_parameters,
@@ -14,13 +10,12 @@ from inscite_py.model.plot_fish import (
     plot_fitness_values,
     generate_fish_plot,
     plot_deviations_from_observed_vafs,
-    preprocessing,
     run_model,
     create_binomial_objective,
-    predict_clonal_fractions,
-    predict_clonal_fraction_timepoints
 )
-from inscite_py.model.get_A_matrix import get_allele_matrices
+from inscite_py.model.growth import predict_clonal_fractions, predict_clonal_fraction_timepoints
+from inscite_py.data.cappseq import convert_cappseq_data, load_mondrian_cappseq_data
+from inscite_py.data.scdna import get_allele_matrices
 
 import polars as pl
 from scipy.stats import binom
@@ -112,7 +107,7 @@ def test_binomial_objective(growth_rate_vector, expected_neg_log_likelihood):
     assert jnp.allclose(result, expected_neg_log_likelihood, atol=1e-6)
 
 def test_load_data(tmp_path):
-    from inscite_py.model.plot_fish import load_data
+    from inscite_py.data.cappseq import load_data
     
     # Create dummy files
     d = tmp_path / "cappseq_data"
@@ -173,43 +168,15 @@ def sample_cappseq_tables():
     })
     return {"P1": df1, "P2": df2}
 
-def test_get_cappseq_variants(sample_cappseq_tables):
-    variants = get_cappseq_variants(sample_cappseq_tables)
-    assert set(variants) == {"var1", "var2", "var3"}
-
-def test_filter_scDNA_df_to_cappseq_variants():
-    alt_df = pl.DataFrame({
-        "variant": ["var1", "var2", "var4"],
-        "clone1": [1, 2, 3]
-    })
-    count_df = pl.DataFrame({
-        "variant": ["var1", "var2", "var4"],
-        "clone1": [10, 20, 30]
-    })
-    cappseq_variants = ["var1", "var2"]
-    
-    res_alt, res_count = filter_scDNA_df_to_cappseq_variants(alt_df, count_df, cappseq_variants)
-    
-    assert res_alt.shape[0] == 2
-    assert set(res_alt["variant"].to_list()) == {"var1", "var2"}
-    assert res_count.shape[0] == 2
-    assert set(res_count["variant"].to_list()) == {"var1", "var2"}
-
-def test_filter_cappseq_tables_to_scDNA_variants(sample_cappseq_tables):
-    scDNA_variants = ["var2"]
-    filtered = filter_cappseq_tables_to_scDNA_variants(sample_cappseq_tables, scDNA_variants)
-    
-    assert filtered["P1"].shape[0] == 1
-    assert filtered["P1"]["id_base"][0] == "var2"
-    assert filtered["P2"].shape[0] == 1
-    assert filtered["P2"]["id_base"][0] == "var2"
-
 def test_convert_cappseq_data(sample_cappseq_tables):
-    depths, supports, vafs = convert_cappseq_data(sample_cappseq_tables)
-    assert depths.shape == (3, 2)
-    assert supports.shape == (3, 2)
-    assert vafs.shape == (3, 2)
-    assert jnp.isnan(depths).sum() > 0
+    depths, supporting_reads = convert_cappseq_data(sample_cappseq_tables)
+    # 3 unique variants across P1/P2, 'variant' column plus one column per time point
+    assert depths.shape == (3, 3)
+    assert supporting_reads.shape == (3, 3)
+    assert set(depths.columns) == {"variant", "P1", "P2"}
+    assert set(supporting_reads.columns) == {"variant", "P1", "P2"}
+    # var1 only appears in P1, var3 only in P2, so the outer join leaves nulls
+    assert depths.null_count().to_numpy().sum() > 0
 
 def test_create_independent_vaf_objective():
     cappseq_supporting_reads = jnp.array([[10, 10], [20, 20]])
@@ -360,7 +327,7 @@ def test_plot_deviations(mock_plt):
     
     mock_plt.savefig.assert_called()
 
-def test_preprocessing(tmp_path):
+def test_load_mondrian_cappseq_data(tmp_path):
     # Create dummy directory structure
     cappseq_dir = tmp_path / "cappseq"
     cappseq_dir.mkdir()
@@ -432,17 +399,8 @@ def test_preprocessing(tmp_path):
         "Amp3,chr1.300.C_A\n"
     )
     
-    # Call preprocessing
-    (
-        cappseq_depths, 
-        cappseq_supporting_reads, 
-        cappseq_vafs, 
-        pseudotime_points, 
-        n_clones, 
-        all_variants, 
-        alt_allele_matrix, 
-        allele_count_matrix
-    ) = preprocessing(
+    # Call load_mondrian_cappseq_data
+    clonal_data = load_mondrian_cappseq_data(
         str(cappseq_dir),
         str(alt_file),
         str(dp_file),
@@ -450,12 +408,12 @@ def test_preprocessing(tmp_path):
         str(copy_numbers_file),
         str(region_name_file)
     )
-    
+
     # Assertions
-    
+
     # Check pseudotime points: P1->0, P2->1
-    assert jnp.allclose(pseudotime_points, jnp.array([0, 1]))
-    
+    assert jnp.allclose(clonal_data.reads.pseudotime_points, jnp.array([0, 1]))
+
     # Check variants found in CAPP-Seq
     # var1 (chr1:100:C/T), var2 (chr1:200:A/G), var3 (chr1:300:C/A)
     # Note: load_data transforms chr1:100,A -> chr1:100:C/T
@@ -465,28 +423,27 @@ def test_preprocessing(tmp_path):
     # load_data transforms: chr1:100,A -> chr1:100:C/T
     # get_A_matrix transforms region names: chr1.100.C_T -> chr1:100:C/T
     # So they should match.
-    
+
     expected_variants = {"chr1:100:C/T", "chr1:200:A/G", "chr1:300:C/A"}
-    assert set(all_variants) == expected_variants
-    
+    assert set(clonal_data.variant_names) == expected_variants
+
     # Check n_clones
     # We have Clone_1 and Clone_2 in copy_numbers, so 2 clones?
     # get_allele_matrices looks for columns starting with Clone_ and ending with _VAF/Copies
     # compute_mean_vaf_by_clone creates Clone_i_VAF from node i.
     # We have nodes 1 and 2. So we should get Clone_1_VAF and Clone_2_VAF.
     # So n_clones should be 2.
-    assert n_clones == 2
-    
+    assert clonal_data.n_clones == 2
+
     # Check matrices shapes
     # 3 variants
-    assert alt_allele_matrix.shape[0] == 3
-    assert allele_count_matrix.shape[0] == 3
-    
+    assert clonal_data.structure.alt_allele_matrix.shape[0] == 3
+    assert clonal_data.structure.allele_count_matrix.shape[0] == 3
+
     # Check CAPP-Seq data shapes
     # 3 variants, 2 timepoints
-    assert cappseq_depths.shape == (3, 2)
-    assert cappseq_supporting_reads.shape == (3, 2)
-    assert cappseq_vafs.shape == (3, 2)
+    assert clonal_data.n_variants == 3
+    assert clonal_data.n_timepoints == 2
 
 
 @patch('inscite_py.model.plot_fish.setup_ctDNA_model')
