@@ -6,7 +6,7 @@ import numpy as np
 def load_data(file_names: tuple[str, str, str, str, str]) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
     Load alt allele counts and total read depths from CSV files into Polars DataFrames.
-    
+
     Parameters:
     file_names (tuple): A tuple containing paths to the input files in the following order:
         alt_file (str): Path to the CSV file containing alt allele counts.
@@ -14,7 +14,7 @@ def load_data(file_names: tuple[str, str, str, str, str]) -> tuple[pl.DataFrame,
         cell_assignments_file (str): Path to the TSV file containing cell assignments.
         copy_numbers_file (str): Path to the TSV file containing copy numbers.
         region_name_file (str): Path to the CSV file containing a mapping from variant names to amplicons
-    
+
     Returns:
     tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]
     """
@@ -52,7 +52,7 @@ def get_VAFs(df_alt: pl.DataFrame, df_dp: pl.DataFrame, variant_names: list[str]
     """
     # Drop first column and convert to numpy
     alt_matrix = df_alt.drop("cell_id").to_numpy().T
-    dp_matrix = df_dp.drop("cell_id").to_numpy()
+    dp_matrix = df_dp.drop("cell_id").to_numpy().T
 
     # Divide alt by dp, replacing with nan where dp is 0
     with np.errstate(divide='ignore', invalid='ignore'):
@@ -71,12 +71,12 @@ def get_VAFs(df_alt: pl.DataFrame, df_dp: pl.DataFrame, variant_names: list[str]
 def compute_mean_vaf_by_clone(vafs: pl.DataFrame, cell_assignments: pl.DataFrame, variant_names: list[str]) -> pl.DataFrame:
     """
     Compute the mean VAF for each clone by grouping cells based on their assignments.
-    
+
     Parameters:
     vafs (pl.DataFrame): DataFrame representing the VAF matrix with 'cell_id' column.
     cell_assignments (pl.DataFrame): DataFrame containing cell assignments with 'cell_id' and 'node' columns.
     variant_names (list[str]): List of variant names (column names) in the VAF DataFrame.
-    
+
     Returns:
     pl.DataFrame: DataFrame with mean VAFs for each node.
     """
@@ -106,7 +106,7 @@ def compute_mean_vaf_by_clone(vafs: pl.DataFrame, cell_assignments: pl.DataFrame
 def get_allele_matrices(file_names: tuple[str, str, str, str, str]) -> tuple[pl.DataFrame, pl.DataFrame]:
     """
     Calculate the A matrix by dividing alt allele counts by total read depths.
-    
+
     Parameters:
     file_names (tuple[str, str, str, str, str]): Tuple of file paths for
     alt allele counts
@@ -117,21 +117,21 @@ def get_allele_matrices(file_names: tuple[str, str, str, str, str]) -> tuple[pl.
 
     Returns:
     pl.DataFrame: DataFrame representing the A matrix with 'cell_id' column.
-    """    
+    """
 
     df_alt, df_dp, cell_assignments, df_copy_numbers, df_region_names = load_data(file_names)
 
-    
+
     # Get variant names (column names from df_dp, excluding cell_id)
     variant_names = df_dp.columns[1:]
-    
+
     vafs = get_VAFs(df_alt, df_dp, variant_names)
     mean_vaf_by_clone = compute_mean_vaf_by_clone(vafs, cell_assignments, variant_names)
 
 
     # Join df_region_name to mean_vaf_by_clone on NAME/variant
     mean_vaf_by_clone = mean_vaf_by_clone.join(df_region_names, left_on="variant", right_on="NAME", how="left")
-   
+
 
     # Join df_copy_numbers to mean_vaf_by_clone on REGION
     mean_vaf_by_clone = mean_vaf_by_clone.join(df_copy_numbers, left_on="REGION", right_on="Amplicon", how="left")
@@ -146,8 +146,15 @@ def get_allele_matrices(file_names: tuple[str, str, str, str, str]) -> tuple[pl.
             mean_vaf_by_clone = mean_vaf_by_clone.with_columns(
                 (pl.col(node_col) * pl.col(copy_col)).round(0).clip(lower_bound=0).cast(pl.Int64).alias(f"Clone_{idx}_alt_alleles"),
             )
-    
+
+    # alt_allele_matrix and allele_count_matrix must have identical clone columns
+    # (ClonalEvolutionData requires it), so both are renamed to the same Clone_<idx> scheme.
+    clone_columns = [f"Clone_{idx}" for idx in range(len(node_cols))]
+
     alt_allele_matrix = mean_vaf_by_clone.select(['variant'] + [f"Clone_{idx}_alt_alleles" for idx in range(len(node_cols))])
+    alt_allele_matrix = alt_allele_matrix.rename(dict(zip(alt_allele_matrix.columns[1:], clone_columns)))
+
     allele_count_matrix = mean_vaf_by_clone.select(['variant'] + [f"Clone_{idx}_Copies" for idx in range(len(node_cols))])
+    allele_count_matrix = allele_count_matrix.rename(dict(zip(allele_count_matrix.columns[1:], clone_columns)))
 
     return alt_allele_matrix, allele_count_matrix
