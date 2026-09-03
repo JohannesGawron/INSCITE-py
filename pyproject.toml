@@ -20,6 +20,9 @@ inscite_py = { path = ".", editable = true }
 polars = ">=1.37.1,<2"
 matplotlib = ">=3.10.8,<4"
 jax = ">=0.7.2,<0.8"
+anndata = ">=0.12.6,<0.13"
+pandas = ">=2.2,<3"
+pyarrow = ">=18"
 
 [tool.pixi.tasks]
 

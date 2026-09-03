@@ -1,0 +1,429 @@
+"""Tests for VariantData and its subclasses: CappseqData, SingleCellData, ClonalStructure.
+
+Several tests here are regression tests for bugs found and fixed during development —
+noted in their docstrings — rather than just spec coverage.
+"""
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import polars as pl
+import pytest
+
+from inscite_py.types import (
+    CappseqData,
+    ClonalStructure,
+    SingleCellData,
+    anndata_matrix_to_polars,
+)
+
+VARIANT_NAMES = ["chr1:100:C/T", "chr1:200:A/G"]
+
+
+# ---------------------------------------------------------------------------
+# Small factories for the matrix shapes each class expects from `from_matrices`.
+# Each returns a fresh (total_alleles, variant_alleles) pandas DataFrame pair.
+# ---------------------------------------------------------------------------
+
+
+def _capp_matrices():
+    total_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], "chr1:100:C/T": [50, 55], "chr1:200:A/G": [40, 42]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], "chr1:100:C/T": [5, 8], "chr1:200:A/G": [0, 1]}
+    )
+    return total_alleles, variant_alleles
+
+
+def _single_cell_matrices():
+    total_alleles = pd.DataFrame(
+        {
+            "cell_ids": ["cellA", "cellB", "cellC", "cellD"],
+            "chr1:100:C/T": [10, 10, 10, 10],
+            "chr1:200:A/G": [10, 10, 10, 10],
+        }
+    )
+    variant_alleles = pd.DataFrame(
+        {
+            "cell_ids": ["cellA", "cellB", "cellC", "cellD"],
+            "chr1:100:C/T": [5, 5, 0, 0],
+            "chr1:200:A/G": [0, 0, 8, 10],
+        }
+    )
+    return total_alleles, variant_alleles
+
+
+def _clonal_structure_matrices():
+    total_alleles = pd.DataFrame(
+        {
+            "clone_ids": ["clone_0", "clone_1"],
+            "relative_proportions": [0.6, 0.4],
+            "chr1:100:C/T": [2, 2],
+            "chr1:200:A/G": [2, 1],
+        }
+    )
+    variant_alleles = pd.DataFrame(
+        {
+            "clone_ids": ["clone_0", "clone_1"],
+            "relative_proportions": [0.6, 0.4],
+            "chr1:100:C/T": [0, 1],
+            "chr1:200:A/G": [0, 0],
+        }
+    )
+    return total_alleles, variant_alleles
+
+
+def _single_cell_data_with_assignment(assignment):
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    data.set_cell_assignment(assignment)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# anndata_matrix_to_polars
+# ---------------------------------------------------------------------------
+
+
+def test_anndata_matrix_to_polars_converts_named_layer():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    df = anndata_matrix_to_polars(data.data, matrix="total_alleles", row_id_col="pseudotime")
+    assert df.columns == ["pseudotime", "chr1:100:C/T", "chr1:200:A/G"]
+    assert df["chr1:100:C/T"].to_list() == [50, 55]
+
+
+def test_anndata_matrix_to_polars_defaults_to_x():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    df = anndata_matrix_to_polars(data.data)
+    assert df.columns[0] == "row_id"
+    assert df["chr1:100:C/T"].to_list() == pytest.approx([5 / 50, 8 / 55])
+
+
+# ---------------------------------------------------------------------------
+# Variant-name validation & expansion (VariantData._expand_variant_annotation),
+# shared by all three subclasses — exercised here via CappseqData.
+# ---------------------------------------------------------------------------
+
+
+def test_expand_variant_annotation_populates_chr_pos_ref_alt():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    var = data.data.var
+    assert var.loc["chr1:100:C/T", ["chr", "pos", "ref", "alt"]].tolist() == ["1", 100, "C", "T"]
+    assert var.loc["chr1:200:A/G", ["chr", "pos", "ref", "alt"]].tolist() == ["1", 200, "A", "G"]
+
+
+def test_invalid_variant_name_raises():
+    total_alleles = pd.DataFrame({"pseudotime_points": [0.0], "not_a_variant": [1]})
+    variant_alleles = pd.DataFrame({"pseudotime_points": [0.0], "not_a_variant": [1]})
+    with pytest.raises(ValueError, match="coordinate"):
+        CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+
+# ---------------------------------------------------------------------------
+# _verify_ann_data_integrity: required layers / uns entry.
+# ---------------------------------------------------------------------------
+
+
+def test_missing_layer_raises():
+    var = pd.DataFrame(index=VARIANT_NAMES)
+    obs = pd.DataFrame({"pseudotime_points": [0.0]}, index=["t0"])
+    data = ad.AnnData(
+        X=None,
+        obs=obs,
+        var=var,
+        layers={"total_alleles": np.zeros((1, 2))},  # "variant_alleles" missing
+        uns={"reference_genome": "hg19"},
+    )
+    with pytest.raises(ValueError, match="missing required layers"):
+        CappseqData(data)
+
+
+def test_missing_reference_genome_raises():
+    var = pd.DataFrame(index=VARIANT_NAMES)
+    obs = pd.DataFrame({"pseudotime_points": [0.0]}, index=["t0"])
+    data = ad.AnnData(
+        X=None,
+        obs=obs,
+        var=var,
+        layers={"total_alleles": np.zeros((1, 2)), "variant_alleles": np.zeros((1, 2))},
+    )
+    with pytest.raises(ValueError, match="reference_genome"):
+        CappseqData(data)
+
+
+# ---------------------------------------------------------------------------
+# _compute_vafs: base (NaN-on-zero-depth) behavior, shared by CappseqData/SingleCellData.
+# ---------------------------------------------------------------------------
+
+
+def test_compute_vafs_is_elementwise_ratio():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    expected = np.array([[5 / 50, 0 / 40], [8 / 55, 1 / 42]])
+    assert np.allclose(data.data.X, expected)
+
+
+def test_compute_vafs_nan_on_zero_depth():
+    total_alleles = pd.DataFrame({"pseudotime_points": [0.0], "chr1:100:C/T": [0], "chr1:200:A/G": [10]})
+    variant_alleles = pd.DataFrame({"pseudotime_points": [0.0], "chr1:100:C/T": [0], "chr1:200:A/G": [5]})
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert np.isnan(data.data.X[0, 0])
+    assert data.data.X[0, 1] == pytest.approx(0.5)
+
+
+def test_from_matrices_accepts_polars_input():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(
+        total_alleles=pl.from_pandas(total_alleles), variant_alleles=pl.from_pandas(variant_alleles)
+    )
+    assert data.n_cells == 2
+
+
+# ---------------------------------------------------------------------------
+# CappseqData
+# ---------------------------------------------------------------------------
+
+
+def test_cappseq_data_from_matrices_sets_pseudotime_obs():
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert data.n_cells == 2
+    assert data.data.obs["pseudotime_points"].tolist() == [0.0, 1.0]
+    assert list(data.data.obs_names) == ["0.0", "1.0"]
+
+
+def test_cappseq_data_requires_pseudotime_column():
+    var = pd.DataFrame(index=VARIANT_NAMES)
+    obs = pd.DataFrame(index=["t0"])  # no pseudotime_points column
+    data = ad.AnnData(
+        X=None,
+        obs=obs,
+        var=var,
+        layers={"total_alleles": np.ones((1, 2)), "variant_alleles": np.ones((1, 2))},
+        uns={"reference_genome": "hg19"},
+    )
+    with pytest.raises(ValueError, match="pseudotime_points"):
+        CappseqData(data)
+
+
+def test_cappseq_data_from_csv_round_trip(tmp_path):
+    total_alleles, variant_alleles = _capp_matrices()
+    total_alleles_path = tmp_path / "total_alleles.csv"
+    variant_alleles_path = tmp_path / "variant_alleles.csv"
+    total_alleles.to_csv(total_alleles_path, index=False)
+    variant_alleles.to_csv(variant_alleles_path, index=False)
+
+    data = CappseqData.from_csv(total_alleles_path=total_alleles_path, variant_alleles_path=variant_alleles_path)
+
+    assert data.n_cells == 2
+    assert data.data.obs["pseudotime_points"].tolist() == [0.0, 1.0]
+
+
+def test_cappseq_data_from_h5ad_round_trip(tmp_path):
+    total_alleles, variant_alleles = _capp_matrices()
+    data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    path = tmp_path / "capp.h5ad"
+    data.data.write_h5ad(path)
+
+    reloaded = CappseqData.from_h5ad(path)
+
+    assert reloaded.n_cells == data.n_cells
+    assert reloaded.data.obs["pseudotime_points"].tolist() == data.data.obs["pseudotime_points"].tolist()
+
+
+# ---------------------------------------------------------------------------
+# SingleCellData
+# ---------------------------------------------------------------------------
+
+
+def test_single_cell_data_from_matrices_sets_cell_ids_obs_names():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert data.cell_ids == ["cellA", "cellB", "cellC", "cellD"]
+    assert data.n_cells == 4
+
+
+def test_single_cell_data_rejects_duplicate_cell_ids():
+    total_alleles = pd.DataFrame(
+        {"cell_ids": ["cellA", "cellA"], "chr1:100:C/T": [10, 10], "chr1:200:A/G": [10, 10]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"cell_ids": ["cellA", "cellA"], "chr1:100:C/T": [1, 1], "chr1:200:A/G": [1, 1]}
+    )
+    with pytest.raises(ValueError, match="unique"):
+        SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+
+def test_single_cell_data_rejects_empty_data():
+    total_alleles = pd.DataFrame({"cell_ids": [], "chr1:100:C/T": [], "chr1:200:A/G": []})
+    variant_alleles = pd.DataFrame({"cell_ids": [], "chr1:100:C/T": [], "chr1:200:A/G": []})
+    with pytest.raises(ValueError, match="must not be empty"):
+        SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+
+def test_cell_assignment_is_none_when_absent():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert data.cell_assignment is None
+
+
+def test_set_cell_assignment_applies_mapping():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    data.set_cell_assignment({"cellA": "clone_X", "cellB": "clone_X", "cellC": "clone_Y", "cellD": "clone_Y"})
+
+    assert data.cell_assignment.tolist() == ["clone_X", "clone_X", "clone_Y", "clone_Y"]
+
+
+def test_set_cell_assignment_rejects_missing_cells():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    with pytest.raises(ValueError, match="missing"):
+        data.set_cell_assignment({"cellA": "clone_X"})
+
+
+def test_set_cell_assignment_rejects_unknown_cells():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    mapping = {cell_id: "clone_X" for cell_id in data.cell_ids}
+    mapping["cellZ"] = "clone_X"
+    with pytest.raises(ValueError, match="not in this data"):
+        data.set_cell_assignment(mapping)
+
+
+def test_assign_cells_randomly_covers_all_cells_with_given_clones():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    data.assign_cells_randomly(["clone_X", "clone_Y"], rng=np.random.default_rng(0))
+
+    assert set(data.cell_assignment.index) == set(data.cell_ids)
+    assert set(data.cell_assignment.unique()).issubset({"clone_X", "clone_Y"})
+
+
+# ---------------------------------------------------------------------------
+# ClonalStructure
+# ---------------------------------------------------------------------------
+
+
+def test_clonal_structure_from_matrices_sets_clone_obs_columns():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    structure = ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    assert structure.n_clones == 2
+    assert structure.data.obs["clone_ids"].tolist() == ["clone_0", "clone_1"]
+    assert structure.data.obs["relative_proportions"].tolist() == [0.6, 0.4]
+    assert list(structure.data.obs_names) == ["clone_0", "clone_1"]
+    # clone_ids/relative_proportions must not leak into var_names as fake variants.
+    assert set(structure.variant_names) == set(VARIANT_NAMES)
+
+
+def test_clonal_structure_rejects_negative_relative_proportions():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    total_alleles["relative_proportions"] = [-0.1, 1.1]
+    variant_alleles["relative_proportions"] = [-0.1, 1.1]
+    with pytest.raises(ValueError, match="non-negative"):
+        ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+
+def test_clonal_structure_renormalizes_and_warns_when_not_summing_to_one():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    total_alleles["relative_proportions"] = [0.6, 0.6]
+    variant_alleles["relative_proportions"] = [0.6, 0.6]
+
+    with pytest.warns(UserWarning, match="renormalizing"):
+        structure = ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    assert structure.data.obs["relative_proportions"].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_clonal_structure_compute_vafs_uses_zero_not_nan_on_zero_depth():
+    """ClonalStructure overrides _compute_vafs to fill 0 (not NaN) on zero depth,
+    unlike the base VariantData behavior."""
+    total_alleles = pd.DataFrame(
+        {"clone_ids": ["clone_0"], "relative_proportions": [1.0], "chr1:100:C/T": [0], "chr1:200:A/G": [10]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"clone_ids": ["clone_0"], "relative_proportions": [1.0], "chr1:100:C/T": [0], "chr1:200:A/G": [5]}
+    )
+    structure = ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    assert structure.data.X[0, 0] == 0.0
+    assert not np.isnan(structure.data.X[0, 0])
+    assert structure.data.X[0, 1] == pytest.approx(0.5)
+
+
+def test_n_clones_matches_number_of_obs_rows():
+    """Regression test: n_clones used to read self.allele_count_matrix, an attribute
+    that no longer exists once ClonalStructure moved to the AnnData-backed model —
+    it raised AttributeError on every access."""
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    structure = ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert structure.n_clones == 2
+
+
+# ---------------------------------------------------------------------------
+# ClonalStructure.from_scDNA
+# ---------------------------------------------------------------------------
+
+
+def test_from_scdna_aggregates_cells_into_clones():
+    sc = _single_cell_data_with_assignment(
+        {"cellA": "clone_X", "cellB": "clone_X", "cellC": "clone_Y", "cellD": "clone_Y"}
+    )
+
+    structure = ClonalStructure.from_scDNA(sc)
+
+    assert structure.n_clones == 2
+    assert sorted(structure.data.obs_names) == ["clone_X", "clone_Y"]
+
+    total_by_clone = dict(zip(structure.data.obs_names, structure.data.layers["total_alleles"].tolist()))
+    assert total_by_clone["clone_X"] == [20, 20]
+    assert total_by_clone["clone_Y"] == [20, 20]
+
+    variant_by_clone = dict(zip(structure.data.obs_names, structure.data.layers["variant_alleles"].tolist()))
+    assert variant_by_clone["clone_X"] == pytest.approx([10.0, 0.0])
+    assert variant_by_clone["clone_Y"] == pytest.approx([0.0, 18.0])
+
+    assert structure.data.obs["relative_proportions"].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_from_scdna_requires_cell_assignment_column():
+    total_alleles, variant_alleles = _single_cell_matrices()
+    sc = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    with pytest.raises(ValueError, match="cell_assignment"):
+        ClonalStructure.from_scDNA(sc)
+
+
+def test_from_scdna_rejects_missing_assignment_values():
+    sc = _single_cell_data_with_assignment(
+        {"cellA": "clone_X", "cellB": "clone_X", "cellC": "clone_Y", "cellD": "clone_Y"}
+    )
+    sc.data.obs.loc["cellB", "cell_assignment"] = None
+
+    with pytest.raises(ValueError, match="missing values"):
+        ClonalStructure.from_scDNA(sc)
+
+
+def test_from_scdna_drops_nan_cells_before_averaging():
+    """Regression test: a clone with one zero-depth (NaN VAF) cell must still recover
+    the mean VAF from its other cells. Plain polars `.mean()` propagates NaN instead
+    of skipping it (unlike pandas), so this silently produced NaN before the fix."""
+    total_alleles = pd.DataFrame(
+        {"cell_ids": ["cellA", "cellB"], "chr1:100:C/T": [10, 0], "chr1:200:A/G": [10, 10]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"cell_ids": ["cellA", "cellB"], "chr1:100:C/T": [5, 0], "chr1:200:A/G": [0, 0]}
+    )
+    sc = SingleCellData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    sc.set_cell_assignment({"cellA": "clone_X", "cellB": "clone_X"})
+
+    structure = ClonalStructure.from_scDNA(sc)
+
+    assert not np.isnan(structure.data.layers["variant_alleles"]).any()
+    assert structure.data.layers["variant_alleles"].ravel().tolist() == pytest.approx([5.0, 0.0])

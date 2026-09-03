@@ -5,7 +5,7 @@ import jax.numpy as jnp
 import polars as pl
 
 from inscite_py.data.scdna import get_allele_matrices
-from inscite_py.types import ClonalEvolutionData, ClonalStructure, ObservedReads, compute_vafs
+from inscite_py.types import CappseqData, ClonalEvolutionData, ClonalStructure #, compute_vafs
 
 
 def extract_patient_number(name: str) -> int | float:
@@ -89,49 +89,49 @@ def convert_cappseq_data(cappseq_tables: dict[str, pl.DataFrame]) -> tuple[pl.Da
     return depths, supporting_reads
 
 
-def load_mondrian_cappseq_data(
-    cappseq_dir: str,
-    df_alt_file: str,
-    df_dp_file: str,
-    cell_assignments_file: str,
-    copy_numbers_file: str,
-    region_name_file: str
-) -> ClonalEvolutionData:
-    """
-    Load a longitudinal CAPP-seq + scDNA-seq dataset from one specific pipeline's raw
-    output layout: MONDRIAN/COMPASS demultiplexed variant calls for the scDNA-seq side,
-    `LYM004-P<n>`-named tables for the CAPP-seq side.
+# def load_mondrian_cappseq_data(
+#     cappseq_dir: str,
+#     df_alt_file: str,
+#     df_dp_file: str,
+#     cell_assignments_file: str,
+#     copy_numbers_file: str,
+#     region_name_file: str
+# ) -> ClonalEvolutionData:
+#     """
+#     Load a longitudinal CAPP-seq + scDNA-seq dataset from one specific pipeline's raw
+#     output layout: MONDRIAN/COMPASS demultiplexed variant calls for the scDNA-seq side,
+#     `LYM004-P<n>`-named tables for the CAPP-seq side.
 
-    This is one adapter for one lab's file layout, not a generic loader. For any other raw
-    format, write the equivalent of this function for your own files and end it with the
-    `ClonalEvolutionData` constructor (or `ClonalEvolutionData.from_csv` if your data is
-    already saved as plain CSVs in this class's field shapes).
+#     This is one adapter for one lab's file layout, not a generic loader. For any other raw
+#     format, write the equivalent of this function for your own files and end it with the
+#     `ClonalEvolutionData` constructor (or `ClonalEvolutionData.from_csv` if your data is
+#     already saved as plain CSVs in this class's field shapes).
 
-    Args:
-        cappseq_dir (str): Path to the directory containing CAPP-Seq data tables.
-        df_alt_file (str): Path to the file containing alternative allele counts for single-cell DNA data.
-        df_dp_file (str): Path to the file containing total allele counts (depth) for single-cell DNA data.
-        cell_assignments_file (str): Path to the file with cell-to-clone assignment information.
-        copy_numbers_file (str): Path to the file with copy number information for each cell.
-        region_name_file (str): Path to the file with region names for each variant.
+#     Args:
+#         cappseq_dir (str): Path to the directory containing CAPP-Seq data tables.
+#         df_alt_file (str): Path to the file containing alternative allele counts for single-cell DNA data.
+#         df_dp_file (str): Path to the file containing total allele counts (depth) for single-cell DNA data.
+#         cell_assignments_file (str): Path to the file with cell-to-clone assignment information.
+#         copy_numbers_file (str): Path to the file with copy number information for each cell.
+#         region_name_file (str): Path to the file with region names for each variant.
 
-    Returns:
-        ClonalEvolutionData: The preprocessed CAPP-Seq depths and supporting reads together
-            with the scDNA-seq allele matrices. Variants unique to one side are dropped by
-            the constructor's own reconciliation, with a warning.
-    """
-    cappseq_tables, pseudotime_points = load_data(cappseq_dir)
-    alt_allele_matrix, allele_count_matrix = get_allele_matrices(
-        file_names=(df_alt_file, df_dp_file, cell_assignments_file, copy_numbers_file, region_name_file)
-    )
-    depths, supporting_reads = convert_cappseq_data(cappseq_tables)
+#     Returns:
+#         ClonalEvolutionData: The preprocessed CAPP-Seq depths and supporting reads together
+#             with the scDNA-seq allele matrices. Variants unique to one side are dropped by
+#             the constructor's own reconciliation, with a warning.
+#     """
+#     cappseq_tables, pseudotime_points = load_data(cappseq_dir)
+#     alt_allele_matrix, allele_count_matrix = get_allele_matrices(
+#         file_names=(df_alt_file, df_dp_file, cell_assignments_file, copy_numbers_file, region_name_file)
+#     )
+#     depths, supporting_reads = convert_cappseq_data(cappseq_tables)
 
-    reads = ObservedReads(
-        depths=depths,
-        supporting_reads=supporting_reads,
-        vafs=compute_vafs(depths, supporting_reads),
-        pseudotime_points=pseudotime_points,
-    )
-    structure = ClonalStructure(alt_allele_matrix=alt_allele_matrix, allele_count_matrix=allele_count_matrix)
+#     reads = CappseqData(
+#         depths=depths,
+#         supporting_reads=supporting_reads,
+#         vafs=compute_vafs(depths, supporting_reads),
+#         pseudotime_points=pseudotime_points,
+#     )
+#     structure = ClonalStructure(alt_allele_matrix=alt_allele_matrix, allele_count_matrix=allele_count_matrix)
 
-    return ClonalEvolutionData(reads=reads, structure=structure)
+#     return ClonalEvolutionData(reads=reads, structure=structure)

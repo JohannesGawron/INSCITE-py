@@ -15,7 +15,7 @@ from inscite_py.model import growth
 from inscite_py.types import (
     ClonalEvolutionData,
     ClonalStructure,
-    ObservedReads,
+    CappseqData,
     SimulatedClonalEvolution,
     SimulationGroundTruth,
 )
@@ -91,7 +91,7 @@ def simulate_clonal_evolution(
         rng,
     )
 
-    reads = ObservedReads(
+    reads = CappseqData(
         depths=depths,
         supporting_reads=supporting_reads,
         vafs=vafs,
