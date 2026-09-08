@@ -20,21 +20,18 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import numpy as np
-import polars as pl
 from scipy.optimize import minimize
 
 from inscite_py import growth
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
-    _OBS_CLONE_ID_COL,
     _OBS_PSEUDOTIME_COL,
     _OBS_RELATIVE_PROPORTION_COL,
-    SingleCellData,
     CappseqData,
     ClonalEvolution,
     ClonalStructure,
-    anndata_matrix_to_polars,
+    SingleCellData,
 )
 
 @dataclass(frozen=True)
@@ -55,9 +52,9 @@ def _optimize_parameters(
     binomial_objective: callable,
     initial_guess: np.ndarray,
     bounds: list,
-    constraints: list = None,
+    constraints: list | None = None,
     n_restarts: int = 10,
-    random_seed: int = None,
+    random_seed: int | None = None,
 ) -> float:
     """
     Optimize parameters for the ctDNA model using multiple random restarts.

@@ -10,12 +10,19 @@ machinery (`check_compatible*`, `binomial_objective`, `fit`, ...) just to reach 
 etc.) are unaffected.
 """
 
+import itertools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.scipy.stats import binom
 
-from inscite_py.types import _LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES, ClonalEvolution, ClonalStructure
+from inscite_py.types import (
+    _LAYER_TOTAL_ALLELES,
+    _LAYER_VARIANT_ALLELES,
+    ClonalEvolution,
+    ClonalStructure
+)
 
 INITIAL_CLONE_FREQUENCY = 1e-3
 
@@ -85,7 +92,7 @@ def predict_clonal_fractions_with_appearing_subclones(
     )
 
     boundary_times = np.append(np.unique(appearance), times[-1])
-    for start_t, end_t in zip(boundary_times[:-1], boundary_times[1:]):
+    for start_t, end_t in itertools.pairwise(boundary_times):
         start_idx, end_idx = time_to_index[float(start_t)], time_to_index[float(end_t)]
         is_founding_segment = start_t == boundary_times[0]
         active = appearance <= start_t

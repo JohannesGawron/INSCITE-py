@@ -1,9 +1,10 @@
 """Shared data types for INSCITE-py. Nothing in this module does data-loading I/O or
-inference — that's ``inscite_py.model``'s job (see ``CappseqModel``). The one exception
-is ``ClonalEvolution.plot_fish``: a self-contained visualization method that only
-renders the object's own fields (plus an optional ``savefig``), with no data loading
-or fitting involved — a different kind of "plotting" than the legacy script's habit of
-mixing I/O, fitting, and visualization together in one place.
+inference — that's ``inscite_py.model``'s job (see ``CappseqModel``). The exceptions are
+``ClonalEvolution.plot_fish``, ``CappseqData.plot``, and ``ClonalStructure.plot``:
+self-contained visualization methods that only render the object's own fields (plus an
+optional ``savefig``), with no data loading or fitting involved — a different kind of
+"plotting" than the legacy script's habit of mixing I/O, fitting, and visualization
+together in one place.
 
 Each subclass of ``VariantData`` (AnnData-backed) covers one data shape:
 
@@ -37,6 +38,9 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 import polars as pl
+from matplotlib import pyplot as plt
+from scipy.cluster.hierarchy import leaves_list, linkage
+from scipy.spatial.distance import pdist
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +179,86 @@ class VariantData:
 
     def _verify_subclass_specific(self) -> None:
         """Hook for subclasses to enforce additional integrity checks on `self.data`."""
-        pass
+
+    def _plot_vaf_heatmap(
+        self,
+        vafs: np.ndarray,
+        row_labels: Sequence[str],
+        column_labels: Sequence[str],
+        *,
+        path: str | Path | None,
+        ax: "plt.Axes | None",
+        cmap: str,
+        title: str,
+        row_axis_label: str,
+        column_axis_label: str,
+    ) -> "plt.Axes":
+        """Shared rendering for `CappseqData.plot`/`ClonalStructure.plot` (and any
+        future `plot` on a `VariantData` subclass, e.g. `SingleCellData` — override
+        this hook rather than duplicating the rendering if its VAF matrix needs
+        different clustering/orientation): a heatmap of a variant-major VAF matrix,
+        with rows reordered by hierarchical clustering (Euclidean distance + average
+        linkage on `vafs`; NaN imputed to 0 for this distance computation only) and NaN
+        rendered as a distinct grey rather than silently treated as 0. Current callers
+        put variants on the rows and differ only in what the columns represent
+        (pseudotime vs. clone) and the resulting labels/title, which is exactly what
+        this method parametrizes; everything else (clustering, colors, layout) is
+        identical.
+
+        Args:
+            vafs: VAF matrix, shape (n_rows, n_columns) — rows are what gets clustered
+                and reordered (variants, for both current callers).
+            row_labels: One label per row of `vafs`, before reordering.
+            column_labels: One label per column of `vafs`.
+            path: If given, save the figure here via `savefig` (300 DPI). If `None`,
+                the figure is left for the caller to show/save.
+            ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
+            cmap: Matplotlib colormap name for VAF values (0 to 1).
+            title: Plot title.
+            row_axis_label: Y-axis label.
+            column_axis_label: X-axis label.
+
+        Returns:
+            The matplotlib `Axes` the heatmap was drawn on.
+        """
+        row_labels = np.asarray(row_labels)
+
+        if vafs.shape[0] > 1:
+            vafs_for_clustering = np.nan_to_num(vafs, nan=0.0)
+            order = leaves_list(linkage(pdist(vafs_for_clustering), method="average"))
+        else:
+            order = np.arange(vafs.shape[0])
+
+        ordered_vafs = vafs[order]
+        ordered_row_labels = row_labels[order]
+
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
+        else:
+            fig = ax.figure
+
+        cmap_obj = plt.get_cmap(cmap).copy()
+        cmap_obj.set_bad(color="lightgrey")
+        im = ax.imshow(np.ma.masked_invalid(ordered_vafs), aspect="auto", cmap=cmap_obj, vmin=0, vmax=1)
+
+        ax.set_xticks(range(len(column_labels)))
+        ax.set_xticklabels(column_labels)
+        ax.set_yticks(range(len(ordered_row_labels)))
+        ax.set_yticklabels(ordered_row_labels)
+
+        cbar = fig.colorbar(im, ax=ax)
+        cbar.set_label("VAF", fontsize=14, fontweight="semibold", color="#1D3557")
+
+        ax.set_title(title, fontsize=16, fontweight="semibold", pad=10, color="#1D3557")
+        ax.set_xlabel(column_axis_label, fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.set_ylabel(row_axis_label, fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.tick_params(axis="both", which="major", labelsize=14)
+        fig.tight_layout()
+
+        if path is not None:
+            fig.savefig(path, dpi=300)
+
+        return ax
 
     @property
     def n_variants(self) -> int:
@@ -323,7 +406,54 @@ class CappseqData(VariantData):
             )
             object.__setattr__(self, "data", self.data[order].copy())
 
-   
+    def plot(
+        self,
+        *,
+        path: str | Path | None = None,
+        ax: "plt.Axes | None" = None,
+        cmap: str = "viridis",
+        title: str | None = None,
+    ) -> "plt.Axes":
+        """Heatmap of variant allele frequencies (VAF) over time: rows are variants
+        (reordered by hierarchical clustering on their VAF time series), columns are
+        `_OBS_PSEUDOTIME_COL`'s observed pseudotimes, color encodes VAF. Layout matches
+        `ClonalStructure.plot`/`ClonalEvolution.plot_fish` — both plot methods share
+        `_plot_vaf_heatmap` and differ only in what the columns represent (pseudotime
+        here, clone there) and the resulting labels/title.
+
+        Clustering uses Euclidean distance + average linkage on the VAF matrix (NaN —
+        zero read depth at that variant/timepoint, see `_compute_vafs` — imputed to 0
+        for this distance computation only, so an undetected timepoint doesn't break
+        clustering). The heatmap itself renders NaN as a distinct grey rather than
+        silently treating it as 0, so missing coverage stays visually distinguishable
+        from an actually-zero VAF.
+
+        Args:
+            path: If given, save the figure here via `savefig` (300 DPI, matching
+                `ClonalEvolution.plot_fish`). If `None`, the figure is left for the
+                caller to show/save.
+            ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
+            cmap: Matplotlib colormap name for VAF values (0 to 1).
+            title: Plot title. Defaults to a generic title.
+
+        Returns:
+            The matplotlib `Axes` the heatmap was drawn on.
+        """
+        vafs = np.asarray(self.data.X).T  # (n_variants, n_timepoints)
+        pseudotimes = self.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
+        return self._plot_vaf_heatmap(
+            vafs,
+            self.variant_names,
+            [f"{t:g}" for t in pseudotimes],
+            path=path,
+            ax=ax,
+            cmap=cmap,
+            title=title or "CAPP-seq Variant Allele Frequencies Over Time",
+            row_axis_label="Variant",
+            column_axis_label="Pseudotime",
+        )
+
+
 
 @dataclass(frozen=True)
 class SingleCellData(VariantData):
@@ -463,6 +593,50 @@ class ClonalStructure(VariantData):
             total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
             depths_safe = np.where(total_alleles == 0, 1, total_alleles)  # avoid division by zero
             self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, 0)
+
+    def plot(
+        self,
+        *,
+        path: str | Path | None = None,
+        ax: "plt.Axes | None" = None,
+        cmap: str = "viridis",
+        title: str | None = None,
+    ) -> "plt.Axes":
+        """Heatmap of variant allele frequencies (VAF) by clone: rows are variants
+        (reordered by hierarchical clustering on their VAF profile across clones),
+        columns are clones, color encodes VAF. Layout matches
+        `CappseqData.plot`/`ClonalEvolution.plot_fish` — both plot methods share
+        `_plot_vaf_heatmap` and differ only in what the columns represent (clone here,
+        pseudotime there) and the resulting labels/title.
+
+        Clustering uses Euclidean distance + average linkage on the variant-by-clone VAF
+        matrix. Unlike `CappseqData.plot`, `self.data.X` here is never NaN (this class's
+        `_compute_vafs` maps zero depth to 0, not NaN — see its docstring), but NaN is
+        still rendered as a distinct grey defensively, for consistency with `CappseqData.plot`.
+
+        Args:
+            path: If given, save the figure here via `savefig` (300 DPI, matching
+                `ClonalEvolution.plot_fish`). If `None`, the figure is left for the
+                caller to show/save.
+            ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
+            cmap: Matplotlib colormap name for VAF values (0 to 1).
+            title: Plot title. Defaults to a generic title.
+
+        Returns:
+            The matplotlib `Axes` the heatmap was drawn on.
+        """
+        vafs = np.asarray(self.data.X).T  # (n_variants, n_clones)
+        return self._plot_vaf_heatmap(
+            vafs,
+            self.variant_names,
+            self.data.obs_names,
+            path=path,
+            ax=ax,
+            cmap=cmap,
+            title=title or "Clonal Structure Variant Allele Frequencies",
+            row_axis_label="Variant",
+            column_axis_label="Clone",
+        )
 
     @classmethod
     def from_scDNA(cls, single_cells: SingleCellData, *, reference_genome: str = "hg19") -> Self:
@@ -677,12 +851,11 @@ class ClonalEvolution:
         if len(set(implied_n_clones.values())) > 1:
             raise ValueError(f"Inconsistent n_clones across provided fields: {implied_n_clones}")
 
-        if self.clonal_fractions is not None and self.pseudotime_points is not None:
-            if self.clonal_fractions.shape[1] != self.pseudotime_points.shape[0]:
-                raise ValueError(
-                    f"clonal_fractions has {self.clonal_fractions.shape[1]} time step(s), "
-                    f"pseudotime_points has {self.pseudotime_points.shape[0]}."
-                )
+        if self.clonal_fractions is not None and self.pseudotime_points is not None and self.clonal_fractions.shape[1] != self.pseudotime_points.shape[0]:
+            raise ValueError(
+                f"clonal_fractions has {self.clonal_fractions.shape[1]} time step(s), "
+                f"pseudotime_points has {self.pseudotime_points.shape[0]}."
+            )
 
         if self.clone_first_appearance is None and implied_n_clones:
             n_clones = next(iter(implied_n_clones.values()))
@@ -745,7 +918,6 @@ class ClonalEvolution:
                 "populated automatically by CappseqModel.fit()/SimulationData.simulate()."
             )
 
-        import matplotlib.pyplot as plt
 
         # Deferred: growth.py imports from this module, so importing it at module level
         # here would be circular (see module docstring / growth.py's docstring).

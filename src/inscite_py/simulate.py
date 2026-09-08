@@ -29,7 +29,12 @@ import numpy as np
 import polars as pl
 
 from inscite_py import growth
-from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure, SingleCellData
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    SingleCellData,
+)
 
 
 @dataclass(frozen=True)

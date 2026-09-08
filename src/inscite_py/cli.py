@@ -35,6 +35,12 @@ import polars as pl
 from scipy.optimize import OptimizeResult
 
 from inscite_py.model import CappseqModel
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    SingleCellData,
+)
 from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure, SingleCellData
 
 
