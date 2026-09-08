@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, OptimizeResult
 
 from inscite_py import growth
 from inscite_py.types import (
@@ -61,7 +61,7 @@ def _optimize_parameters(
     constraints: list | None = None,
     n_restarts: int = 10,
     random_seed: int | None = None,
-) -> float:
+) -> OptimizeResult:
     """
     Optimize parameters for the ctDNA model using multiple random restarts.
 
