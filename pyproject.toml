@@ -57,7 +57,7 @@ format-check = "ruff format src/ tests/ --check"
 
 # Type checking - pyright for local dev (fast), mypy for CI (stable)
 typecheck = "pyright src/"           # Default: fast local feedback
-typecheck-strict = "pyright src/ --level strict"  # Stricter checking
+typecheck-strict = "pyright src/ --level error"  # Stricter checking
 typecheck-ci = "mypy src/"           # Used in CI/pre-commit
 
 # Docstring coverage
@@ -67,7 +67,7 @@ docstring-cov = "interrogate src/ -v --fail-under=80"
 check = { depends-on = ["lint", "format-check", "typecheck-ci", "docstring-cov", "test"] }
 
 [tool.pixi.feature.test.dependencies]
-pyright = ">=1.1.408,<2"
+pyright = ">=1.1.411,<2"
 mypy = ">=1.19.1,<2"
 pytest = ">=9.1"
 pytest-cov = ">=7.1"

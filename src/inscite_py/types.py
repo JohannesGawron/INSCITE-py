@@ -254,8 +254,7 @@ class VariantData:
         else:
             fig = ax.figure
 
-        cmap_obj = plt.get_cmap(cmap).copy()
-        cmap_obj.set_bad(color="lightgrey")
+        cmap_obj = plt.get_cmap(cmap).with_extremes(bad="lightgrey")
         im = ax.imshow(
             np.ma.masked_invalid(ordered_vafs),
             aspect="auto",

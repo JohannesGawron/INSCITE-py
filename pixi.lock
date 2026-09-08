@@ -1710,7 +1710,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pthread-stubs-0.4-hb9d3cd8_1002.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyarrow-23.0.0-py314hdafbbf9_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyarrow-core-23.0.0-py314h969be7f_0_cpu.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.408-py314h0f05182_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.411-py314hfe1a184_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyside6-6.10.1-py314hf36963e_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.14.2-h32b2ec7_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/python-librt-0.7.8-py314h0f05182_0.conda
@@ -4648,23 +4648,24 @@ packages:
   run_exports: {}
   size: 5385344
   timestamp: 1770672654686
-- conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.408-py314h0f05182_0.conda
-  sha256: d892d1e04e5c5ff70391a7f6bb834b10c0891f6ffd63f38c22c319085ca01f47
-  md5: 3dcafbd912ebc1d52c0507814e454f0c
+- conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.411-py314hfe1a184_1.conda
+  sha256: 6450ab5f03b9b1fe42a27970cd2fa9563e340185d95bc24788feccebb402ce4e
+  md5: 7feeaa13115f56e28d968cbdcd730e04
   depends:
   - nodeenv >=1.6.0
   - nodejs
   - python
   - typing_extensions >=4.1
   - __glibc >=2.17,<3.0.a0
-  - libgcc >=14
+  - libgcc >=15
   - python_abi 3.14.* *_cp314
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/pyright?source=hash-mapping
-  size: 4103638
-  timestamp: 1767872895748
+  - pkg:pypi/pyright?source=compressed-mapping
+  run_exports: {}
+  size: 3858441
+  timestamp: 1788614296562
 - conda: https://conda.anaconda.org/conda-forge/linux-64/pyside6-6.10.1-py314hf36963e_0.conda
   sha256: 400bf53007d7fd70b4a7e060db51ebf42dbd93b7d0319944f69be6eb94b065da
   md5: 7092c03811619ce1344ea40c31328264
