@@ -1,0 +1,535 @@
+"""Tests for CappseqModel (src/inscite_py/model.py).
+
+Several tests here are regression tests for bugs found and fixed while building this
+class, rather than just spec coverage — noted in their docstrings:
+
+- `predict_clonal_fractions` never prepending the reference clone's growth rate of 0,
+  which silently broadcast a single growth rate across all clones for n_clones == 2
+  (clonal fractions were constant over time, dynamics were a no-op) and raised a
+  `TypeError` outright for n_clones >= 3.
+- `log_binom`/`log_binomial_model` relying on plain `scipy.stats.binom` (not
+  JAX-traceable) instead of `jax.scipy.stats.binom`, and not accounting for `self`
+  in `jax.vmap`'s `in_axes`.
+- A transpose mismatch between `capp_data`'s native `(n_timepoints, n_variants)` AnnData
+  layout and `compute_expected_cappseq_VAF`'s `(n_variants, n_timepoints)` output.
+- A stray debug-printing block (`if np.any(mask): ...`) that broke `jax.jit`, since it
+  required converting a traced array to a concrete Python bool.
+
+`fit()`'s tests check actual parameter recovery from simulated data (mode="dependent"),
+not just that the optimizer runs — a bug there could easily still produce a finite,
+converged-looking result.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import polars as pl
+import pytest
+from scipy.stats import binom as scipy_binom
+
+from inscite_py.model import CappseqModel
+from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure
+
+VARIANTS = ["chr1:100:A/G", "chr1:200:C/T"]
+
+
+# ---------------------------------------------------------------------------
+# Factories for CappseqData/ClonalStructure/ClonalEvolution fixtures.
+# ---------------------------------------------------------------------------
+
+
+def _capp_data(pseudotimes=(0.0, 1.0, 2.0)):
+    n = len(pseudotimes)
+    total = pl.DataFrame(
+        {"pseudotime_points": list(pseudotimes), VARIANTS[0]: [100] * n, VARIANTS[1]: [100] * n}
+    )
+    variant = pl.DataFrame(
+        {"pseudotime_points": list(pseudotimes), VARIANTS[0]: [10, 20, 30][:n], VARIANTS[1]: [5] * n}
+    )
+    return CappseqData.from_matrices(total_alleles=total, variant_alleles=variant)
+
+
+def _structure(n_clones=2):
+    clone_ids = [f"c{i}" for i in range(n_clones)]
+    proportions = [1.0 / n_clones] * n_clones
+    alt0 = [0] * n_clones
+    if n_clones > 1:
+        alt0[1] = 50
+    total = pl.DataFrame(
+        {"clone_ids": clone_ids, "relative_proportions": proportions, VARIANTS[0]: [100] * n_clones, VARIANTS[1]: [100] * n_clones}
+    )
+    variant = pl.DataFrame(
+        {"clone_ids": clone_ids, "relative_proportions": proportions, VARIANTS[0]: alt0, VARIANTS[1]: [0] * n_clones}
+    )
+    return ClonalStructure.from_matrices(total_alleles=total, variant_alleles=variant)
+
+
+def _model(pseudotimes=(0.0, 1.0, 2.0), n_clones=2):
+    return CappseqModel(capp_data=_capp_data(pseudotimes), structure=_structure(n_clones))
+
+
+def _binomial_evolution(model, *, relative_fitness=(1.2,), initial_condition=(0.5, 0.5)):
+    """A ClonalEvolution with only the fields binomial_objective actually uses —
+    clone_first_appearance/clonal_fractions/resolution are irrelevant to it and are
+    left None (see ClonalEvolution's docstring)."""
+    return ClonalEvolution(relative_fitness=jnp.array(relative_fitness), initial_condition=jnp.array(initial_condition))
+
+
+def _independent_evolution(clonal_fractions):
+    """A ClonalEvolution with only the field independent_vaf_objective actually uses —
+    relative_fitness/clone_first_appearance/resolution/initial_condition are irrelevant
+    to it and are left None."""
+    return ClonalEvolution(clonal_fractions=jnp.array(clonal_fractions))
+
+
+# ---------------------------------------------------------------------------
+# Construction / __post_init__
+# ---------------------------------------------------------------------------
+
+
+def test_construction_accepts_matching_variants():
+    _model()  # should not raise
+
+
+def test_construction_rejects_variant_mismatch():
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame({"pseudotime_points": [0.0], "chr9:1:A/G": [100]}),
+        variant_alleles=pl.DataFrame({"pseudotime_points": [0.0], "chr9:1:A/G": [10]}),
+    )
+    with pytest.raises(ValueError, match="must share the exact same variants"):
+        CappseqModel(capp_data=capp, structure=_structure())
+
+
+# ---------------------------------------------------------------------------
+# check_compatible (binomial_objective's contract)
+# ---------------------------------------------------------------------------
+
+
+def test_check_compatible_accepts_valid_evolution():
+    model = _model()
+    model.check_compatible(_binomial_evolution(model))  # should not raise
+
+
+def test_check_compatible_rejects_n_clones_mismatch():
+    model = _model(n_clones=2)
+    bad = _binomial_evolution(model, relative_fitness=(1.2, 1.3), initial_condition=(0.3, 0.3, 0.4))
+    with pytest.raises(ValueError, match="clone"):
+        model.check_compatible(bad)
+
+
+def test_check_compatible_rejects_missing_relative_fitness():
+    model = _model()
+    evolution = ClonalEvolution(initial_condition=jnp.array([0.5, 0.5]))
+    with pytest.raises(ValueError, match="relative_fitness"):
+        model.check_compatible(evolution)
+
+
+def test_check_compatible_rejects_missing_initial_condition():
+    model = _model()
+    evolution = ClonalEvolution(relative_fitness=jnp.array([1.2]))
+    with pytest.raises(ValueError, match="initial_condition"):
+        model.check_compatible(evolution)
+
+
+# ---------------------------------------------------------------------------
+# check_compatible_independent (independent_vaf_objective's contract — a
+# genuinely different one from check_compatible's, since it validates against
+# capp_data's actual observed time points, not the resolution-discretized grid)
+# ---------------------------------------------------------------------------
+
+
+def test_check_compatible_independent_accepts_valid_evolution():
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    evolution = _independent_evolution(jnp.full((2, 3), 0.5))
+    model.check_compatible_independent(evolution)  # should not raise
+
+
+def test_check_compatible_independent_rejects_n_clones_mismatch():
+    model = _model(n_clones=2)
+    evolution = _independent_evolution(jnp.full((3, 3), 1.0 / 3))
+    with pytest.raises(ValueError, match="clone"):
+        model.check_compatible_independent(evolution)
+
+
+def test_check_compatible_independent_rejects_timepoint_mismatch():
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    evolution = _independent_evolution(jnp.full((2, 5), 0.5))
+    with pytest.raises(ValueError, match="time step"):
+        model.check_compatible_independent(evolution)
+
+
+def test_check_compatible_independent_rejects_missing_clonal_fractions():
+    model = _model()
+    with pytest.raises(ValueError, match="clonal_fractions"):
+        model.check_compatible_independent(ClonalEvolution())
+
+
+# ---------------------------------------------------------------------------
+# predict_clonal_fractions / predict_clonal_fraction_timepoints
+# ---------------------------------------------------------------------------
+
+
+def test_predict_clonal_fractions_matches_hand_computation():
+    """Regression test: the reference clone's growth rate must be 0, not the same
+    rate as every other clone (see module docstring)."""
+    model = _model()
+    evolution = _binomial_evolution(model, relative_fitness=(1.2,), initial_condition=(0.5, 0.5))
+    result = model.predict_clonal_fractions(evolution, 1.0)
+    unnormalized = np.array([0.5 * np.exp(0.0), 0.5 * np.exp(np.log(1.2))])
+    expected = unnormalized / unnormalized.sum()
+    assert np.allclose(result, expected)
+
+
+def test_predict_clonal_fractions_at_pseudotime_zero_returns_initial_condition():
+    model = _model()
+    evolution = _binomial_evolution(model, relative_fitness=(1.2,), initial_condition=(0.5, 0.5))
+    result = model.predict_clonal_fractions(evolution, 0.0)
+    assert np.allclose(result, [0.5, 0.5])
+
+
+def test_predict_clonal_fractions_supports_three_clones():
+    """Regression test: used to raise TypeError (broadcasting (3,) against (2,))."""
+    model = _model(n_clones=3)
+    evolution = _binomial_evolution(model, relative_fitness=(1.2, 1.5), initial_condition=(0.3, 0.3, 0.4))
+    result = model.predict_clonal_fractions(evolution, 1.0)
+    assert result.shape == (3,)
+    assert np.isclose(float(jnp.sum(result)), 1.0)
+
+
+def test_predict_clonal_fraction_timepoints_matches_per_timepoint_calls():
+    """Regression test for the vmap wiring: batching over pseudotime must give the
+    same result as calling predict_clonal_fractions once per pseudotime."""
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    evolution = _binomial_evolution(model)
+    pseudotimes = jnp.array([0.0, 1.0, 2.0])
+    per_call = jnp.stack([model.predict_clonal_fractions(evolution, t) for t in pseudotimes], axis=1)
+    vmapped = model.predict_clonal_fraction_timepoints(evolution, pseudotimes)
+    assert jnp.allclose(per_call, vmapped)
+
+
+# ---------------------------------------------------------------------------
+# log_binom / log_binomial_model
+# ---------------------------------------------------------------------------
+
+
+def test_log_binom_matches_scipy_reference():
+    model = _model()
+    result = model.log_binom(jnp.array(5.0), jnp.array(10.0), jnp.array(0.5))
+    assert np.isclose(float(result), scipy_binom.logpmf(5, 10, 0.5))
+
+
+@pytest.mark.parametrize(
+    "supporting_reads,depth,vaf",
+    [(5.0, 0.0, 0.5), (5.0, 10.0, float("nan")), (float("nan"), 10.0, 0.5)],
+)
+def test_log_binom_zero_for_invalid_entries(supporting_reads, depth, vaf):
+    model = _model()
+    result = model.log_binom(jnp.array(supporting_reads), jnp.array(depth), jnp.array(vaf))
+    assert float(result) == 0.0
+
+
+def test_log_binomial_model_matches_scipy_elementwise():
+    """Regression test for the double-vmap: self must not be batched (in_axes), and
+    jax.scipy.stats.binom must be used, not plain scipy.stats (not JAX-traceable)."""
+    model = _model()
+    supporting_reads = jnp.array([[5.0, 3.0], [2.0, 0.0]])
+    depth = jnp.array([[10.0, 10.0], [10.0, 0.0]])
+    vaf = jnp.array([[0.5, 0.3], [0.2, 0.5]])
+    result = model.log_binomial_model(supporting_reads, depth, vaf)
+    expected = np.array(
+        [
+            [scipy_binom.logpmf(5, 10, 0.5), scipy_binom.logpmf(3, 10, 0.3)],
+            [scipy_binom.logpmf(2, 10, 0.2), 0.0],  # depth == 0 -> invalid -> 0
+        ]
+    )
+    assert result.shape == (2, 2)
+    assert np.allclose(result, expected)
+
+
+# ---------------------------------------------------------------------------
+# compute_expected_cappseq_VAF
+# ---------------------------------------------------------------------------
+
+
+def test_compute_expected_cappseq_VAF_matches_hand_computation():
+    model = _model()  # structure: c0 has 0 alt alleles for both variants, c1 has 50 for VARIANTS[0]
+    clonal_fractions = jnp.array([[0.4], [0.6]])
+    result = model.compute_expected_cappseq_VAF(model.structure, clonal_fractions)
+    # VARIANTS[0]: alt = 0*0.4 + 50*0.6 = 30, total = 100*0.4 + 100*0.6 = 100 -> VAF 0.3
+    # VARIANTS[1]: alt = 0, total = 100 -> VAF 0.0
+    assert np.allclose(result, [[0.3], [0.0]])
+
+
+def test_compute_expected_cappseq_VAF_nan_when_total_alleles_zero():
+    capp = _capp_data(pseudotimes=(0.0,))
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame({"clone_ids": ["c0", "c1"], "relative_proportions": [0.5, 0.5], VARIANTS[0]: [0, 0], VARIANTS[1]: [0, 0]}),
+        variant_alleles=pl.DataFrame({"clone_ids": ["c0", "c1"], "relative_proportions": [0.5, 0.5], VARIANTS[0]: [0, 0], VARIANTS[1]: [0, 0]}),
+    )
+    model = CappseqModel(capp_data=capp, structure=structure)
+    result = model.compute_expected_cappseq_VAF(model.structure, jnp.array([[0.5], [0.5]]))
+    assert bool(jnp.all(jnp.isnan(result)))
+
+
+# ---------------------------------------------------------------------------
+# binomial_objective
+# ---------------------------------------------------------------------------
+
+
+def _minimal_binomial_model():
+    """1 timepoint, 1 variant, 2 clones — small enough to hand-compute exactly."""
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame({"pseudotime_points": [0.0], VARIANTS[0]: [100]}),
+        variant_alleles=pl.DataFrame({"pseudotime_points": [0.0], VARIANTS[0]: [30]}),
+    )
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame({"clone_ids": ["c0", "c1"], "relative_proportions": [0.5, 0.5], VARIANTS[0]: [100, 100]}),
+        variant_alleles=pl.DataFrame({"clone_ids": ["c0", "c1"], "relative_proportions": [0.5, 0.5], VARIANTS[0]: [0, 50]}),
+    )
+    return CappseqModel(capp_data=capp, structure=structure)
+
+
+def test_binomial_objective_matches_hand_computation():
+    """Regression test for the capp_data/VAF transpose mismatch: an orientation bug
+    here would still produce *a* finite number, so this checks the exact value, not
+    just that it runs."""
+    model = _minimal_binomial_model()
+    # relative_fitness=1.0 and pseudotime=0.0 both make growth irrelevant, isolating
+    # the VAF/binomial-likelihood plumbing being tested here from the growth model.
+    evolution = _binomial_evolution(model, relative_fitness=(1.0,), initial_condition=(0.5, 0.5))
+    result = model.binomial_objective(evolution)
+
+    vaf = 25.0 / 100.0  # alt = 0*0.5 + 50*0.5 = 25, total = 100*0.5 + 100*0.5 = 100
+    eps = 1e-7
+    vaf_scaled = vaf * (1 - 2 * eps) + eps
+    expected = -scipy_binom.logpmf(30, 100, vaf_scaled)
+    assert np.isclose(float(result), expected)
+
+
+def test_binomial_objective_is_differentiable():
+    model = _minimal_binomial_model()
+    evolution = _binomial_evolution(model, relative_fitness=(1.2,), initial_condition=(0.5, 0.5))
+
+    def objective(relative_fitness, initial_condition):
+        candidate = ClonalEvolution(
+            relative_fitness=relative_fitness,
+            clone_first_appearance=evolution.clone_first_appearance,
+            clonal_fractions=evolution.clonal_fractions,
+            resolution=evolution.resolution,
+            initial_condition=initial_condition,
+        )
+        return model.binomial_objective(candidate)
+
+    value, grads = jax.value_and_grad(objective, argnums=(0, 1))(
+        evolution.relative_fitness, evolution.initial_condition
+    )
+    assert np.isfinite(value)
+    assert all(np.all(np.isfinite(g)) for g in grads)
+    assert not np.allclose(grads[1], 0.0)  # a real, non-trivial gradient
+
+
+def test_binomial_objective_is_jit_compatible():
+    """Regression test for the `if np.any(mask): ...` debug block, which broke
+    jax.jit with TracerBoolConversionError."""
+    model = _minimal_binomial_model()
+    evolution = _binomial_evolution(model, relative_fitness=(1.2,), initial_condition=(0.5, 0.5))
+
+    def objective(relative_fitness):
+        candidate = ClonalEvolution(
+            relative_fitness=relative_fitness,
+            clone_first_appearance=evolution.clone_first_appearance,
+            clonal_fractions=evolution.clonal_fractions,
+            resolution=evolution.resolution,
+            initial_condition=evolution.initial_condition,
+        )
+        return model.binomial_objective(candidate)
+
+    eager = objective(evolution.relative_fitness)
+    jitted = jax.jit(objective)(evolution.relative_fitness)
+    assert np.isclose(float(eager), float(jitted))
+
+
+def test_binomial_objective_ignores_clonal_fractions_and_resolution_fields():
+    """binomial_objective (now always the appearance-aware implementation) derives
+    fractions from relative_fitness/initial_condition/clone_first_appearance —
+    clonal_evolution.clonal_fractions/resolution are irrelevant to it (they matter for
+    independent_vaf_objective/check_compatible_independent instead). clone_first_appearance
+    itself is deliberately NOT varied here — unlike clonal_fractions/resolution, it does
+    change the result (see test_binomial_objective_with_all_founders_matches_classic_growth_model)."""
+    model = _model()
+    evolution_a = ClonalEvolution(
+        relative_fitness=jnp.array([1.2]), initial_condition=jnp.array([0.5, 0.5]),
+        clone_first_appearance=jnp.zeros(2),
+    )
+    evolution_b = ClonalEvolution(
+        relative_fitness=evolution_a.relative_fitness,
+        clone_first_appearance=evolution_a.clone_first_appearance,
+        clonal_fractions=jnp.ones((2, 7)) * 0.9,  # arbitrary shape — irrelevant field, never read
+        resolution=5,
+        initial_condition=evolution_a.initial_condition,
+    )
+    assert np.isclose(float(model.binomial_objective(evolution_a)), float(model.binomial_objective(evolution_b)))
+
+
+def test_binomial_objective_with_all_founders_matches_classic_growth_model():
+    """binomial_objective is now always the appearance-aware implementation — the old,
+    appearance-independent version was deliberately discontinued. This verifies that
+    setting every clone's clone_first_appearance to the earliest observed pseudotime (0)
+    makes it reduce exactly to the classic growth-rate computation
+    (predict_clonal_fraction_timepoints + _neg_log_likelihood, with no per-clone
+    appearance-time distinctions at all) — i.e. nothing was lost by discontinuing it."""
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    pseudotimes = jnp.array([0.0, 1.0, 2.0])
+    evolution = ClonalEvolution(
+        relative_fitness=jnp.array([1.2]), initial_condition=jnp.array([0.5, 0.5]),
+        clone_first_appearance=jnp.zeros(2),
+    )
+
+    expected_fractions = model.predict_clonal_fraction_timepoints(evolution, pseudotimes)
+    expected = model._neg_log_likelihood(expected_fractions)
+    actual = model.binomial_objective(evolution)
+
+    assert np.isclose(float(actual), float(expected))
+
+
+# ---------------------------------------------------------------------------
+# independent_vaf_objective
+# ---------------------------------------------------------------------------
+
+
+def test_independent_vaf_objective_matches_hand_computation():
+    model = _minimal_binomial_model()
+    evolution = _independent_evolution([[0.4], [0.6]])
+    result = model.independent_vaf_objective(evolution)
+
+    vaf = 30.0 / 100.0  # alt = 0*0.4 + 50*0.6 = 30, total = 100*0.4 + 100*0.6 = 100
+    eps = 1e-7
+    vaf_scaled = vaf * (1 - 2 * eps) + eps
+    expected = -scipy_binom.logpmf(30, 100, vaf_scaled)
+    assert np.isclose(float(result), expected)
+
+
+def test_independent_vaf_objective_is_differentiable():
+    model = _model()
+    evolution = _independent_evolution([[0.5, 0.4, 0.3], [0.5, 0.6, 0.7]])
+
+    def objective(clonal_fractions):
+        candidate = ClonalEvolution(
+            relative_fitness=evolution.relative_fitness,
+            clone_first_appearance=evolution.clone_first_appearance,
+            clonal_fractions=clonal_fractions,
+            resolution=evolution.resolution,
+            initial_condition=evolution.initial_condition,
+        )
+        return model.independent_vaf_objective(candidate)
+
+    value, grad = jax.value_and_grad(objective)(evolution.clonal_fractions)
+    assert np.isfinite(value)
+    assert grad.shape == evolution.clonal_fractions.shape
+    assert np.all(np.isfinite(grad))
+
+
+def test_independent_vaf_objective_is_jit_compatible():
+    model = _model()
+    evolution = _independent_evolution([[0.5, 0.4, 0.3], [0.5, 0.6, 0.7]])
+
+    def objective(clonal_fractions):
+        candidate = ClonalEvolution(
+            relative_fitness=evolution.relative_fitness,
+            clone_first_appearance=evolution.clone_first_appearance,
+            clonal_fractions=clonal_fractions,
+            resolution=evolution.resolution,
+            initial_condition=evolution.initial_condition,
+        )
+        return model.independent_vaf_objective(candidate)
+
+    eager = objective(evolution.clonal_fractions)
+    jitted = jax.jit(objective)(evolution.clonal_fractions)
+    assert np.isclose(float(eager), float(jitted))
+
+
+# ---------------------------------------------------------------------------
+# fit() — all four mode / fix_initial_timepoint combinations
+# ---------------------------------------------------------------------------
+
+
+def _dependent_fit_fixture(
+    *, true_relative_fitness, true_initial_condition, depth=300, pseudotimes=(0.0, 1.0, 2.0, 3.0, 4.0), seed=0
+):
+    """A CappseqModel whose capp_data is simulated from known ground-truth dynamics —
+    for testing that fit(mode="dependent") actually recovers those parameters, not
+    just that the optimizer converges to *some* finite value."""
+    n = len(pseudotimes)
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame(
+            {"clone_ids": ["c0", "c1"], "relative_proportions": list(true_initial_condition), VARIANTS[0]: [100, 100], VARIANTS[1]: [100, 100]}
+        ),
+        variant_alleles=pl.DataFrame(
+            {"clone_ids": ["c0", "c1"], "relative_proportions": list(true_initial_condition), VARIANTS[0]: [0, 100], VARIANTS[1]: [0, 0]}
+        ),
+    )
+    scaffold_capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame({"pseudotime_points": list(pseudotimes), VARIANTS[0]: [depth] * n, VARIANTS[1]: [depth] * n}),
+        variant_alleles=pl.DataFrame({"pseudotime_points": list(pseudotimes), VARIANTS[0]: [0] * n, VARIANTS[1]: [0] * n}),
+    )
+    scaffold_model = CappseqModel(capp_data=scaffold_capp, structure=structure)
+    true_evolution = ClonalEvolution(
+        relative_fitness=jnp.array(true_relative_fitness),
+        clone_first_appearance=jnp.zeros(2, dtype=int),
+        clonal_fractions=jnp.zeros((2, 1)),
+        resolution=1,
+        initial_condition=jnp.array(true_initial_condition),
+    )
+    true_fractions = scaffold_model.predict_clonal_fraction_timepoints(true_evolution, jnp.array(pseudotimes))
+    true_vafs = scaffold_model.compute_expected_cappseq_VAF(structure, true_fractions)
+
+    rng = np.random.default_rng(seed)
+    simulated_supporting = rng.binomial(depth, np.array(true_vafs[0])).tolist()
+
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame({"pseudotime_points": list(pseudotimes), VARIANTS[0]: [depth] * n, VARIANTS[1]: [depth] * n}),
+        variant_alleles=pl.DataFrame({"pseudotime_points": list(pseudotimes), VARIANTS[0]: simulated_supporting, VARIANTS[1]: [0] * n}),
+    )
+    return CappseqModel(capp_data=capp, structure=structure)
+
+
+def test_fit_independent_free_all_timepoints():
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    evolution, result = model.fit(mode="independent", fix_initial_timepoint=False, n_restarts=2, random_seed=0)
+    assert result.success
+    assert evolution.clonal_fractions.shape == (2, 3)  # 2 clones, 3 time points, none fixed
+    assert evolution.relative_fitness is None  # irrelevant to independent mode
+    assert np.allclose(evolution.clonal_fractions.sum(axis=0), 1.0, atol=1e-4)
+
+
+def test_fit_independent_fix_initial_timepoint():
+    model = _model(pseudotimes=(0.0, 1.0, 2.0))
+    evolution, result = model.fit(mode="independent", fix_initial_timepoint=True, n_restarts=2, random_seed=0)
+    assert result.success
+    assert evolution.clonal_fractions.shape == (2, 3)  # t=0 fixed but still present in the full matrix
+    assert np.allclose(evolution.clonal_fractions.sum(axis=0), 1.0, atol=1e-4)
+
+
+def test_fit_dependent_free_initial_condition_recovers_parameters():
+    model = _dependent_fit_fixture(true_relative_fitness=[1.5], true_initial_condition=[0.7, 0.3])
+    evolution, result = model.fit(mode="dependent", fix_initial_timepoint=False, n_restarts=8, random_seed=1)
+    assert result.success
+    assert evolution.clonal_fractions is None  # irrelevant to dependent mode
+    assert np.isclose(evolution.relative_fitness[0], 1.5, atol=0.1)
+    assert np.allclose(evolution.initial_condition, [0.7, 0.3], atol=0.05)
+    assert np.isclose(evolution.initial_condition.sum(), 1.0, atol=1e-4)
+
+
+def test_fit_dependent_fix_initial_timepoint_recovers_relative_fitness():
+    model = _dependent_fit_fixture(true_relative_fitness=[1.5], true_initial_condition=[0.7, 0.3])
+    evolution, result = model.fit(mode="dependent", fix_initial_timepoint=True, n_restarts=8, random_seed=1)
+    assert result.success
+    assert evolution.relative_fitness.shape == (1,)  # only relative_fitness is free
+    assert np.isclose(evolution.relative_fitness[0], 1.5, atol=0.1)
+    assert np.allclose(evolution.initial_condition, [0.7, 0.3])  # fixed at structure's own value
+
+
+def test_fit_rejects_unknown_mode():
+    model = _model()
+    with pytest.raises(ValueError, match="mode"):
+        model.fit(mode="bogus")

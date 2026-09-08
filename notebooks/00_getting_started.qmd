@@ -1,0 +1,257 @@
+---
+title: "Getting Started"
+subtitle: "Simulate a clonal evolution, then recover it by fitting CAPP-seq data"
+author: "Johannes Gawron Wegner, CBG-ETH Zurich"
+date: "2026-09-08"
+format:
+  html:
+    code-fold: false
+    toc: true
+execute:
+  freeze: auto
+jupyter: python3
+---
+
+## Overview
+
+This notebook walks through the two core things INSCITE-py does:
+
+1. **Simulate** a ground-truth clonal evolution and the longitudinal CAPP-seq reads it
+   would produce (`SimulationData.simulate`).
+2. **Fit** a `CappseqModel` back to those simulated reads, and compare the fitted clonal
+   trajectory to the ground truth (`CappseqModel.fit`).
+
+Both a `ClonalEvolution` (whether ground truth or fitted) know their own pseudotime axis
+and can plot themselves directly with `ClonalEvolution.plot_fish()` — no extra data needed.
+
+```{python}
+#| label: setup
+#| echo: true
+
+import numpy as np
+import jax.numpy as jnp
+
+from inscite_py import __version__
+from inscite_py.simulate import SimulationData
+from inscite_py.model import CappseqModel
+
+print(f"INSCITE-py version: {__version__}")
+```
+
+## Simulating a clonal evolution
+
+We simulate three clones: a reference clone (clone 0, fitness 1.0 by convention) and two
+others — one fitter, one less fit — observed over 6 pseudotime points.
+
+```{python}
+#| label: simulate
+#| echo: true
+
+rng = np.random.default_rng(42)
+
+simulation = SimulationData.simulate(
+    relative_fitness=jnp.array([1.3, 0.8]),
+    n_variants=12,
+    n_pseudotime_points=6,
+    sequencing_depth_n=30.0,
+    sequencing_depth_p=0.4,
+    rng=rng,
+)
+
+print("Ground-truth relative fitness:", simulation.clonal_evolution.relative_fitness)
+print("Ground-truth initial condition:", simulation.clonal_evolution.initial_condition)
+print("Clone first appearance:", simulation.clonal_evolution.clone_first_appearance)
+```
+
+### Plotting the ground truth
+
+`simulation.clonal_evolution` already carries its own `pseudotime_points` (copied from the
+simulated `capp_data` at construction time), so it can plot itself directly:
+
+```{python}
+#| label: plot-ground-truth
+#| echo: true
+#| fig-cap: "Ground-truth clonal trajectory"
+
+simulation.clonal_evolution.plot_fish(title="Ground Truth")
+```
+
+## Fitting the simulated CAPP-seq data
+
+Now we pretend we only observed `simulation.capp_data` (the simulated reads) and
+`simulation.structure` (the clonal genotype), and try to recover the clonal dynamics with
+`CappseqModel.fit(mode="dependent")` — the growth-rate model, the same one used to
+simulate the ground truth.
+
+```{python}
+#| label: fit
+#| echo: true
+
+model = CappseqModel(simulation.capp_data, simulation.structure)
+fitted_evolution, optimize_result = model.fit(mode="dependent", n_restarts=10, random_seed=42)
+
+print("Fit succeeded:", optimize_result.success)
+print("Fitted relative fitness:", fitted_evolution.relative_fitness)
+print("Fitted initial condition:", fitted_evolution.initial_condition)
+```
+
+### Plotting the fit
+
+The fitted `ClonalEvolution` also carries its own `pseudotime_points` (populated by
+`fit()` from `simulation.capp_data`), so it plots itself the same way:
+
+```{python}
+#| label: plot-fit
+#| echo: true
+#| fig-cap: "Fitted clonal trajectory"
+
+fitted_evolution.plot_fish(title="Fitted")
+```
+
+### Ground truth vs. fit, side by side
+
+```{python}
+#| label: plot-side-by-side
+#| echo: true
+#| fig-cap: "Ground truth (left) vs. fitted (right)"
+
+import matplotlib.pyplot as plt
+
+fig, (ax_truth, ax_fit) = plt.subplots(1, 2, figsize=(20, 7))
+simulation.clonal_evolution.plot_fish(ax=ax_truth, title="Ground Truth")
+fitted_evolution.plot_fish(ax=ax_fit, title="Fitted")
+plt.tight_layout()
+plt.show()
+```
+
+## Fitting without a growth-rate model
+
+`CappseqModel.fit(mode="independent")` fits free, per-timepoint clone fractions
+directly, with no assumption that fractions follow a growth-rate model at all — a
+useful model-free baseline to compare the `mode="dependent"` fit above against.
+
+```{python}
+#| label: fit-independent
+#| echo: true
+
+independent_evolution, independent_result = model.fit(
+    mode="independent", n_restarts=10, random_seed=42
+)
+
+print("Fit succeeded:", independent_result.success)
+```
+
+```{python}
+#| label: plot-independent
+#| echo: true
+#| fig-cap: "Independent per-timepoint fit"
+
+independent_evolution.plot_fish(title="Independent Per-Timepoint Fit")
+```
+
+## Subclones appearing partway through history
+
+So far every clone was already present at the first pseudotime point. With
+`new_subclones=True` (the default) and enough pseudotime points, subclones can instead
+first appear partway through the simulated history — `clone_first_appearance` records
+when, and `plot_fish` shows each such clone's fraction as exactly 0 beforehand.
+
+```{python}
+#| label: simulate-appearing-subclones
+#| echo: true
+
+rng_appearing = np.random.default_rng(156)
+
+appearing_simulation = SimulationData.simulate(
+    relative_fitness=jnp.array([2.5, 1.0, 0.7]),
+    n_variants=12,
+    n_pseudotime_points=10,
+    sequencing_depth_n=30.0,
+    sequencing_depth_p=0.4,
+    rng=rng_appearing,
+    new_subclones=True,
+    min_founding_clones=2,
+)
+
+print("Clone first appearance:", appearing_simulation.clonal_evolution.clone_first_appearance)
+```
+
+```{python}
+#| label: plot-appearing-subclones
+#| echo: true
+#| fig-cap: "Ground truth with subclones appearing partway through"
+
+appearing_simulation.clonal_evolution.plot_fish(title="Subclones Appearing Over Time")
+```
+
+### Fitting this data, both modes
+
+Same recipe as before — `CappseqModel.fit()` with `mode="dependent"` and
+`mode="independent"` — applied to `appearing_simulation.capp_data`/`.structure` instead.
+
+```{python}
+#| label: fit-appearing-dependent
+#| echo: true
+
+appearing_model = CappseqModel(appearing_simulation.capp_data, appearing_simulation.structure)
+appearing_fitted_dependent, appearing_dependent_result = appearing_model.fit(
+    mode="dependent", n_restarts=10, random_seed=42
+)
+
+print("Fit succeeded:", appearing_dependent_result.success)
+```
+
+`CappseqModel._compute_clonal_first_appearance` is a heuristic, not a fit — it reads off
+the earliest pseudotime at which any of a clone's distinguishing variants have nonzero
+observed VAF. It can misfire when a variant happens to be shared with an
+already-present clone, since it can't tell which clone's presence is responsible for an
+observed read (see the comparison below). The growth-rate fit itself is still
+reasonable regardless (see the fitness values printed below vs. the true `[2.5, 1.0,
+0.7]`); it's specifically the appearance-time detection that's fooled here.
+
+```{python}
+#| label: print-appearing-dependent-fitness
+#| echo: true
+
+print("True relative fitness:", appearing_simulation.clonal_evolution.relative_fitness)
+print("Fitted relative fitness:", appearing_fitted_dependent.relative_fitness)
+```
+
+```{python}
+#| label: fit-appearing-independent
+#| echo: true
+
+appearing_fitted_independent, appearing_independent_result = appearing_model.fit(
+    mode="independent", n_restarts=10, random_seed=42
+)
+
+print("Fit succeeded:", appearing_independent_result.success)
+print("Independent-mode clone first appearance:", appearing_fitted_independent.clone_first_appearance)
+```
+
+Note that the independent-mode value above is not really "inferred" — `mode="independent"`
+has no growth-rate model and thus no concept of an appearance time at all;
+`ClonalEvolution.__post_init__` just fills it with zeros as a placeholder default whenever
+`clone_first_appearance` isn't otherwise supplied. Compare all three side by side:
+
+```{python}
+#| label: print-appearing-all-three-appearances
+#| echo: true
+
+print("Ground truth:            ", appearing_simulation.clonal_evolution.clone_first_appearance)
+print("Dependent-mode recovered: ", appearing_fitted_dependent.clone_first_appearance)
+print("Independent-mode (n/a):   ", appearing_fitted_independent.clone_first_appearance)
+```
+
+```{python}
+#| label: plot-appearing-all-three
+#| echo: true
+#| fig-cap: "Ground truth vs. dependent fit vs. independent fit"
+
+fig, (ax_truth, ax_dependent, ax_independent) = plt.subplots(1, 3, figsize=(28, 7))
+appearing_simulation.clonal_evolution.plot_fish(ax=ax_truth, title="Ground Truth")
+appearing_fitted_dependent.plot_fish(ax=ax_dependent, title="Dependent Fit")
+appearing_fitted_independent.plot_fish(ax=ax_independent, title="Independent Fit")
+plt.tight_layout()
+plt.show()
+```

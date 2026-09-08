@@ -1,8 +1,11 @@
-"""Tests for VariantData and its subclasses: CappseqData, SingleCellData, ClonalStructure.
+"""Tests for VariantData and its subclasses (CappseqData, SingleCellData, ClonalStructure)
+and for ClonalEvolution.
 
 Several tests here are regression tests for bugs found and fixed during development —
 noted in their docstrings — rather than just spec coverage.
 """
+
+import logging
 
 import anndata as ad
 import numpy as np
@@ -12,6 +15,7 @@ import pytest
 
 from inscite_py.types import (
     CappseqData,
+    ClonalEvolution,
     ClonalStructure,
     SingleCellData,
     anndata_matrix_to_polars,
@@ -210,6 +214,37 @@ def test_cappseq_data_requires_pseudotime_column():
         CappseqData(data)
 
 
+def test_cappseq_data_sorts_out_of_order_pseudotimes(caplog):
+    """Regression test: many downstream computations (CappseqModel's growth-model
+    methods) assume capp_data's pseudotimes are ascending but nothing previously
+    enforced it. Values are chosen so each row is uniquely identifiable, confirming
+    the whole row (obs + every layer) moves together, not just the pseudotime column."""
+    total_alleles = pd.DataFrame(
+        {"pseudotime_points": [2.0, 0.0, 1.0], "chr1:100:C/T": [100, 100, 100], "chr1:200:A/G": [100, 100, 100]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"pseudotime_points": [2.0, 0.0, 1.0], "chr1:100:C/T": [20, 0, 10], "chr1:200:A/G": [0, 0, 0]}
+    )
+
+    with caplog.at_level(logging.WARNING):
+        data = CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+
+    assert "not sorted ascending" in caplog.text
+    assert data.data.obs["pseudotime_points"].tolist() == [0.0, 1.0, 2.0]
+    # The row that originally carried variant_alleles=0 had pseudotime=0.0, the row
+    # carrying 10 had pseudotime=1.0, and 20 had pseudotime=2.0 — so after sorting by
+    # pseudotime ascending, this column should read [0, 10, 20], not the original
+    # input order [20, 0, 10].
+    assert data.data.layers["variant_alleles"][:, 0].tolist() == [0, 10, 20]
+
+
+def test_cappseq_data_already_sorted_pseudotimes_no_reorder_warning(caplog):
+    total_alleles, variant_alleles = _capp_matrices()  # already ascending: [0.0, 1.0]
+    with caplog.at_level(logging.WARNING):
+        CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    assert "not sorted ascending" not in caplog.text
+
+
 def test_cappseq_data_from_csv_round_trip(tmp_path):
     total_alleles, variant_alleles = _capp_matrices()
     total_alleles_path = tmp_path / "total_alleles.csv"
@@ -331,14 +366,15 @@ def test_clonal_structure_rejects_negative_relative_proportions():
         ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
 
 
-def test_clonal_structure_renormalizes_and_warns_when_not_summing_to_one():
+def test_clonal_structure_renormalizes_and_warns_when_not_summing_to_one(caplog):
     total_alleles, variant_alleles = _clonal_structure_matrices()
     total_alleles["relative_proportions"] = [0.6, 0.6]
     variant_alleles["relative_proportions"] = [0.6, 0.6]
 
-    with pytest.warns(UserWarning, match="renormalizing"):
+    with caplog.at_level(logging.WARNING):
         structure = ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
 
+    assert "renormalizing" in caplog.text
     assert structure.data.obs["relative_proportions"].tolist() == pytest.approx([0.5, 0.5])
 
 
@@ -427,3 +463,42 @@ def test_from_scdna_drops_nan_cells_before_averaging():
 
     assert not np.isnan(structure.data.layers["variant_alleles"]).any()
     assert structure.data.layers["variant_alleles"].ravel().tolist() == pytest.approx([5.0, 0.0])
+
+
+def test_clonal_evolution_rejects_initial_condition_shape_mismatch():
+    with pytest.raises(ValueError, match="initial_condition"):
+        ClonalEvolution(
+            relative_fitness=np.array([1.2]),
+            clone_first_appearance=np.array([0, 1]),
+            clonal_fractions=np.zeros((2, 3)),
+            resolution=1,
+            initial_condition=np.array([0.5, 0.5, 0.1]),  # shape (3,), n_clones is 2
+        )
+
+
+def test_clonal_evolution_accepts_matching_initial_condition_shape():
+    ClonalEvolution(
+        relative_fitness=np.array([1.2]),
+        clone_first_appearance=np.array([0, 1]),
+        clonal_fractions=np.zeros((2, 3)),
+        resolution=1,
+        initial_condition=np.array([0.5, 0.5]),
+    )
+
+
+def test_clonal_evolution_allows_all_fields_none():
+    """Every field is optional — which ones are set depends on which CappseqModel fit
+    mode this is for (see ClonalEvolution's docstring); an all-None instance itself
+    isn't an error, since there's nothing to validate."""
+    ClonalEvolution()
+
+
+def test_clonal_evolution_allows_a_single_field_set():
+    """Only clonal_fractions set (independent_vaf_objective's contract) — no other
+    field to cross-check n_clones against, so this must not raise."""
+    ClonalEvolution(clonal_fractions=np.zeros((3, 5)))
+
+
+def test_clonal_evolution_rejects_inconsistent_n_clones_across_provided_fields():
+    with pytest.raises(ValueError, match="Inconsistent n_clones"):
+        ClonalEvolution(relative_fitness=np.array([1.2]), clonal_fractions=np.zeros((5, 3)))

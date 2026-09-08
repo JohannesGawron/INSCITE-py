@@ -1,19 +1,484 @@
-"""Model to handle scDNA-seq data only."""
-from inscite_py import SingleCellData, ClonalStructure
+"""CappseqModel pairs a fixed CappseqData + ClonalStructure and evaluates/fits
+ClonalEvolution candidates against them (`binomial_objective`, `independent_vaf_objective`,
+`fit`). SingleCellModel (scDNA-seq inference/simulation) is still an early scaffold.
 
-@dataclass()
+`_optimize_parameters` (multi-restart SLSQP) is ported unmodified from the now-retired
+`inscite_py.model_legacy.plot_fish`. The pure growth/VAF math (`predict_clonal_fractions`,
+`predict_clonal_fraction_timepoints`, `predict_clonal_fractions_with_appearing_subclones`,
+`compute_expected_cappseq_VAF`) lives in `growth.py` — `CappseqModel` re-exposes it under
+these same names as thin `staticmethod` aliases, so existing call sites are unaffected;
+`simulate.py` (the generative counterpart) calls `growth.py` directly instead, without
+depending on any of `CappseqModel`'s fit-only machinery.
+
+Placeholder/scaffolding: `SingleCellModel` is not implemented beyond its constructor
+guard. Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
+any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
+"""
+
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import polars as pl
+from scipy.optimize import minimize
+
+from inscite_py import growth
+from inscite_py.types import (
+    _LAYER_TOTAL_ALLELES,
+    _LAYER_VARIANT_ALLELES,
+    _OBS_CLONE_ID_COL,
+    _OBS_PSEUDOTIME_COL,
+    _OBS_RELATIVE_PROPORTION_COL,
+    SingleCellData,
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    anndata_matrix_to_polars,
+)
+
+@dataclass(frozen=True)
 class SingleCellModel:
     """Inference from and simulation of scDNA-seq data"""
-    single_cell_data: SingleCellData = None
-    clonal_structure: ClonalStructure = None
+    single_cell_data: SingleCellData | None = None
+    clonal_structure: ClonalStructure | None = None
 
     def __post_init__(self):
         if self.single_cell_data is None and self.clonal_structure is None:
             raise ValueError("Please provide either single_cell_data or clonal_structure for the SingleCellModel.")
-        
-    def assign_cells_by_max_likelihood(sc: SingleCellData, structure: ClonalStructure, model) -> None:
-    raise NotImplementedError("Define a likelihood model first, and resolve how .")
+
+    def assign_cells_by_max_likelihood(self, sc: SingleCellData, structure: ClonalStructure, model) -> None:
+        raise NotImplementedError("Define a likelihood model first, and resolve how .")
 
 
-@dataclass()
-class C:
+def _optimize_parameters(
+    binomial_objective: callable,
+    initial_guess: np.ndarray,
+    bounds: list,
+    constraints: list = None,
+    n_restarts: int = 10,
+    random_seed: int = None,
+) -> float:
+    """
+    Optimize parameters for the ctDNA model using multiple random restarts.
+
+    Args:
+        binomial_objective (callable): The objective function to minimize.
+        initial_guess (np.ndarray): Initial guess for the optimizer.
+        bounds (list): Bounds for the optimizer.
+        constraints (list, optional): Constraints for the optimizer. Defaults to None.
+        n_restarts (int, optional): Number of random restarts. Defaults to 10.
+        random_seed (int, optional): Random seed for reproducibility. Defaults to 42.
+
+    Returns:
+        scipy.optimize.OptimizeResult: The best optimization result found.
+    """
+    if random_seed is not None:
+        np.random.seed(random_seed)
+    best_result = None
+    for _ in range(n_restarts):
+        initial_guess_perturbed = initial_guess * (1 + 0.1 * np.random.randn(len(initial_guess)))
+        result = minimize(
+            binomial_objective,
+            initial_guess_perturbed,
+            method="SLSQP",
+            bounds=bounds,
+            constraints=constraints,
+            jac=True,
+            options={"ftol": 1e-9, "maxiter": 1000},
+        )
+        if best_result is None or result.fun < best_result.fun:
+            best_result = result
+
+    return best_result
+
+
+@dataclass(frozen=True)
+class CappseqModel:
+    """CAPP-seq clonal-dynamics log-likelihood for a fixed `capp_data` + `structure` pair.
+
+    Attributes:
+        capp_data: Observed longitudinal CAPP-seq reads.
+        structure: The (fixed) clonal genotype to evaluate dynamics against.
+
+    `capp_data` and `structure` must already share the exact same variants, in the exact
+    same order — checked at construction. Reconciling two independently-produced variant
+    sets is `reconcile_variants`'s job (see `types.py`), not this class's; this class
+    assumes that's already been done.
+
+    Deliberately stateless with respect to model parameters: a `ClonalEvolution` (the thing
+    an optimizer/MH sampler searches over) is never stored on `self` — it's passed as an
+    argument to `binomial_objective`/`predict_clonal_fractions` each time, so evaluating a
+    new candidate never requires rebuilding this instance. `binomial_objective` is verified
+    differentiable (`jax.grad`/`value_and_grad`) and `jax.jit`-compatible.
+    """
+
+    capp_data: CappseqData
+    structure: ClonalStructure
+
+    def __post_init__(self) -> None:
+        capp_variants = list(self.capp_data.variant_names)
+        structure_variants = list(self.structure.variant_names)
+        if capp_variants != structure_variants:
+            raise ValueError(
+                "capp_data and structure must share the exact same variants, in the exact "
+                "same order (see reconcile_variants) — got "
+                f"{len(capp_variants)} vs. {len(structure_variants)} variants, "
+                f"{'same set, different order' if set(capp_variants) == set(structure_variants) else 'different sets'}."
+            )
+
+    def check_compatible_independent(self, evolution: ClonalEvolution) -> None:
+        """Validate `evolution` for `independent_vaf_objective`, which needs
+        `clonal_fractions` (used directly, no growth-rate model) — a different contract
+        than `check_compatible`'s (which needs `relative_fitness`/`initial_condition`
+        instead). A `ClonalEvolution` valid for one is not necessarily valid for the other.
+
+        Raises:
+            ValueError: if `clonal_fractions` is `None`, has the wrong shape, or
+                `pseudotime_points` (if set) doesn't match `capp_data`'s observed
+                pseudotimes.
+        """
+        if evolution.clonal_fractions is None:
+            raise ValueError("evolution.clonal_fractions is required for independent_vaf_objective.")
+        n_clones = self.structure.n_clones
+        if evolution.clonal_fractions.shape[0] != n_clones:
+            raise ValueError(
+                f"evolution.clonal_fractions has {evolution.clonal_fractions.shape[0]} clone(s), "
+                f"structure has {n_clones}."
+            )
+        n_timepoints = len(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL])
+        if evolution.clonal_fractions.shape[1] != n_timepoints:
+            raise ValueError(
+                f"evolution.clonal_fractions has {evolution.clonal_fractions.shape[1]} time step(s), "
+                f"capp_data has {n_timepoints} observed time point(s)."
+            )
+        observed_pseudotimes = np.asarray(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy())
+        if evolution.pseudotime_points is not None and not np.array_equal(
+            np.asarray(evolution.pseudotime_points), observed_pseudotimes
+        ):
+            raise ValueError("evolution.pseudotime_points does not match capp_data's observed pseudotimes.")
+
+    def check_compatible(self, evolution: ClonalEvolution) -> None:
+        """Validate `evolution` for `binomial_objective`, which needs `relative_fitness`,
+        `initial_condition`, and `clone_first_appearance` — a growth-rate model
+        restricted per-segment to whichever clones have already appeared (see
+        `growth.predict_clonal_fractions_with_appearing_subclones`). `evolution.clonal_fractions`/
+        `resolution` are irrelevant to it and aren't checked here.
+
+        Raises:
+            ValueError: if `relative_fitness`/`initial_condition`/`clone_first_appearance`
+                is `None`, has the wrong shape for `structure.n_clones`,
+                `clone_first_appearance` contains a value not among `capp_data`'s
+                observed pseudotimes, or `pseudotime_points` (if set) doesn't match
+                `capp_data`'s observed pseudotimes.
+        """
+        n_clones = self.structure.n_clones
+        if evolution.relative_fitness is None:
+            raise ValueError("evolution.relative_fitness is required for appearing_binomial_objective.")
+        if evolution.initial_condition is None:
+            raise ValueError("evolution.initial_condition is required for appearing_binomial_objective.")
+        if evolution.clone_first_appearance is None:
+            raise ValueError("evolution.clone_first_appearance is required for appearing_binomial_objective.")
+        if evolution.relative_fitness.shape[0] != n_clones - 1:
+            raise ValueError(
+                f"evolution.relative_fitness has {evolution.relative_fitness.shape[0]} value(s), "
+                f"expected {n_clones - 1} (structure has {n_clones} clones)."
+            )
+        if evolution.initial_condition.shape[0] != n_clones:
+            raise ValueError(
+                f"evolution.initial_condition has {evolution.initial_condition.shape[0]} value(s), "
+                f"expected {n_clones} (structure has {n_clones} clones)."
+            )
+        if evolution.clone_first_appearance.shape[0] != n_clones:
+            raise ValueError(
+                f"evolution.clone_first_appearance has {evolution.clone_first_appearance.shape[0]} "
+                f"value(s), expected {n_clones} (structure has {n_clones} clones)."
+            )
+        observed_pseudotimes_arr = np.asarray(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy())
+        observed_pseudotimes = set(observed_pseudotimes_arr.tolist())
+        unknown = set(np.asarray(evolution.clone_first_appearance).tolist()) - observed_pseudotimes
+        if unknown:
+            raise ValueError(
+                f"evolution.clone_first_appearance has value(s) not among capp_data's "
+                f"observed pseudotimes: {sorted(unknown)}."
+            )
+        if evolution.pseudotime_points is not None and not np.array_equal(
+            np.asarray(evolution.pseudotime_points), observed_pseudotimes_arr
+        ):
+            raise ValueError("evolution.pseudotime_points does not match capp_data's observed pseudotimes.")
+
+    # -- Public API: same two objective modes plot_fish.setup_ctDNA_model offers. --
+
+    def _compute_clonal_first_appearance(self) -> jnp.ndarray:
+        """A lightweight function that computes when a clone appears for the first time, by looking at the variants that
+        exist in that clone (as defined in clonal structure) and taking the earliest time point at which one of these variants
+        has non-zero VAF.
+
+        Not an optimization/fit — a direct heuristic read off the observed data, meant to
+        seed (or stand in for) `clone_first_appearance` without any nested search.
+
+        A clone with no distinguishing variants in `structure` (e.g. the reference clone,
+        clone 0, which by convention carries none), or whose variants are never detected
+        in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
+        (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
+        used throughout this class.
+
+        Returns:
+            `clone_first_appearance`, shape (n_clones,) — one of `capp_data`'s observed
+            pseudotimes per clone, suitable to pass straight into
+            `fit(mode="dependent", clone_first_appearance=...)`.
+
+        Vectorized as a single boolean matrix product across all clones at once (no
+        per-clone Python loop, no `jax.vmap`) — the per-clone variant subset has a
+        different size for each clone, which isn't a fixed shape `jax.vmap` can batch
+        over; and `jax.vmap`'s tracing/dispatch overhead isn't worth paying here anyway,
+        since this is never differentiated and the arrays involved are small.
+        """
+        pseudotimes = np.asarray(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy())
+        clone_variant_mask = np.asarray(self.structure.data.layers[_LAYER_VARIANT_ALLELES]) > 0  # (n_clones, n_variants)
+        detected = np.asarray(self.capp_data.data.layers[_LAYER_VARIANT_ALLELES]) > 0  # (n_timepoints, n_variants)
+
+        # clone_detected[c, t] = True iff clone c has >=1 variant detected at timepoint t.
+        clone_detected = clone_variant_mask.astype(np.int32) @ detected.astype(np.int32).T > 0  # (n_clones, n_timepoints)
+
+        # Also False for a clone with zero distinguishing variants (its clone_variant_mask
+        # row is all-False, so its clone_detected row is automatically all-False too) —
+        # one check covers both fallback-to-founding cases.
+        has_detection = clone_detected.any(axis=1)
+        first_indices = np.argmax(clone_detected, axis=1)  # first True per row; 0 if never detected
+
+        first_appearance = np.where(has_detection, pseudotimes[first_indices], pseudotimes[0])
+
+        return jnp.asarray(first_appearance)
+
+    def _neg_log_likelihood(self, clonal_fractions: jnp.ndarray) -> float:
+        """Negative log-binomial likelihood of `capp_data`'s observed reads, given
+        `clonal_fractions`. Shared by `binomial_objective`/`independent_vaf_objective` —
+        they differ only in how `clonal_fractions` (n_clones, n_timepoints) is derived,
+        not in how it's scored against the observed reads.
+        """
+        cappseq_variant_alleles = self.capp_data.data.layers[_LAYER_VARIANT_ALLELES].T
+        cappseq_total_alleles = self.capp_data.data.layers[_LAYER_TOTAL_ALLELES].T
+
+        vafs = self.compute_expected_cappseq_VAF(self.structure, clonal_fractions)
+
+        # Linear scaling to avoid log(0) or log(1) issues while preserving gradients
+        eps = 1e-7
+        vafs = vafs * (1 - 2 * eps) + eps
+
+        # Clamp depths to at least 1 to avoid zero-depth instability
+        depths_int = jnp.maximum(cappseq_total_alleles.astype(jnp.int32), 1)
+        supporting_reads_int = cappseq_variant_alleles.astype(jnp.int32)
+        log_binomial_probs = self.log_binomial_model(supporting_reads_int, depths_int, vafs)
+
+        # Return negative log-likelihood for minimization
+        return -jnp.sum(log_binomial_probs)
+
+
+    def binomial_objective(self, clonal_evolution: ClonalEvolution) -> float:
+        """Negative log-binomial likelihood of `capp_data`'s observed reads under
+        `clonal_evolution`, honoring per-clone appearance times
+        (`clonal_evolution.clone_first_appearance`) — clones contribute exactly 0 before
+        they first appear, then grow under the same exponential-growth model as
+        `predict_clonal_fraction_timepoints`, restricted to the active clone subset per
+        segment (see `growth.predict_clonal_fractions_with_appearing_subclones`).
+
+        Args:
+            clonal_evolution: Candidate parameters — `relative_fitness`, `initial_condition`
+                (only founding clones' entries used), and (fixed, not fit)
+                `clone_first_appearance`.
+
+        Returns:
+            Negative log-likelihood (scalar) — lower is a better fit; minimize this to fit.
+        """
+        self.check_compatible(clonal_evolution)
+        pseudotimes = self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
+        clonal_fractions = self.predict_clonal_fractions_with_appearing_subclones(clonal_evolution, pseudotimes)
+        return self._neg_log_likelihood(clonal_fractions)
+
+    def independent_vaf_objective(self, clonal_evolution: ClonalEvolution) -> float:
+        """Negative log-binomial likelihood of `capp_data`'s observed reads under
+        `clonal_evolution.clonal_fractions`, with no growth-rate/dynamics model.
+
+        Unlike `binomial_objective` (which derives fractions from `relative_fitness`/
+        `initial_condition` via `predict_clonal_fraction_timepoints`), this uses
+        `clonal_evolution.clonal_fractions` directly — free, independent per-time-point
+        fractions, not constrained by any dynamics model. Maximum flexibility, but no
+        assumption of temporal consistency between time points.
+
+        Args:
+            clonal_evolution: Supplies `clonal_fractions`, shape (n_clones, n_timepoints),
+                each column (one per time point) summing to 1. Must match `capp_data`'s
+                actual number of observed time points (see `check_compatible_independent`).
+
+        Returns:
+            Negative log-likelihood (scalar) — lower is a better fit; minimize this to fit.
+        """
+        self.check_compatible_independent(clonal_evolution)
+        return self._neg_log_likelihood(clonal_evolution.clonal_fractions)
+
+    # -- Pure growth/VAF math now lives in growth.py; re-exposed here under the same
+    #    names as thin staticmethod aliases so existing call sites are unaffected. --
+    predict_clonal_fractions = staticmethod(growth.predict_clonal_fractions)
+    predict_clonal_fraction_timepoints = staticmethod(growth.predict_clonal_fraction_timepoints)
+    predict_clonal_fractions_with_appearing_subclones = staticmethod(
+        growth.predict_clonal_fractions_with_appearing_subclones
+    )
+
+    log_binom = staticmethod(growth.log_binom)
+    log_binomial_model = staticmethod(growth.log_binomial_model)
+    compute_expected_cappseq_VAF = staticmethod(growth.compute_expected_cappseq_VAF)
+
+    def fit(
+        self,
+        *,
+        mode: str = "independent",
+        fix_initial_timepoint: bool = False,
+        n_restarts: int = 10,
+        random_seed: int | None = None,
+    ):
+        """Fit clonal dynamics to `capp_data`'s observed reads.
+
+        Args:
+            mode: `"independent"` fits `independent_vaf_objective` — free, per-time-point
+                clone fractions, no growth-rate model. `"dependent"` fits `binomial_objective`
+                — clone fractions derived from `relative_fitness`/`initial_condition` under
+                exponential-growth-rate dynamics (`predict_clonal_fraction_timepoints`).
+            fix_initial_timepoint: If True, the first time point's clone fractions
+                (`mode="independent"`) or `initial_condition` (`mode="dependent"`) are held
+                fixed at `structure`'s own `relative_proportions` (its scDNA-derived genotype
+                proportions) rather than optimized. If False, they're free parameters too.
+            n_restarts: Number of random restarts (see `_optimize_parameters`).
+            random_seed: Random seed for the restarts.
+
+        Returns:
+            A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
+            `ClonalEvolution` (only the fields this `mode`/`fix_initial_timepoint`
+            combination actually fits are set — the rest are `None`, see
+            `ClonalEvolution`'s docstring), and the raw `scipy.optimize.OptimizeResult`
+            for diagnostics (`.success`, `.message`, `.nit`, ...).
+
+        Raises:
+            ValueError: if `mode` is neither `"independent"` nor `"dependent"`.
+        """
+        if mode == "independent":
+            return self._fit_independent(
+                fix_initial_timepoint=fix_initial_timepoint, n_restarts=n_restarts, random_seed=random_seed
+            )
+        if mode == "dependent":
+            clone_first_appearance = self._compute_clonal_first_appearance()
+            return self._fit_dependent(
+                fix_initial_timepoint=fix_initial_timepoint, clone_first_appearance = clone_first_appearance, n_restarts=n_restarts, random_seed=random_seed
+            )
+        raise ValueError(f"mode must be 'independent' or 'dependent', got {mode!r}.")
+
+    @staticmethod
+    def _simplex_constraint(start: int, end: int) -> dict:
+        """scipy equality-constraint dict enforcing `params[start:end]` sums to 1 — one
+        block of a flat optimizer parameter vector living on a probability simplex.
+        Shared by `_fit_independent` (one call per free time point) and `_fit_dependent`
+        (one call, for the `initial_condition` block).
+        """
+
+        def constraint_fun(params):
+            return jnp.sum(params[start:end]) - 1
+
+        def constraint_jac(params):
+            return jnp.zeros_like(params).at[start:end].set(1.0)
+
+        return {"type": "eq", "fun": constraint_fun, "jac": constraint_jac}
+
+    def _fit_dependent(self, *, fix_initial_timepoint: bool, clone_first_appearance: jnp.ndarray, n_restarts: int, random_seed: int | None):
+        n_clones = self.structure.n_clones
+        pseudotimes = jnp.asarray(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy())
+
+        if fix_initial_timepoint:
+            # Only relative_fitness (n_clones - 1,) is free; initial_condition is fixed at
+            # structure's own relative_proportions — same convention as _fit_independent's
+            # fixed t0, and matching plot_fish.setup_ctDNA_model's fitness-model,
+            # fixed_ic is not None branch.
+            fixed_ic = jnp.asarray(self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy())
+
+            def objective(params: jnp.ndarray) -> float:
+                evolution = ClonalEvolution(
+                    relative_fitness=params,
+                    initial_condition=fixed_ic,
+                    clone_first_appearance=clone_first_appearance
+                )
+                return self.binomial_objective(evolution)
+
+            def unpack(params: jnp.ndarray) -> ClonalEvolution:
+                return ClonalEvolution(relative_fitness=params, initial_condition=fixed_ic, pseudotime_points=pseudotimes)
+
+            objective_and_grad = jax.value_and_grad(objective)
+            initial_guess = np.ones(n_clones - 1)
+            bounds = [(0.5, 2.0)] * (n_clones - 1)
+            constraints = None
+        else:
+            # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,)],
+            # same layout as plot_fish.setup_ctDNA_model's fitness-model, fixed_ic=None branch.
+            def objective(params: jnp.ndarray) -> float:
+                evolution = ClonalEvolution(
+                    relative_fitness=params[: n_clones - 1],
+                    initial_condition=params[n_clones - 1 :],
+                    clone_first_appearance = clone_first_appearance
+                )
+                return self.binomial_objective(evolution)
+
+            def unpack(params: jnp.ndarray) -> ClonalEvolution:
+                return ClonalEvolution(
+                    relative_fitness=params[: n_clones - 1],
+                    initial_condition=params[n_clones - 1 :],
+                    pseudotime_points=pseudotimes,
+                )
+
+            objective_and_grad = jax.value_and_grad(objective)
+            initial_guess = np.concatenate([np.ones(n_clones - 1), np.full(n_clones, 1.0 / n_clones)])
+            bounds = [(0.5, 2.0)] * (n_clones - 1) + [(1e-6, 1.0)] * n_clones
+
+            constraints = [self._simplex_constraint(n_clones - 1, 2 * n_clones - 1)]
+
+        result = _optimize_parameters(
+            objective_and_grad, initial_guess, bounds, constraints,
+            n_restarts=n_restarts, random_seed=random_seed,
+        )
+        return unpack(result.x), result
+
+    def _fit_independent(self, *, fix_initial_timepoint: bool, n_restarts: int, random_seed: int | None):
+        n_clones = self.structure.n_clones
+        pseudotimes = jnp.asarray(self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy())
+        n_timepoints = len(pseudotimes)
+        n_free_timepoints = n_timepoints - 1 if fix_initial_timepoint else n_timepoints
+
+        if fix_initial_timepoint:
+            fixed_t0 = jnp.asarray(self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy())
+
+        def unpack_clonal_fractions(params: jnp.ndarray) -> jnp.ndarray:
+            # params is flat, (n_free_timepoints * n_clones,); one n_clones-block per free
+            # time point (same flattening convention as plot_fish.setup_ctDNA_model's
+            # independent mode). -> (n_clones, n_free_timepoints), prepending the fixed
+            # t0 column if there is one.
+            free = jnp.reshape(params, (n_free_timepoints, n_clones)).T
+            if fix_initial_timepoint:
+                return jnp.concatenate([fixed_t0[:, None], free], axis=1)
+            return free
+
+        def objective(params: jnp.ndarray) -> float:
+            evolution = ClonalEvolution(clonal_fractions=unpack_clonal_fractions(params))
+            return self.independent_vaf_objective(evolution)
+
+        objective_and_grad = jax.value_and_grad(objective)
+
+        initial_guess = np.full(n_free_timepoints * n_clones, 1.0 / n_clones)
+        bounds = [(1e-6, 1.0)] * (n_free_timepoints * n_clones)
+
+        constraints = [
+            self._simplex_constraint(t * n_clones, (t + 1) * n_clones) for t in range(n_free_timepoints)
+        ]
+
+        result = _optimize_parameters(
+            objective_and_grad, initial_guess, bounds, constraints,
+            n_restarts=n_restarts, random_seed=random_seed,
+        )
+        return ClonalEvolution(clonal_fractions=unpack_clonal_fractions(result.x), pseudotime_points=pseudotimes), result
+

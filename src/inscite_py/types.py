@@ -1,27 +1,32 @@
-"""Shared data types for INSCITE-py.
+"""Shared data types for INSCITE-py. Nothing in this module does data-loading I/O or
+inference — that's ``inscite_py.model``'s job (see ``CappseqModel``). The one exception
+is ``ClonalEvolution.plot_fish``: a self-contained visualization method that only
+renders the object's own fields (plus an optional ``savefig``), with no data loading
+or fitting involved — a different kind of "plotting" than the legacy script's habit of
+mixing I/O, fitting, and visualization together in one place.
 
-``ClonalEvolutionData`` is the contract between data sources (real CAPP-seq
-preprocessing, simulated data) and model code (inference, plotting): both
-``inscite_py.data`` and ``inscite_py.model.simulate`` produce it, and
-``inscite_py.model.inference`` only ever consumes it. Nothing in this module
-does I/O or plotting.
+Each subclass of ``VariantData`` (AnnData-backed) covers one data shape:
 
-It's split into two independently-meaningful pieces:
+- ``CappseqData``: longitudinal CAPP-seq read counts, independent of any clonal
+  structure.
+- ``SingleCellData``: per-cell scDNA-seq read counts, optionally annotated with a
+  cell -> clone assignment (``set_cell_assignment``/``assign_cells_randomly``).
+- ``ClonalStructure``: a clonal genotype (which clones exist, what they carry) —
+  either given directly (``from_matrices``/``from_csv``), or derived from
+  ``SingleCellData`` via ``from_scDNA``.
 
-- ``CappseqData``: longitudinal read counts. Always fixed, however the
-  clonal structure was obtained.
-- ``ClonalStructure``: a clonal genotype (which clones exist, what they
-  carry). Fixed input today; a future mode may instead derive this from raw
-  scDNA-seq data plus a candidate mutation tree, recomputing it as a search
-  proposes different trees, while ``CappseqData`` stays untouched.
+``ClonalEvolution`` is a separate, lightweight dataclass holding model parameters
+(relative fitness, initial condition, clonal fractions) — not AnnData-backed, and
+deliberately not tied to any particular ``CappseqData``/``ClonalStructure`` pair;
+``CappseqModel`` (in ``inscite_py.model``) is what pairs a fixed ``CappseqData`` +
+``ClonalStructure`` and evaluates/fits ``ClonalEvolution`` candidates against them.
 
-``ClonalEvolutionData`` bundles one of each, reconciling their variant sets
-against each other exactly once, at construction — not something a caller
-(e.g. a future tree-search loop) needs to redo per iteration.
+``reconcile_variants`` below is for a ``SingleCellData`` integration path that isn't
+wired up yet — not used by anything else here yet.
 """
 
+import logging
 import re
-import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +37,8 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 import polars as pl
+
+logger = logging.getLogger(__name__)
 
 _VARIANT_COL = "variant"
 
@@ -245,7 +252,13 @@ class VariantData:
         annotated_data = ad.AnnData(
             X=None,
             var=pd.DataFrame(index=total_alleles.columns),
-            layers={_LAYER_TOTAL_ALLELES: total_alleles.to_numpy(), _LAYER_VARIANT_ALLELES: variant_alleles.to_numpy()},
+            # .to_numpy().copy() (not just .to_numpy()): pandas may return a read-only,
+            # non-owning view into its internal block manager, which would silently make
+            # in-place mutation (e.g. ClonalStructure.update_allele_counts) fail later.
+            layers={
+                _LAYER_TOTAL_ALLELES: total_alleles.to_numpy().copy(),
+                _LAYER_VARIANT_ALLELES: variant_alleles.to_numpy().copy(),
+            },
             obs=obs,
             uns={_UNS_REFERENCE_GENOME: reference_genome},
         )
@@ -290,7 +303,11 @@ class CappseqData(VariantData):
 
     def _verify_subclass_specific(self) -> None:
         """Check that `self.data` has the expected structure for CappseqData: a
-        `_OBS_PSEUDOTIME_COL` column in `obs`.
+        `_OBS_PSEUDOTIME_COL` column in `obs`, with pseudotimes sorted ascending — many
+        downstream computations (`growth.predict_clonal_fractions_with_appearing_subclones`,
+        `CappseqModel._compute_clonal_first_appearance`, ...) assume this and would
+        otherwise silently misbehave rather than error. Rows (`obs`, `X`, and every layer)
+        are reordered together in place if they aren't already sorted.
 
         Raises:
             ValueError: if the required `obs` column is missing.
@@ -298,11 +315,20 @@ class CappseqData(VariantData):
         if _OBS_PSEUDOTIME_COL not in self.data.obs.columns:
             raise ValueError(f"data must contain a '{_OBS_PSEUDOTIME_COL}' column in obs. Please check your input data.")
 
+        pseudotimes = self.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
+        order = np.argsort(pseudotimes, kind="stable")
+        if not np.array_equal(order, np.arange(len(pseudotimes))):
+            logger.warning(
+                "'%s' values are not sorted ascending — reordering rows in place.", _OBS_PSEUDOTIME_COL
+            )
+            object.__setattr__(self, "data", self.data[order].copy())
+
    
 
 @dataclass(frozen=True)
 class SingleCellData(VariantData):
-    """Per-cell scDNA-seq data, optional in a ClonalEvolutionData.
+    """Per-cell scDNA-seq data — optional input, e.g. `cli.py`'s `Inscite.sc_data`, or
+    for deriving a `ClonalStructure` via `ClonalStructure.from_scDNA`.
 
     Attributes:
         data: An AnnData object containing the data.
@@ -333,8 +359,9 @@ class SingleCellData(VariantData):
         return self.data.obs_names.tolist()
 
     @property
-    def cell_assignment(self) -> pd.Series:
-        """Return the cell assignment as a pandas Series."""
+    def cell_assignment(self) -> pd.Series | None:
+        """Return the cell assignment as a pandas Series, or `None` if no cell has been
+        assigned to a clone yet (`_OBS_CELL_ASSIGNMENT_COL` not present in `obs`)."""
         return self.data.obs.get(_OBS_CELL_ASSIGNMENT_COL, pd.Series(index=self.data.obs_names, dtype=str)) if _OBS_CELL_ASSIGNMENT_COL in self.data.obs.columns else None
 
     def _verify_subclass_specific(self) -> None:
@@ -420,9 +447,8 @@ class ClonalStructure(VariantData):
 
         total = relative_proportions.sum()
         if not np.isclose(total, 1.0):
-            warnings.warn(
-                f"'{_OBS_RELATIVE_PROPORTION_COL}' values sum to {total}, not 1 — renormalizing.",
-                stacklevel=2,
+            logger.warning(
+                "'%s' values sum to %s, not 1 — renormalizing.", _OBS_RELATIVE_PROPORTION_COL, total
             )
             self.data.obs[_OBS_RELATIVE_PROPORTION_COL] = relative_proportions / total
 
@@ -520,6 +546,45 @@ class ClonalStructure(VariantData):
             total_alleles=total_alleles_df, variant_alleles=variant_alleles_df, reference_genome=reference_genome
         )
 
+    def update_allele_counts(
+        self,
+        *,
+        clone: str,
+        total_alleles: np.ndarray | None = None,
+        variant_alleles: np.ndarray | None = None,
+    ) -> None:
+        """Not implemented yet — stub for the intended design below.
+
+        Once built, this should mutate one clone's row of `_LAYER_TOTAL_ALLELES`/
+        `_LAYER_VARIANT_ALLELES` in place, for a hot loop (e.g. an MH clonal-structure
+        proposal) that must not pay `__post_init__`'s full cost every iteration.
+
+        Intended to deliberately NOT call `__post_init__`/`_expand_variant_annotation`/
+        `_verify_ann_data_integrity`: those validate variant *identity* (var_names
+        format, layer/uns presence), which a proposal never changes — only allele
+        counts do. Only the touched row would be re-validated and re-scored (`X`
+        recomputed for that row only), so cost would be O(n_variants) per call, never
+        O(n_clones * n_variants).
+
+        Intended to be the only sanctioned way to mutate a `ClonalStructure`'s layers —
+        proposal code should call this rather than writing to `self.data.layers[...]`
+        directly, once implemented, so a non-negativity check can't be silently bypassed.
+
+        TODO: if proposals touch only a handful of variants per move rather than a whole
+        clone's row, narrow `total_alleles`/`variant_alleles` to take explicit variant indices instead of a full row,
+        to shrink the O(n_variants) cost further.
+
+        Args:
+            clone: A clone ID present in `self.data.obs_names`.
+            total_alleles: New `_LAYER_TOTAL_ALLELES` row for `clone`, shape (n_variants,).
+                `None` leaves the current values untouched.
+            variant_alleles: New `_LAYER_VARIANT_ALLELES` row for `clone`, shape (n_variants,).
+                `None` leaves the current values untouched.
+
+        Raises:
+            NotImplementedError: always, for now.
+        """
+        raise NotImplementedError("TO DO: Implement code to mutate the clonal structure, according to tree moves for MH")
 
 
 
@@ -527,11 +592,12 @@ def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[
     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
 
     `reads` and `structure` are typically produced independently and may not cover the same
-    variants; anything not shared by both is dropped, with a warning. This is a one-time
-    setup operation — used by `ClonalEvolutionData.__post_init__` — not something to repeat
-    every time a new `ClonalStructure` is derived later (e.g. from successive mutation-tree
-    proposals in a search): the variant panel is fixed once here, and stays fixed for the
-    life of whatever holds onto the resulting `CappseqData`.
+    variants; anything not shared by both is dropped, with a warning. Intended as a
+    one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
+    (see module docstring) — not something to repeat every time a new `ClonalStructure`
+    is derived later (e.g. from successive mutation-tree proposals in a search): the
+    variant panel is meant to be fixed once here, and stay fixed for the life of
+    whatever holds onto the resulting `CappseqData`.
 
     Raises:
         ValueError: if `reads` and `structure` share no variants at all.
@@ -544,10 +610,9 @@ def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[
 
     dropped_variants = (reads_variants | structure_variants) - shared_variants
     if dropped_variants:
-        warnings.warn(
-            f"Dropping {len(dropped_variants)} variant(s) not present in both the read-count data "
-            f"and the clonal structure: {sorted(dropped_variants)}",
-            stacklevel=2,
+        logger.warning(
+            "Dropping %d variant(s) not present in both the read-count data and the "
+            "clonal structure: %s", len(dropped_variants), sorted(dropped_variants)
         )
 
     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
@@ -564,177 +629,211 @@ def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[
     return reads, structure
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ClonalEvolutionData:
-    """A single longitudinal CAPP-seq + scDNA-seq dataset, real or simulated.
 
-    Call `help(ClonalEvolutionData)` (or `help(ClonalEvolutionData.from_csv)`) to see this
-    in a terminal or notebook — everything a caller needs is in this docstring.
-
-    Bundles an `CappseqData` and a `ClonalStructure`, reconciling their variant sets
-    against each other exactly once, at construction (see `reconcile_variants`). This is a
-    one-time event for the life of the object: `structure` may later be swapped out for a
-    freshly-derived one (e.g. from a mutation-tree search) without redoing reconciliation,
-    as long as the replacement is built over the same fixed variant panel established here.
-
-    Attributes:
-        reads: The longitudinal read counts (depths, supporting_reads, vafs, pseudotime_points).
-        structure: The clonal genotype (alt_allele_matrix, allele_count_matrix).
-
-    Example:
-        >>> import polars as pl, jax.numpy as jnp
-        >>> from inscite_py.types import CappseqData, ClonalStructure, ClonalEvolutionData, compute_vafs
-        >>> depths = pl.DataFrame({"variant": ["v1", "v2"], "t0": [50, 40], "t1": [55, 42]})
-        >>> supporting_reads = pl.DataFrame({"variant": ["v1", "v2"], "t0": [5, 0], "t1": [8, 1]})
-        >>> reads = CappseqData(
-        ...     depths=depths,
-        ...     supporting_reads=supporting_reads,
-        ...     vafs=compute_vafs(depths, supporting_reads),
-        ...     pseudotime_points=jnp.array([0.0, 1.0]),
-        ... )
-        >>> structure = ClonalStructure(
-        ...     alt_allele_matrix=pl.DataFrame({"variant": ["v1", "v2"], "clone_0": [0, 0], "clone_1": [1, 1]}),
-        ...     allele_count_matrix=pl.DataFrame({"variant": ["v1", "v2"], "clone_0": [2, 2], "clone_1": [2, 2]}),
-        ... )
-        >>> data = ClonalEvolutionData(reads=reads, structure=structure)
-
-    See also `ClonalEvolutionData.from_csv` to build this from four CSV files on disk.
-    """
-
-    reads: CappseqData
-    structure: ClonalStructure
-
-    def __post_init__(self) -> None:
-        reads, structure = reconcile_variants(self.reads, self.structure)
-        object.__setattr__(self, "reads", reads)
-        object.__setattr__(self, "structure", structure)
-
-    @property
-    def n_variants(self) -> int:
-        return self.reads.n_variants
-
-    @property
-    def n_timepoints(self) -> int:
-        return self.reads.n_timepoints
-
-    @property
-    def n_clones(self) -> int:
-        return self.structure.n_clones
-
-    @property
-    def variant_names(self) -> list[str]:
-        return self.structure.variant_names
-
-    @classmethod
-    def from_csv(
-        cls,
-        *,
-        depths_path: str | Path,
-        supporting_reads_path: str | Path,
-        alt_allele_matrix_path: str | Path,
-        allele_count_matrix_path: str | Path,
-        pseudotime_points: Sequence[float],
-    ) -> "ClonalEvolutionData":
-        """Read a ClonalEvolutionData from four CSV files on disk.
-
-        Call `help(ClonalEvolutionData.from_csv)` to see this in a terminal or notebook.
-
-        Each CSV needs a `variant` column:
-
-            depths_path               variant,<time_0>,<time_1>,...     sequencing depth per variant per time point
-            supporting_reads_path     variant,<time_0>,<time_1>,...     alt-allele read counts, same columns as depths_path
-            alt_allele_matrix_path    variant,<clone_0>,<clone_1>,...   alt-allele counts per clone (scDNA-seq)
-            allele_count_matrix_path  same columns as alt_allele_matrix_path, total allele counts per clone
-
-        `pseudotime_points` is passed directly as a plain list, not read from a file — one
-        entry per non-`variant` column of depths_path/supporting_reads_path, in the order
-        those columns appear in the CSV. `vafs` isn't a file either — it's computed
-        automatically as supporting_reads / depths.
-
-        Same rules as `ClonalEvolutionData` itself (see `help(ClonalEvolutionData)`):
-            - alt_allele_matrix_path and allele_count_matrix_path must list the exact same
-              variants (rows) and the exact same clones (columns), or this raises ValueError.
-            - depths_path/supporting_reads_path may list a different set of variants than the
-              allele matrices; anything not shared by both is dropped, with a warning.
-
-        Example CSV files:
-            depths.csv:                        supporting_reads.csv:
-              variant,t0,t1                       variant,t0,t1
-              v1,50,55                             v1,5,8
-              v2,40,42                             v2,0,1
-
-            alt_allele_matrix.csv:              allele_count_matrix.csv:
-              variant,clone_0,clone_1             variant,clone_0,clone_1
-              v1,0,1                               v1,2,2
-              v2,0,1                               v2,2,2
-
-        Usage:
-            >>> from inscite_py.types import ClonalEvolutionData
-            >>> data = ClonalEvolutionData.from_csv(
-            ...     depths_path="depths.csv",
-            ...     supporting_reads_path="supporting_reads.csv",
-            ...     alt_allele_matrix_path="alt_allele_matrix.csv",
-            ...     allele_count_matrix_path="allele_count_matrix.csv",
-            ...     pseudotime_points=[0.0, 1.0],
-            ... )
-
-        Args:
-            depths_path: CSV with a `variant` column plus one column per time point.
-            supporting_reads_path: CSV, same shape as `depths_path`.
-            alt_allele_matrix_path: CSV with a `variant` column plus one column per clone.
-            allele_count_matrix_path: CSV, same shape as `alt_allele_matrix_path`.
-            pseudotime_points: Time coordinate for each non-`variant` column of the
-                depths/supporting-reads CSVs, in order.
-        """
-        return cls(
-            reads=CappseqData.from_csv(
-                depths_path=depths_path,
-                supporting_reads_path=supporting_reads_path,
-                pseudotime_points=pseudotime_points,
-            ),
-            structure=ClonalStructure.from_csv(
-                alt_allele_matrix_path=alt_allele_matrix_path,
-                allele_count_matrix_path=allele_count_matrix_path,
-            ),
-        )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SimulationGroundTruth:
-    """The latent state used to generate a `ClonalEvolutionData` in a simulation study.
-
-    This has no counterpart for real data, so it is never a field of
-    `ClonalEvolutionData` itself; it is only produced alongside it by
-    `inscite_py.model.simulate`, to score inference results against.
+@dataclass(frozen=True)
+class ClonalEvolution:
+    """Parameters of the clonal evolution model. Which fields are set depends on which
+    `CappseqModel` fit mode this is for — `binomial_objective` (growth-rate model) needs
+    `relative_fitness`/`initial_condition`; `independent_vaf_objective` (free per-time-point
+    fractions) needs `clonal_fractions` instead. Fields irrelevant to a given use are left
+    `None` rather than filled with placeholder values — `CappseqModel.check_compatible`/
+    `check_compatible_independent` validate that the fields a given objective actually
+    needs are present (not `None`) and correctly shaped, since this object can't see
+    `structure`/`capp_data` to check that itself.
 
     Attributes:
         relative_fitness: Fitness of clones 1..n_clones-1 relative to clone 0 (the reference clone, fitness 1.0). Shape (n_clones - 1,).
         clone_first_appearance: Discretized time step at which each clone first appears. Shape (n_clones,).
         clonal_fractions: True clonal fractions at every discretized time step (resolution steps per pseudotime_points unit). Shape (n_clones, n_steps).
         resolution: Number of discretized time steps per pseudotime_points unit in `clonal_fractions`.
+        initial_condition: Clonal fractions at pseudotime 0. Shape (n_clones,).
+        pseudotime_points: The observed pseudotimes this evolution was fit/simulated against —
+            a copy, not a live reference to any `CappseqData`. Auto-populated by
+            `CappseqModel.fit()`/`SimulationData.simulate()`, always copied directly from the
+            `capp_data` they used; not meant to be hand-supplied. `check_compatible`/
+            `check_compatible_independent` re-verify it against `capp_data` on every use, so
+            it can't silently drift out of sync with the data it's paired with at fit time.
+            Lets `plot_fish` (below) be genuinely self-contained.
     """
+    relative_fitness: jnp.ndarray | None = None
+    clone_first_appearance: jnp.ndarray | None = None
+    clonal_fractions: jnp.ndarray | None = None
+    resolution: int | None = None
+    initial_condition: jnp.ndarray | None = None
+    pseudotime_points: jnp.ndarray | None = None
 
-    relative_fitness: jnp.ndarray
-    clone_first_appearance: jnp.ndarray
-    clonal_fractions: jnp.ndarray
-    resolution: int
+    def __post_init__(self) -> None: ### Keep lightweight, as clonal structures might have the be generated many times throughout MCMC
+        # Every field is optional (see class docstring) — validate n_clones agreement only
+        # across whichever fields are actually provided, rather than requiring all of them.
+        implied_n_clones = {}
+        if self.relative_fitness is not None:
+            implied_n_clones["relative_fitness"] = self.relative_fitness.shape[0] + 1
+        if self.clone_first_appearance is not None:
+            implied_n_clones["clone_first_appearance"] = self.clone_first_appearance.shape[0]
+        if self.clonal_fractions is not None:
+            implied_n_clones["clonal_fractions"] = self.clonal_fractions.shape[0]
+        if self.initial_condition is not None:
+            implied_n_clones["initial_condition"] = self.initial_condition.shape[0]
+        if len(set(implied_n_clones.values())) > 1:
+            raise ValueError(f"Inconsistent n_clones across provided fields: {implied_n_clones}")
 
-    def __post_init__(self) -> None:
-        n_clones = self.relative_fitness.shape[0] + 1
-        if self.clone_first_appearance.shape != (n_clones,):
+        if self.clonal_fractions is not None and self.pseudotime_points is not None:
+            if self.clonal_fractions.shape[1] != self.pseudotime_points.shape[0]:
+                raise ValueError(
+                    f"clonal_fractions has {self.clonal_fractions.shape[1]} time step(s), "
+                    f"pseudotime_points has {self.pseudotime_points.shape[0]}."
+                )
+
+        if self.clone_first_appearance is None and implied_n_clones:
+            n_clones = next(iter(implied_n_clones.values()))
+            object.__setattr__(self, "clone_first_appearance", jnp.zeros(n_clones))
+        if self.initial_condition is not None:
+            is_founder = self.clone_first_appearance == jnp.min(self.clone_first_appearance)
+            object.__setattr__(self, "initial_condition", jnp.where(is_founder, self.initial_condition, 0.0))
+
+    def plot_fish(
+        self,
+        *,
+        path: str | Path | None = None,
+        ax: "plt.Axes | None" = None,
+        n_smooth_points: int = 500,
+        title: str | None = None,
+        most_recent_time_point: float | None = None,
+    ) -> "plt.Axes":
+        """Fish plot (stacked-area / Muller-style plot) of clonal fractions over
+        `self.pseudotime_points`.
+
+        Which of two modes is used is chosen automatically from which fields are set:
+        - `clonal_fractions` set (independent-mode fit result): plotted directly at
+          `self.pseudotime_points`, assumed to align 1:1 with its columns — no
+          smoothing, since there is no growth model to interpolate with.
+        - `relative_fitness`/`initial_condition` set (dependent/growth-rate-mode fit
+          result): a smooth curve is computed via `growth.py`'s growth-rate model,
+          evaluated at `n_smooth_points` points evenly spaced across
+          `self.pseudotime_points`'s range (matching the old script's
+          `jnp.linspace(0, max(pseudotime_points), 500)`). If `clone_first_appearance`
+          describes genuine appearance-time heterogeneity (not every clone founding at
+          the same time), those exact appearance times are folded into the smooth grid
+          and `growth.predict_clonal_fractions_with_appearing_subclones` is used — it
+          requires every `clone_first_appearance` value to be exactly one of the
+          timepoints it's evaluated at. Otherwise the plain
+          `growth.predict_clonal_fraction_timepoints` is used.
+
+        Args:
+            path: If given, save the figure here via `savefig` (300 DPI, matching the
+                old script). If `None`, the figure is left for the caller to show/save.
+            ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
+            n_smooth_points: Number of points for the smooth growth-rate curve
+                (dependent mode only; ignored in independent mode).
+            title: Plot title. Defaults to a generic title naming which mode was used.
+            most_recent_time_point: If given, draws a vertical dashed line there and
+                fades the plot out after it (matching the old script's "last
+                measurement" behavior).
+
+        Returns:
+            The matplotlib `Axes` the plot was drawn on.
+
+        Raises:
+            ValueError: if `pseudotime_points` is `None` (normally populated by
+                `CappseqModel.fit()`/`SimulationData.simulate()`), or if neither
+                `clonal_fractions` nor `relative_fitness` + `initial_condition` is set —
+                there is nothing to plot.
+        """
+        if self.pseudotime_points is None:
             raise ValueError(
-                f"clone_first_appearance must have shape ({n_clones},) given "
-                f"{self.relative_fitness.shape[0]} relative_fitness values, got {self.clone_first_appearance.shape}"
+                "pseudotime_points is not set — nothing to plot against. This is normally "
+                "populated automatically by CappseqModel.fit()/SimulationData.simulate()."
             )
-        if self.clonal_fractions.shape[0] != n_clones:
+
+        import matplotlib.pyplot as plt
+
+        # Deferred: growth.py imports from this module, so importing it at module level
+        # here would be circular (see module docstring / growth.py's docstring).
+        from inscite_py import growth
+
+        timepoints = jnp.asarray(self.pseudotime_points)
+
+        if self.clonal_fractions is not None:
+            times = timepoints
+            predicted_fractions = self.clonal_fractions
+        elif self.relative_fitness is not None and self.initial_condition is not None:
+            times = jnp.linspace(jnp.min(timepoints), jnp.max(timepoints), n_smooth_points)
+            has_heterogeneous_appearance = self.clone_first_appearance is not None and not bool(
+                jnp.all(self.clone_first_appearance == self.clone_first_appearance[0])
+            )
+            if has_heterogeneous_appearance:
+                times = jnp.sort(jnp.unique(jnp.concatenate([times, self.clone_first_appearance])))
+                predicted_fractions = growth.predict_clonal_fractions_with_appearing_subclones(self, times)
+            else:
+                predicted_fractions = growth.predict_clonal_fraction_timepoints(self, times)
+        else:
             raise ValueError(
-                f"clonal_fractions must have {n_clones} rows (one per clone), got {self.clonal_fractions.shape[0]}"
+                "Nothing to plot: ClonalEvolution needs either clonal_fractions, or "
+                "relative_fitness and initial_condition, to be set."
             )
 
+        n_clones = predicted_fractions.shape[0]
+        times_np = np.asarray(times)
+        predicted_fractions_np = np.asarray(predicted_fractions)
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SimulatedClonalEvolution:
-    """The output of a simulation run: observed data plus the ground truth that generated it."""
+        if ax is None:
+            fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
+        else:
+            fig = ax.figure
 
-    data: ClonalEvolutionData
-    ground_truth: SimulationGroundTruth
+        if most_recent_time_point is not None:
+            split_idx = int(np.searchsorted(times_np, most_recent_time_point))
+            colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+            polycollections = None
+            if split_idx > 0:
+                polycollections = ax.stackplot(
+                    times_np[: split_idx + 1],
+                    predicted_fractions_np[1:, : split_idx + 1],
+                    labels=[f"Clone {i + 1}" for i in range(n_clones - 1)],
+                    baseline="sym",
+                    alpha=1.0,
+                )
+                used_colors = [poly.get_facecolor()[0] for poly in polycollections]
+            if split_idx < len(times_np) - 1:
+                n_fade_points = len(times_np) - split_idx
+                alpha_values = np.linspace(1.0, 0.0, n_fade_points)
+                if polycollections is None:
+                    used_colors = colors[: n_clones - 1]
+                for i in range(n_fade_points - 1):
+                    time_segment = times_np[split_idx + i : split_idx + i + 2]
+                    fraction_segment = predicted_fractions_np[1:, split_idx + i : split_idx + i + 2]
+                    ax.stackplot(
+                        time_segment, fraction_segment, colors=used_colors, baseline="sym", alpha=alpha_values[i]
+                    )
+            ax.axvline(x=most_recent_time_point, color="black", linestyle="--", linewidth=2, label="Last measurement")
+        else:
+            ax.stackplot(
+                times_np,
+                predicted_fractions_np[1:],
+                labels=[f"Clone {i + 1}" for i in range(n_clones - 1)],
+                baseline="sym",
+            )
+
+        current_ylim = ax.get_ylim()
+        ax.set_ylim(current_ylim[0], current_ylim[1])
+        y_ticks = ax.get_yticks()
+        shifted_labels = [f"{abs(tick - current_ylim[0]):.2f}" if tick >= current_ylim[0] else "" for tick in y_ticks]
+        ax.set_yticks(y_ticks)
+        ax.set_yticklabels(shifted_labels)
+        ax.legend(
+            loc="center left", bbox_to_anchor=(1, 0.5), prop={"size": 14, "weight": "semibold"}, labelcolor="#1D3557"
+        )
+
+        if title is None:
+            mode = "Independent per-timepoint fractions" if self.clonal_fractions is not None else "Growth-rate model"
+            title = f"Fish Plot of Clonal Evolution ({mode})"
+        ax.set_title(title, fontsize=16, fontweight="semibold", pad=10, color="#1D3557")
+        ax.set_xlabel("Pseudotime", fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.set_ylabel("Relative Abundance", fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.tick_params(axis="both", which="major", labelsize=14)
+        fig.tight_layout()
+
+        if path is not None:
+            fig.savefig(path, dpi=300)
+
+        return ax

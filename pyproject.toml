@@ -54,7 +54,7 @@ pytest-cov = ">=7.1"
 #### Define docs environment #####
 ##################################
 [tool.pixi.feature.docs.tasks]
-docs = "quarto render notebooks/ && mv notebooks/_site docs/exploration"
+docs = "quarto render notebooks/ && rm docs/tutorials && mv notebooks/_site docs/tutorials"
 
 
 
@@ -66,9 +66,7 @@ pyyaml = ">=6.0"       # Required by Quarto's jupyter integration
 matplotlib = ">=3.7"
 seaborn = ">=0.12"
 
-# =============================================================================
-# B
-# =============================================================================
+
 ##################################
 ###### Build configuration #######
 ##################################

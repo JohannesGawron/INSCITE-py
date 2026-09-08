@@ -1,0 +1,41 @@
+# Quarto project configuration for hive-protocol notebooks
+# See https://quarto.org/docs/projects/quarto-projects.html
+
+project:
+  title: "INSCITE-py exploratory analyses"
+  type: website
+  # Output within notebooks directory, then use task to copy
+  output-dir: _site
+
+website:
+  title: "INSCITE-py"
+  description: "Model and analyze clonal trajectories from single-cell sequencing data"
+  navbar:
+    left:
+      - text: "Getting Started"
+        href: 00_getting_started.qmd
+      - text: "Introduction"
+        href: 01_introduction.qmd
+      - text: "Simulating CAPPseq Data"
+        href: 02_cappseq_simulation_exploration.qmd
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    code-tools: true
+    code-line-numbers: true
+    highlight-style: github
+
+execute:
+  # Cache expensive computations - only re-run when source changes
+  freeze: auto
+  # Show warnings in output (useful for learning)
+  warning: true
+  # Don't fail on error during development
+  error: false
+
+# Jupyter kernel configuration
+jupyter: python3

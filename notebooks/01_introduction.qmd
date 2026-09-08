@@ -1,0 +1,54 @@
+---
+title: "Simulating CAPPseq Data"
+subtitle: "Exploratory data analysis"
+author: "Johannes Gawron Wegner, CBG-ETH Zurich"
+date: "2026-08-27"
+format:
+  html:
+    code-fold: false
+    toc: true
+execute:
+  freeze: auto
+jupyter: python3
+---
+
+## Welcome to INSCITE-py
+
+This website documents the data exploration that justifies the model building process. We will take a look at the following aspects:
+
+- **Simulating CAPPseq data** 
+
+## Setup Check
+
+Let's verify our environment is correctly configured:
+
+```{python}
+#| label: setup-check
+#| echo: true
+
+# Standard imports
+import numpy as np
+import polars as pl
+import matplotlib.pyplot as plt
+
+# Bayesian stack
+import jax
+
+# Our package
+from inscite_py import __version__
+from inscite_py import Inscite
+
+
+print(f"INSCITE-py version: {__version__}")
+print(f"JAX version: {jax.__version__}")
+print(f"Polars version: {pl.__version__}")
+```
+## Next Steps
+
+In the next notebook, we'll apply these concepts to **Kalman filtering**:
+
+- Tracking hidden states through time
+- State-space models in PyMC
+- Visualizing filtered trajectories
+
+Continue to [02_cappseq_simulation_exploration.qmd](02_cappseq_simulation_exploration.qmd)
