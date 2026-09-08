@@ -109,7 +109,11 @@ class SimulationData:
         )
         clone_first_appearance = pseudotimes[appearance_indices]
         initial_condition = _sample_initial_fractions(
-            n_clones, appearance_indices, expected_initial_fraction_clone_0, dirichlet_concentration_scale, rng
+            n_clones,
+            appearance_indices,
+            expected_initial_fraction_clone_0,
+            dirichlet_concentration_scale,
+            rng,
         )
 
         clonal_evolution = ClonalEvolution(
@@ -128,7 +132,9 @@ class SimulationData:
             reference_genome=reference_genome,
         )
 
-        true_fractions = growth.predict_clonal_fractions_with_appearing_subclones(clonal_evolution, pseudotimes)
+        true_fractions = growth.predict_clonal_fractions_with_appearing_subclones(
+            clonal_evolution, pseudotimes
+        )
         expected_vafs = growth.compute_expected_cappseq_VAF(structure, true_fractions)
 
         capp_data = _simulate_capp_data(
@@ -141,7 +147,9 @@ class SimulationData:
             reference_genome=reference_genome,
         )
 
-        return cls(clonal_evolution=clonal_evolution, structure=structure, capp_data=capp_data)
+        return cls(
+            clonal_evolution=clonal_evolution, structure=structure, capp_data=capp_data
+        )
 
 
 def _sample_clone_appearance_indices(
@@ -186,7 +194,11 @@ def _sample_initial_fractions(
     n_founders = len(founders)
 
     alpha = np.ones(n_founders)
-    alpha[0] = expected_initial_fraction_clone_0 * (n_founders - 1) / (1 - expected_initial_fraction_clone_0)
+    alpha[0] = (
+        expected_initial_fraction_clone_0
+        * (n_founders - 1)
+        / (1 - expected_initial_fraction_clone_0)
+    )
     alpha *= dirichlet_concentration_scale
 
     initial_condition = np.zeros(n_clones)
@@ -218,9 +230,15 @@ def _simulate_structure(
     — the same convention `CappseqModel._fit_dependent`'s `fix_initial_timepoint=True`
     branch already relies on (treating `structure`'s proportions as the initial condition).
     """
-    non_reference_counts = rng.poisson(lam=mean_allele_count, size=(n_variants, n_clones - 1))
-    total_allele_counts = np.column_stack([np.full(n_variants, 2), non_reference_counts])  # (n_variants, n_clones)
-    alt_allele_counts = rng.integers(0, total_allele_counts + 1, size=total_allele_counts.shape)
+    non_reference_counts = rng.poisson(
+        lam=mean_allele_count, size=(n_variants, n_clones - 1)
+    )
+    total_allele_counts = np.column_stack(
+        [np.full(n_variants, 2), non_reference_counts]
+    )  # (n_variants, n_clones)
+    alt_allele_counts = rng.integers(
+        0, total_allele_counts + 1, size=total_allele_counts.shape
+    )
 
     variant_names = _variant_names(n_variants)
     clone_ids = [f"clone_{i}" for i in range(n_clones)]
@@ -231,9 +249,9 @@ def _simulate_structure(
         # np.ascontiguousarray guards against pl.DataFrame silently misreading a
         # Fortran-ordered transpose as if it were row-major (see anndata_matrix_to_polars).
         df = pl.DataFrame(np.ascontiguousarray(counts.T), schema=variant_names)
-        return df.insert_column(0, pl.Series("relative_proportions", relative_proportions)).insert_column(
-            0, pl.Series("clone_ids", clone_ids)
-        )
+        return df.insert_column(
+            0, pl.Series("relative_proportions", relative_proportions)
+        ).insert_column(0, pl.Series("clone_ids", clone_ids))
 
     return ClonalStructure.from_matrices(
         total_alleles=as_matrix(total_allele_counts),
@@ -243,7 +261,11 @@ def _simulate_structure(
 
 
 def _sample_sequencing_depths(
-    shape: tuple[int, ...], *, sequencing_depth_n: float, sequencing_depth_p: float, rng: np.random.Generator
+    shape: tuple[int, ...],
+    *,
+    sequencing_depth_n: float,
+    sequencing_depth_p: float,
+    rng: np.random.Generator,
 ) -> np.ndarray:
     """Simulated CAPP-seq sequencing depths — negative-binomial, matching the
     `sequencing_depth_n`/`sequencing_depth_p` parameters `cli.py`'s `Inscite` already
@@ -264,7 +286,9 @@ def _sample_sequencing_depths(
     return rng.negative_binomial(n=sequencing_depth_n, p=sequencing_depth_p, size=shape)
 
 
-def _sample_supporting_reads(depths: np.ndarray, vafs: jnp.ndarray, rng: np.random.Generator) -> np.ndarray:
+def _sample_supporting_reads(
+    depths: np.ndarray, vafs: jnp.ndarray, rng: np.random.Generator
+) -> np.ndarray:
     """Simulated variant-supporting reads given `depths` and expected `vafs` —
     Binomial(depth, vaf), the generative counterpart of `growth.log_binom`'s scoring
     (same Binomial(depth, vaf) relationship — if you change the noise model here,
@@ -299,7 +323,10 @@ def _simulate_capp_data(
     `CappseqData.from_matrices`'s column contract.
     """
     depths = _sample_sequencing_depths(
-        expected_vafs.shape, sequencing_depth_n=sequencing_depth_n, sequencing_depth_p=sequencing_depth_p, rng=rng
+        expected_vafs.shape,
+        sequencing_depth_n=sequencing_depth_n,
+        sequencing_depth_p=sequencing_depth_p,
+        rng=rng,
     )
     supporting_reads = _sample_supporting_reads(depths, expected_vafs, rng)
 

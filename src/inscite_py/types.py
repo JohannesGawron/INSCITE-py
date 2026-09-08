@@ -31,16 +31,16 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Self
 
 import anndata as ad
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 import polars as pl
-from matplotlib import pyplot as plt
-from scipy.cluster.hierarchy import leaves_list, linkage
-from scipy.spatial.distance import pdist
+
+if TYPE_CHECKING:
+    from matplotlib import pyplot as plt
 
 logger = logging.getLogger(__name__)
 
@@ -60,23 +60,25 @@ _VAR_REF_COL = "ref"
 _VAR_ALT_COL = "alt"
 
 # per-subclass obs/row-id columns
-_OBS_PSEUDOTIME_COL = "pseudotime_points"        # CappseqData
-_OBS_CELL_ID_COL = "cell_ids"                    # SingleCellData
-_OBS_CELL_ASSIGNMENT_COL = "cell_assignment"     # SingleCellData
-_OBS_CLONE_ID_COL = "clone_ids"                  # ClonalStructure
+_OBS_PSEUDOTIME_COL = "pseudotime_points"  # CappseqData
+_OBS_CELL_ID_COL = "cell_ids"  # SingleCellData
+_OBS_CELL_ASSIGNMENT_COL = "cell_assignment"  # SingleCellData
+_OBS_CLONE_ID_COL = "clone_ids"  # ClonalStructure
 _OBS_RELATIVE_PROPORTION_COL = "relative_proportions"  # ClonalStructure
-
 
 
 # Coordinate-based variant identifier, e.g. "chr1:12345:A/G" — chromosome 1-22, X, Y, MT/M,
 # a 1-based position, and ref/alt alleles (one or more bases each, indels included). Named
 # groups let CappseqData.__post_init__ expand `chr`/`pos`/`ref`/`alt` into `var` columns.
 _VARIANT_ID_PATTERN = re.compile(
-    r"^chr(?P<chr>[1-9]|1\d|2[0-2]|X|Y|MT?)\:(?P<pos>\d+)\:(?P<ref>[ACGTN]+)/(?P<alt>[ACGTN]+)$", re.IGNORECASE
+    r"^chr(?P<chr>[1-9]|1\d|2[0-2]|X|Y|MT?)\:(?P<pos>\d+)\:(?P<ref>[ACGTN]+)/(?P<alt>[ACGTN]+)$",
+    re.IGNORECASE,
 )
 
 
-def anndata_matrix_to_polars(adata: ad.AnnData, *, matrix: str = "X", row_id_col: str = "row_id") -> pl.DataFrame:
+def anndata_matrix_to_polars(
+    adata: ad.AnnData, *, matrix: str = "X", row_id_col: str = "row_id"
+) -> pl.DataFrame:
     """Convert one of an AnnData's matrices (`X` or a named layer) to a polars DataFrame.
 
     Assumes `matrix` is dense (a plain array, not a scipy sparse matrix) — true of
@@ -116,7 +118,9 @@ class VariantData:
     """
 
     data: ad.AnnData = field(repr=False)
-    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = ()  # first column, if any, becomes the row index
+    _OBS_ID_COLUMNS: ClassVar[
+        Sequence[str]
+    ] = ()  # first column, if any, becomes the row index
     # override for subclasses
 
     def __post_init__(self) -> None:
@@ -124,7 +128,7 @@ class VariantData:
         self._verify_ann_data_integrity()
         self._compute_vafs()
         self._verify_subclass_specific()
-    
+
     def _expand_variant_annotation(self) -> None:
         """Validate `self.data.var_names` against `_VARIANT_ID_PATTERN` and expand them in
         place into four `var` columns: `_VAR_CHR_COL`, `_VAR_POS_COL` (int), `_VAR_REF_COL`,
@@ -138,7 +142,9 @@ class VariantData:
             ValueError: if any entry in `var_names` does not match the expected format.
         """
         matches = [_VARIANT_ID_PATTERN.match(v) for v in self.data.var_names]
-        invalid_variants = [v for v, m in zip(self.data.var_names, matches) if m is None]
+        invalid_variants = [
+            v for v, m in zip(self.data.var_names, matches) if m is None
+        ]
         if invalid_variants:
             raise ValueError(
                 "var_names must follow the 'chr<chrom>:<pos>:<ref>/<alt>' coordinate "
@@ -163,7 +169,9 @@ class VariantData:
             raise ValueError(f"AnnData is missing required layers: {missing_layers}")
 
         if _UNS_REFERENCE_GENOME not in self.data.uns:
-            raise ValueError(f"AnnData is missing required uns entry: '{_UNS_REFERENCE_GENOME}'")
+            raise ValueError(
+                f"AnnData is missing required uns entry: '{_UNS_REFERENCE_GENOME}'"
+            )
 
     def _compute_vafs(self) -> None:
         """Elementwise `_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`, safe against zero.
@@ -174,7 +182,9 @@ class VariantData:
         """
         variant_alleles = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
         total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
-        depths_safe = np.where(total_alleles == 0, 1, total_alleles)  # avoid division by zero
+        depths_safe = np.where(
+            total_alleles == 0, 1, total_alleles
+        )  # avoid division by zero
         self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, np.nan)
 
     def _verify_subclass_specific(self) -> None:
@@ -221,6 +231,13 @@ class VariantData:
         Returns:
             The matplotlib `Axes` the heatmap was drawn on.
         """
+        # Deferred: matplotlib/scipy are only needed for plotting, not for constructing
+        # or validating any VariantData — don't force every import of this module to
+        # pay their import cost (or require them installed at all) just to use the data.
+        from matplotlib import pyplot as plt
+        from scipy.cluster.hierarchy import leaves_list, linkage
+        from scipy.spatial.distance import pdist
+
         row_labels = np.asarray(row_labels)
 
         if vafs.shape[0] > 1:
@@ -239,7 +256,13 @@ class VariantData:
 
         cmap_obj = plt.get_cmap(cmap).copy()
         cmap_obj.set_bad(color="lightgrey")
-        im = ax.imshow(np.ma.masked_invalid(ordered_vafs), aspect="auto", cmap=cmap_obj, vmin=0, vmax=1)
+        im = ax.imshow(
+            np.ma.masked_invalid(ordered_vafs),
+            aspect="auto",
+            cmap=cmap_obj,
+            vmin=0,
+            vmax=1,
+        )
 
         ax.set_xticks(range(len(column_labels)))
         ax.set_xticklabels(column_labels)
@@ -250,8 +273,20 @@ class VariantData:
         cbar.set_label("VAF", fontsize=14, fontweight="semibold", color="#1D3557")
 
         ax.set_title(title, fontsize=16, fontweight="semibold", pad=10, color="#1D3557")
-        ax.set_xlabel(column_axis_label, fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
-        ax.set_ylabel(row_axis_label, fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.set_xlabel(
+            column_axis_label,
+            fontsize=16,
+            fontweight="semibold",
+            labelpad=10,
+            color="#1D3557",
+        )
+        ax.set_ylabel(
+            row_axis_label,
+            fontsize=16,
+            fontweight="semibold",
+            labelpad=10,
+            color="#1D3557",
+        )
         ax.tick_params(axis="both", which="major", labelsize=14)
         fig.tight_layout()
 
@@ -269,7 +304,9 @@ class VariantData:
         return self.data.var_names
 
     @staticmethod
-    def _normalize_matrix(df: pl.DataFrame | pd.DataFrame) -> pd.DataFrame: ## Ready to be extended when it turns out that a future data type needs different normalization rules.
+    def _normalize_matrix(
+        df: pl.DataFrame | pd.DataFrame,
+    ) -> pd.DataFrame:  ## Ready to be extended when it turns out that a future data type needs different normalization rules.
         """Coerce a raw matrix input to a pandas DataFrame with row labels as the index.
 
         Handles the input variation `from_matrices` accepts: polars or pandas, and row
@@ -297,7 +334,9 @@ class VariantData:
 
     @classmethod
     def _extract_obs(
-        cls, total_alleles: pl.DataFrame | pd.DataFrame, variant_alleles: pl.DataFrame | pd.DataFrame
+        cls,
+        total_alleles: pl.DataFrame | pd.DataFrame,
+        variant_alleles: pl.DataFrame | pd.DataFrame,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """Pop `cls._OBS_ID_COLUMNS` off `total_alleles`/`variant_alleles` and build `obs`
         from them; the first column (if any) also becomes the row index/`obs_names`.
@@ -309,7 +348,11 @@ class VariantData:
         variant_alleles = cls._normalize_matrix(variant_alleles)
 
         if not cls._OBS_ID_COLUMNS:
-            return pd.DataFrame(index=total_alleles.index), total_alleles, variant_alleles
+            return (
+                pd.DataFrame(index=total_alleles.index),
+                total_alleles,
+                variant_alleles,
+            )
 
         missing = set(cls._OBS_ID_COLUMNS) - set(total_alleles.columns)
         if missing:
@@ -324,14 +367,18 @@ class VariantData:
 
         obs = pd.DataFrame(obs_data, index=obs_data[cls._OBS_ID_COLUMNS[0]])
         return obs, total_alleles, variant_alleles
-    
 
     @classmethod
     def from_matrices(
-        cls, *, total_alleles: pl.DataFrame | pd.DataFrame, variant_alleles: pl.DataFrame | pd.DataFrame,
+        cls,
+        *,
+        total_alleles: pl.DataFrame | pd.DataFrame,
+        variant_alleles: pl.DataFrame | pd.DataFrame,
         reference_genome: str = "hg19",
     ) -> Self:
-        obs, total_alleles, variant_alleles = cls._extract_obs(total_alleles, variant_alleles)
+        obs, total_alleles, variant_alleles = cls._extract_obs(
+            total_alleles, variant_alleles
+        )
         annotated_data = ad.AnnData(
             X=None,
             var=pd.DataFrame(index=total_alleles.columns),
@@ -348,8 +395,13 @@ class VariantData:
         return cls(annotated_data)
 
     @classmethod
-    def from_csv(cls, *, total_alleles_path: str | Path, variant_alleles_path: str | Path,
-                 reference_genome: str = "hg19") -> Self:
+    def from_csv(
+        cls,
+        *,
+        total_alleles_path: str | Path,
+        variant_alleles_path: str | Path,
+        reference_genome: str = "hg19",
+    ) -> Self:
         return cls.from_matrices(
             total_alleles=pl.read_csv(total_alleles_path),
             variant_alleles=pl.read_csv(variant_alleles_path),
@@ -377,8 +429,10 @@ class CappseqData(VariantData):
             the variant allele frequency matrix (`_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`,
             elementwise, safe against zero depth).
     """
-    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (_OBS_PSEUDOTIME_COL,)  # row annotation column for CappseqData
 
+    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (
+        _OBS_PSEUDOTIME_COL,
+    )  # row annotation column for CappseqData
 
     @property
     def n_cells(self) -> int:
@@ -396,13 +450,16 @@ class CappseqData(VariantData):
             ValueError: if the required `obs` column is missing.
         """
         if _OBS_PSEUDOTIME_COL not in self.data.obs.columns:
-            raise ValueError(f"data must contain a '{_OBS_PSEUDOTIME_COL}' column in obs. Please check your input data.")
+            raise ValueError(
+                f"data must contain a '{_OBS_PSEUDOTIME_COL}' column in obs. Please check your input data."
+            )
 
         pseudotimes = self.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
         order = np.argsort(pseudotimes, kind="stable")
         if not np.array_equal(order, np.arange(len(pseudotimes))):
             logger.warning(
-                "'%s' values are not sorted ascending — reordering rows in place.", _OBS_PSEUDOTIME_COL
+                "'%s' values are not sorted ascending — reordering rows in place.",
+                _OBS_PSEUDOTIME_COL,
             )
             object.__setattr__(self, "data", self.data[order].copy())
 
@@ -454,7 +511,6 @@ class CappseqData(VariantData):
         )
 
 
-
 @dataclass(frozen=True)
 class SingleCellData(VariantData):
     """Per-cell scDNA-seq data — optional input, e.g. `cli.py`'s `Inscite.sc_data`, or
@@ -477,13 +533,16 @@ class SingleCellData(VariantData):
             the variant allele frequency matrix (`_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`,
             elementwise, safe against zero depth).
     """
-    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (_OBS_CELL_ID_COL,)  # row annotation column for SingleCellData
+
+    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (
+        _OBS_CELL_ID_COL,
+    )  # row annotation column for SingleCellData
 
     @property
     def n_cells(self) -> int:
         return self.data.n_obs
 
-    @property       
+    @property
     def cell_ids(self) -> list[str]:
         """Return the list of cell IDs from the obs DataFrame."""
         return self.data.obs_names.tolist()
@@ -492,7 +551,14 @@ class SingleCellData(VariantData):
     def cell_assignment(self) -> pd.Series | None:
         """Return the cell assignment as a pandas Series, or `None` if no cell has been
         assigned to a clone yet (`_OBS_CELL_ASSIGNMENT_COL` not present in `obs`)."""
-        return self.data.obs.get(_OBS_CELL_ASSIGNMENT_COL, pd.Series(index=self.data.obs_names, dtype=str)) if _OBS_CELL_ASSIGNMENT_COL in self.data.obs.columns else None
+        return (
+            self.data.obs.get(
+                _OBS_CELL_ASSIGNMENT_COL,
+                pd.Series(index=self.data.obs_names, dtype=str),
+            )
+            if _OBS_CELL_ASSIGNMENT_COL in self.data.obs.columns
+            else None
+        )
 
     def _verify_subclass_specific(self) -> None:
         """Validate the cell identifiers in ``self.data.obs_names``.
@@ -505,12 +571,14 @@ class SingleCellData(VariantData):
             ValueError: if ``obs_names`` is empty or contains duplicate names.
         """
         if len(self.data.obs_names) == 0:
-                    raise ValueError(
-                        "SingleCellData.data.obs_names must not be empty. Please check your input data."
-                    )
+            raise ValueError(
+                "SingleCellData.data.obs_names must not be empty. Please check your input data."
+            )
         if not len(list(set(self.data.obs_names))) == self.n_cells:
-                        raise ValueError("SingleCellData.data.obs_names must contain unique names for each cell")
-    
+            raise ValueError(
+                "SingleCellData.data.obs_names must contain unique names for each cell"
+            )
+
     def set_cell_assignment(self, assignment: Mapping[str, str] | pd.Series) -> None:
         """Validate `assignment` covers exactly this instance's cells, then write it
         into `self.data.obs[_OBS_CELL_ASSIGNMENT_COL]`, in place.
@@ -525,17 +593,24 @@ class SingleCellData(VariantData):
         assignment = pd.Series(assignment, dtype=str)
         cell_ids = set(self.data.obs_names)
         if missing := cell_ids - set(assignment.index):
-            raise ValueError(f"assignment is missing {len(missing)} cell(s): {sorted(missing)[:5]}")
+            raise ValueError(
+                f"assignment is missing {len(missing)} cell(s): {sorted(missing)[:5]}"
+            )
         if extra := set(assignment.index) - cell_ids:
-            raise ValueError(f"assignment references {len(extra)} cell(s) not in this data: {sorted(extra)[:5]}")
-        self.data.obs[_OBS_CELL_ASSIGNMENT_COL] = assignment.loc[self.data.obs_names].to_numpy()
+            raise ValueError(
+                f"assignment references {len(extra)} cell(s) not in this data: {sorted(extra)[:5]}"
+            )
+        self.data.obs[_OBS_CELL_ASSIGNMENT_COL] = assignment.loc[
+            self.data.obs_names
+        ].to_numpy()
 
-    def assign_cells_randomly(self, clone_ids: Sequence[str], *, rng: np.random.Generator | None = None) -> None:
+    def assign_cells_randomly(
+        self, clone_ids: Sequence[str], *, rng: np.random.Generator | None = None
+    ) -> None:
         """Uniformly-random cell -> clone assignment, applied via `set_cell_assignment`."""
         rng = rng if rng is not None else np.random.default_rng()
         labels = rng.choice(clone_ids, size=self.n_cells)
         self.set_cell_assignment(pd.Series(labels, index=self.data.obs_names))
-
 
 
 @dataclass(frozen=True)
@@ -559,11 +634,16 @@ class ClonalStructure(VariantData):
             the variant allele frequency matrix (`_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`,
             elementwise, safe against zero depth).
     """
-    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (_OBS_CLONE_ID_COL, _OBS_RELATIVE_PROPORTION_COL)  # row annotation columns for ClonalStructure
+
+    _OBS_ID_COLUMNS: ClassVar[Sequence[str]] = (
+        _OBS_CLONE_ID_COL,
+        _OBS_RELATIVE_PROPORTION_COL,
+    )  # row annotation columns for ClonalStructure
+
     @property
     def n_clones(self) -> int:
         return self.data.n_obs
-    
+
     def _verify_subclass_specific(self) -> None:
         """Validate `_OBS_RELATIVE_PROPORTION_COL`: every value must be non-negative;
         if the values don't sum to 1, warn and renormalize them in place.
@@ -573,26 +653,32 @@ class ClonalStructure(VariantData):
         """
         relative_proportions = self.data.obs[_OBS_RELATIVE_PROPORTION_COL]
         if (relative_proportions < 0).any():
-            raise ValueError(f"All values in '{_OBS_RELATIVE_PROPORTION_COL}' must be non-negative.")
+            raise ValueError(
+                f"All values in '{_OBS_RELATIVE_PROPORTION_COL}' must be non-negative."
+            )
 
         total = relative_proportions.sum()
         if not np.isclose(total, 1.0):
             logger.warning(
-                "'%s' values sum to %s, not 1 — renormalizing.", _OBS_RELATIVE_PROPORTION_COL, total
+                "'%s' values sum to %s, not 1 — renormalizing.",
+                _OBS_RELATIVE_PROPORTION_COL,
+                total,
             )
             self.data.obs[_OBS_RELATIVE_PROPORTION_COL] = relative_proportions / total
 
     def _compute_vafs(self) -> None:
-            """Elementwise `_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`, safe against zero.
+        """Elementwise `_LAYER_VARIANT_ALLELES / _LAYER_TOTAL_ALLELES`, safe against zero.
 
-            Mutates `self.data.X` in place with a 2D array of shape (n_obs, n_vars),
-            matching `_LAYER_TOTAL_ALLELES`/`_LAYER_VARIANT_ALLELES`; 0 wherever
-            `_LAYER_TOTAL_ALLELES` is 0.
-            """
-            variant_alleles = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
-            total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
-            depths_safe = np.where(total_alleles == 0, 1, total_alleles)  # avoid division by zero
-            self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, 0)
+        Mutates `self.data.X` in place with a 2D array of shape (n_obs, n_vars),
+        matching `_LAYER_TOTAL_ALLELES`/`_LAYER_VARIANT_ALLELES`; 0 wherever
+        `_LAYER_TOTAL_ALLELES` is 0.
+        """
+        variant_alleles = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
+        total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
+        depths_safe = np.where(
+            total_alleles == 0, 1, total_alleles
+        )  # avoid division by zero
+        self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, 0)
 
     def plot(
         self,
@@ -639,7 +725,9 @@ class ClonalStructure(VariantData):
         )
 
     @classmethod
-    def from_scDNA(cls, single_cells: SingleCellData, *, reference_genome: str = "hg19") -> Self:
+    def from_scDNA(
+        cls, single_cells: SingleCellData, *, reference_genome: str = "hg19"
+    ) -> Self:
         """Aggregate per-cell scDNA-seq allele counts into a `ClonalStructure`, given a
         fixed cell -> clone assignment.
 
@@ -662,7 +750,9 @@ class ClonalStructure(VariantData):
                 column, or it contains any missing values.
         """
         if single_cells.cell_assignment is None:
-            raise ValueError(f"single_cells.data.obs must contain a '{_OBS_CELL_ASSIGNMENT_COL}' column.")
+            raise ValueError(
+                f"single_cells.data.obs must contain a '{_OBS_CELL_ASSIGNMENT_COL}' column."
+            )
         if single_cells.cell_assignment.isna().any():
             raise ValueError(
                 f"single_cells.data.obs['{_OBS_CELL_ASSIGNMENT_COL}'] must not contain missing values — "
@@ -672,9 +762,9 @@ class ClonalStructure(VariantData):
         variant_names = list(single_cells.variant_names)
         assignment = single_cells.cell_assignment.astype(str).to_numpy()
 
-        vaf_per_cell = anndata_matrix_to_polars(single_cells.data, matrix="X", row_id_col="cell_id").with_columns(
-            pl.Series(_OBS_CELL_ASSIGNMENT_COL, assignment)
-        )
+        vaf_per_cell = anndata_matrix_to_polars(
+            single_cells.data, matrix="X", row_id_col="cell_id"
+        ).with_columns(pl.Series(_OBS_CELL_ASSIGNMENT_COL, assignment))
         total_alleles_per_cell = anndata_matrix_to_polars(
             single_cells.data, matrix=_LAYER_TOTAL_ALLELES, row_id_col="cell_id"
         ).with_columns(pl.Series(_OBS_CELL_ASSIGNMENT_COL, assignment))
@@ -706,18 +796,26 @@ class ClonalStructure(VariantData):
             .agg(pl.len().alias("n_cells"))
             .sort(_OBS_CELL_ASSIGNMENT_COL)
         )
-        relative_proportions = (n_cells_per_clone["n_cells"] / n_cells_per_clone["n_cells"].sum()).to_list()
+        relative_proportions = (
+            n_cells_per_clone["n_cells"] / n_cells_per_clone["n_cells"].sum()
+        ).to_list()
 
         def with_clone_obs_columns(df: pl.DataFrame) -> pl.DataFrame:
-            return df.insert_column(0, pl.Series(_OBS_RELATIVE_PROPORTION_COL, relative_proportions)).insert_column(
-                0, pl.Series(_OBS_CLONE_ID_COL, clone_ids)
-            )
+            return df.insert_column(
+                0, pl.Series(_OBS_RELATIVE_PROPORTION_COL, relative_proportions)
+            ).insert_column(0, pl.Series(_OBS_CLONE_ID_COL, clone_ids))
 
-        total_alleles_df = with_clone_obs_columns(summed_total_alleles.select(variant_names))
-        variant_alleles_df = with_clone_obs_columns(pl.DataFrame(variant_alleles_arr, schema=variant_names))
+        total_alleles_df = with_clone_obs_columns(
+            summed_total_alleles.select(variant_names)
+        )
+        variant_alleles_df = with_clone_obs_columns(
+            pl.DataFrame(variant_alleles_arr, schema=variant_names)
+        )
 
         return cls.from_matrices(
-            total_alleles=total_alleles_df, variant_alleles=variant_alleles_df, reference_genome=reference_genome
+            total_alleles=total_alleles_df,
+            variant_alleles=variant_alleles_df,
+            reference_genome=reference_genome,
         )
 
     def update_allele_counts(
@@ -758,11 +856,14 @@ class ClonalStructure(VariantData):
         Raises:
             NotImplementedError: always, for now.
         """
-        raise NotImplementedError("TO DO: Implement code to mutate the clonal structure, according to tree moves for MH")
+        raise NotImplementedError(
+            "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
+        )
 
 
-
-def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[CappseqData, ClonalStructure]:
+def reconcile_variants(
+    reads: CappseqData, structure: ClonalStructure
+) -> tuple[CappseqData, ClonalStructure]:
     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
 
     `reads` and `structure` are typically produced independently and may not cover the same
@@ -780,13 +881,17 @@ def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[
     structure_variants = set(structure.variant_names)
     shared_variants = reads_variants & structure_variants
     if not shared_variants:
-        raise ValueError("no variants are shared between the read-count data and the clonal structure")
+        raise ValueError(
+            "no variants are shared between the read-count data and the clonal structure"
+        )
 
     dropped_variants = (reads_variants | structure_variants) - shared_variants
     if dropped_variants:
         logger.warning(
             "Dropping %d variant(s) not present in both the read-count data and the "
-            "clonal structure: %s", len(dropped_variants), sorted(dropped_variants)
+            "clonal structure: %s",
+            len(dropped_variants),
+            sorted(dropped_variants),
         )
 
     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
@@ -798,10 +903,11 @@ def reconcile_variants(reads: CappseqData, structure: ClonalStructure) -> tuple[
     )
     structure = ClonalStructure(
         alt_allele_matrix=structure.alt_allele_matrix.filter(keep).sort(_VARIANT_COL),
-        allele_count_matrix=structure.allele_count_matrix.filter(keep).sort(_VARIANT_COL),
+        allele_count_matrix=structure.allele_count_matrix.filter(keep).sort(
+            _VARIANT_COL
+        ),
     )
     return reads, structure
-
 
 
 @dataclass(frozen=True)
@@ -829,6 +935,7 @@ class ClonalEvolution:
             it can't silently drift out of sync with the data it's paired with at fit time.
             Lets `plot_fish` (below) be genuinely self-contained.
     """
+
     relative_fitness: jnp.ndarray | None = None
     clone_first_appearance: jnp.ndarray | None = None
     clonal_fractions: jnp.ndarray | None = None
@@ -836,22 +943,32 @@ class ClonalEvolution:
     initial_condition: jnp.ndarray | None = None
     pseudotime_points: jnp.ndarray | None = None
 
-    def __post_init__(self) -> None: ### Keep lightweight, as clonal structures might have the be generated many times throughout MCMC
+    def __post_init__(
+        self,
+    ) -> None:  ### Keep lightweight, as clonal structures might have the be generated many times throughout MCMC
         # Every field is optional (see class docstring) — validate n_clones agreement only
         # across whichever fields are actually provided, rather than requiring all of them.
         implied_n_clones = {}
         if self.relative_fitness is not None:
             implied_n_clones["relative_fitness"] = self.relative_fitness.shape[0] + 1
         if self.clone_first_appearance is not None:
-            implied_n_clones["clone_first_appearance"] = self.clone_first_appearance.shape[0]
+            implied_n_clones["clone_first_appearance"] = (
+                self.clone_first_appearance.shape[0]
+            )
         if self.clonal_fractions is not None:
             implied_n_clones["clonal_fractions"] = self.clonal_fractions.shape[0]
         if self.initial_condition is not None:
             implied_n_clones["initial_condition"] = self.initial_condition.shape[0]
         if len(set(implied_n_clones.values())) > 1:
-            raise ValueError(f"Inconsistent n_clones across provided fields: {implied_n_clones}")
+            raise ValueError(
+                f"Inconsistent n_clones across provided fields: {implied_n_clones}"
+            )
 
-        if self.clonal_fractions is not None and self.pseudotime_points is not None and self.clonal_fractions.shape[1] != self.pseudotime_points.shape[0]:
+        if (
+            self.clonal_fractions is not None
+            and self.pseudotime_points is not None
+            and self.clonal_fractions.shape[1] != self.pseudotime_points.shape[0]
+        ):
             raise ValueError(
                 f"clonal_fractions has {self.clonal_fractions.shape[1]} time step(s), "
                 f"pseudotime_points has {self.pseudotime_points.shape[0]}."
@@ -861,8 +978,14 @@ class ClonalEvolution:
             n_clones = next(iter(implied_n_clones.values()))
             object.__setattr__(self, "clone_first_appearance", jnp.zeros(n_clones))
         if self.initial_condition is not None:
-            is_founder = self.clone_first_appearance == jnp.min(self.clone_first_appearance)
-            object.__setattr__(self, "initial_condition", jnp.where(is_founder, self.initial_condition, 0.0))
+            is_founder = self.clone_first_appearance == jnp.min(
+                self.clone_first_appearance
+            )
+            object.__setattr__(
+                self,
+                "initial_condition",
+                jnp.where(is_founder, self.initial_condition, 0.0),
+            )
 
     def plot_fish(
         self,
@@ -918,10 +1041,13 @@ class ClonalEvolution:
                 "populated automatically by CappseqModel.fit()/SimulationData.simulate()."
             )
 
-
         # Deferred: growth.py imports from this module, so importing it at module level
         # here would be circular (see module docstring / growth.py's docstring).
         from inscite_py import growth
+
+        # Deferred: matplotlib is only needed for plotting — don't force every import
+        # of this module to pay its import cost (or require it installed at all).
+        from matplotlib import pyplot as plt
 
         timepoints = jnp.asarray(self.pseudotime_points)
 
@@ -929,15 +1055,30 @@ class ClonalEvolution:
             times = timepoints
             predicted_fractions = self.clonal_fractions
         elif self.relative_fitness is not None and self.initial_condition is not None:
-            times = jnp.linspace(jnp.min(timepoints), jnp.max(timepoints), n_smooth_points)
-            has_heterogeneous_appearance = self.clone_first_appearance is not None and not bool(
-                jnp.all(self.clone_first_appearance == self.clone_first_appearance[0])
+            times = jnp.linspace(
+                jnp.min(timepoints), jnp.max(timepoints), n_smooth_points
+            )
+            has_heterogeneous_appearance = (
+                self.clone_first_appearance is not None
+                and not bool(
+                    jnp.all(
+                        self.clone_first_appearance == self.clone_first_appearance[0]
+                    )
+                )
             )
             if has_heterogeneous_appearance:
-                times = jnp.sort(jnp.unique(jnp.concatenate([times, self.clone_first_appearance])))
-                predicted_fractions = growth.predict_clonal_fractions_with_appearing_subclones(self, times)
+                times = jnp.sort(
+                    jnp.unique(jnp.concatenate([times, self.clone_first_appearance]))
+                )
+                predicted_fractions = (
+                    growth.predict_clonal_fractions_with_appearing_subclones(
+                        self, times
+                    )
+                )
             else:
-                predicted_fractions = growth.predict_clonal_fraction_timepoints(self, times)
+                predicted_fractions = growth.predict_clonal_fraction_timepoints(
+                    self, times
+                )
         else:
             raise ValueError(
                 "Nothing to plot: ClonalEvolution needs either clonal_fractions, or "
@@ -973,11 +1114,23 @@ class ClonalEvolution:
                     used_colors = colors[: n_clones - 1]
                 for i in range(n_fade_points - 1):
                     time_segment = times_np[split_idx + i : split_idx + i + 2]
-                    fraction_segment = predicted_fractions_np[1:, split_idx + i : split_idx + i + 2]
+                    fraction_segment = predicted_fractions_np[
+                        1:, split_idx + i : split_idx + i + 2
+                    ]
                     ax.stackplot(
-                        time_segment, fraction_segment, colors=used_colors, baseline="sym", alpha=alpha_values[i]
+                        time_segment,
+                        fraction_segment,
+                        colors=used_colors,
+                        baseline="sym",
+                        alpha=alpha_values[i],
                     )
-            ax.axvline(x=most_recent_time_point, color="black", linestyle="--", linewidth=2, label="Last measurement")
+            ax.axvline(
+                x=most_recent_time_point,
+                color="black",
+                linestyle="--",
+                linewidth=2,
+                label="Last measurement",
+            )
         else:
             ax.stackplot(
                 times_np,
@@ -989,19 +1142,41 @@ class ClonalEvolution:
         current_ylim = ax.get_ylim()
         ax.set_ylim(current_ylim[0], current_ylim[1])
         y_ticks = ax.get_yticks()
-        shifted_labels = [f"{abs(tick - current_ylim[0]):.2f}" if tick >= current_ylim[0] else "" for tick in y_ticks]
+        shifted_labels = [
+            f"{abs(tick - current_ylim[0]):.2f}" if tick >= current_ylim[0] else ""
+            for tick in y_ticks
+        ]
         ax.set_yticks(y_ticks)
         ax.set_yticklabels(shifted_labels)
         ax.legend(
-            loc="center left", bbox_to_anchor=(1, 0.5), prop={"size": 14, "weight": "semibold"}, labelcolor="#1D3557"
+            loc="center left",
+            bbox_to_anchor=(1, 0.5),
+            prop={"size": 14, "weight": "semibold"},
+            labelcolor="#1D3557",
         )
 
         if title is None:
-            mode = "Independent per-timepoint fractions" if self.clonal_fractions is not None else "Growth-rate model"
+            mode = (
+                "Independent per-timepoint fractions"
+                if self.clonal_fractions is not None
+                else "Growth-rate model"
+            )
             title = f"Fish Plot of Clonal Evolution ({mode})"
         ax.set_title(title, fontsize=16, fontweight="semibold", pad=10, color="#1D3557")
-        ax.set_xlabel("Pseudotime", fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
-        ax.set_ylabel("Relative Abundance", fontsize=16, fontweight="semibold", labelpad=10, color="#1D3557")
+        ax.set_xlabel(
+            "Pseudotime",
+            fontsize=16,
+            fontweight="semibold",
+            labelpad=10,
+            color="#1D3557",
+        )
+        ax.set_ylabel(
+            "Relative Abundance",
+            fontsize=16,
+            fontweight="semibold",
+            labelpad=10,
+            color="#1D3557",
+        )
         ax.tick_params(axis="both", which="major", labelsize=14)
         fig.tight_layout()
 
