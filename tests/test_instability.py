@@ -10,7 +10,7 @@
 #     eps = 1e-7
 #     # Linear scaling (fix) - this matches the fix in plot_fish.py
 #     vaf_clipped = vaf * (1 - 2 * eps) + eps
-    
+
 #     # Same logic as in plot_fish.py log_binom
 #     valid = ~jnp.isnan(supporting_reads) & ~jnp.isnan(depth) & ~jnp.isnan(vaf_clipped) & (depth > 0)
 #     log_likelihood = jnp.where(
@@ -32,7 +32,7 @@
 #     # JAX Gradient
 #     grad_func = jax.grad(objective_part)
 #     grad_val = grad_func(vaf_val, supporting_reads, depth)
-    
+
 #     # With the fix (linear scaling), the gradient should be non-zero.
 #     # Without the fix (hard clipping), it would be 0.0.
 #     assert abs(grad_val) > 1e-6, f"Gradient should be non-zero, got {grad_val}"
@@ -45,10 +45,10 @@
 #     vaf_val = 1.1e-7 # Just above eps
 #     supporting_reads = jnp.array(10.0)
 #     depth = jnp.array(100.0)
-    
+
 #     grad_func = jax.grad(objective_part)
 #     grad_val = grad_func(vaf_val, supporting_reads, depth)
-    
+
 #     assert not jnp.isnan(grad_val), "Gradient should not be NaN"
 #     assert abs(grad_val) > 0, "Gradient should be non-zero"
 #     print(f"JAX Gradient: {grad_val}")
@@ -61,11 +61,11 @@
 #     """
 #     def simplex_constraint(freqs):
 #         return jnp.sum(freqs) - 1
-    
+
 #     freqs = jnp.array([0.33, 0.33, 0.34])
 #     grad_func = jax.grad(simplex_constraint)
 #     grad_val = grad_func(freqs)
-    
+
 #     assert jnp.allclose(grad_val, 1.0), f"Gradient should be all 1s, got {grad_val}"
 #     print(f"Simplex Constraint Gradient: {grad_val}")
 

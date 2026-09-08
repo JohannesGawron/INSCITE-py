@@ -10,17 +10,26 @@ machinery (`check_compatible*`, `binomial_objective`, `fit`, ...) just to reach 
 etc.) are unaffected.
 """
 
+import itertools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.scipy.stats import binom
 
-from inscite_py.types import _LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES, ClonalEvolution, ClonalStructure
+from inscite_py.types import (
+    _LAYER_TOTAL_ALLELES,
+    _LAYER_VARIANT_ALLELES,
+    ClonalEvolution,
+    ClonalStructure,
+)
 
 INITIAL_CLONE_FREQUENCY = 1e-3
 
 
-def predict_clonal_fractions(clonal_evolution: ClonalEvolution, pseudotime: float) -> jnp.ndarray:
+def predict_clonal_fractions(
+    clonal_evolution: ClonalEvolution, pseudotime: float
+) -> jnp.ndarray:
     """Clonal fractions at one `pseudotime`, under exponential-growth-rate dynamics.
 
     `growth_rate = ln(relative_fitness)`; fractions are `initial_condition * exp(growth_rate
@@ -39,14 +48,18 @@ def predict_clonal_fractions(clonal_evolution: ClonalEvolution, pseudotime: floa
     # relative_fitness has shape (n_clones - 1,) — clone 0 is the reference (fitness 1.0,
     # growth_rate 0), so prepend 0 to get one growth rate per clone before broadcasting
     # against initial_condition (shape (n_clones,)).
-    growth_rate_vector = jnp.concatenate([jnp.zeros(1), jnp.log(clonal_evolution.relative_fitness)])
+    growth_rate_vector = jnp.concatenate(
+        [jnp.zeros(1), jnp.log(clonal_evolution.relative_fitness)]
+    )
 
     unnormalized_freqs = initial_condition * jnp.exp(growth_rate_vector * pseudotime)
 
     return unnormalized_freqs / jnp.sum(unnormalized_freqs)
 
 
-predict_clonal_fraction_timepoints = jax.vmap(predict_clonal_fractions, in_axes=(None, 0), out_axes=1)
+predict_clonal_fraction_timepoints = jax.vmap(
+    predict_clonal_fractions, in_axes=(None, 0), out_axes=1
+)
 
 
 def predict_clonal_fractions_with_appearing_subclones(
@@ -73,7 +86,9 @@ def predict_clonal_fractions_with_appearing_subclones(
     """
     n_clones = clonal_evolution.relative_fitness.shape[0] + 1
     full_fitness = jnp.concatenate([jnp.ones(1), clonal_evolution.relative_fitness])
-    appearance = np.asarray(clonal_evolution.clone_first_appearance)  # fixed, never traced
+    appearance = np.asarray(
+        clonal_evolution.clone_first_appearance
+    )  # fixed, never traced
     times = np.asarray(timepoints)
     time_to_index = {float(t): i for i, t in enumerate(times)}
 
@@ -85,7 +100,7 @@ def predict_clonal_fractions_with_appearing_subclones(
     )
 
     boundary_times = np.append(np.unique(appearance), times[-1])
-    for start_t, end_t in zip(boundary_times[:-1], boundary_times[1:]):
+    for start_t, end_t in itertools.pairwise(boundary_times):
         start_idx, end_idx = time_to_index[float(start_t)], time_to_index[float(end_t)]
         is_founding_segment = start_t == boundary_times[0]
         active = appearance <= start_t
@@ -94,11 +109,14 @@ def predict_clonal_fractions_with_appearing_subclones(
         start_fractions = clonal_fractions[:, start_idx]
         newly_appearing = appearance == start_t
         if not is_founding_segment and newly_appearing.any():
-            start_fractions = jnp.where(jnp.array(newly_appearing), INITIAL_CLONE_FREQUENCY, start_fractions)
+            start_fractions = jnp.where(
+                jnp.array(newly_appearing), INITIAL_CLONE_FREQUENCY, start_fractions
+            )
             start_fractions = start_fractions / jnp.sum(start_fractions)
 
         segment_evolution = ClonalEvolution(
-            relative_fitness=active_fitness[1:], initial_condition=start_fractions[active]
+            relative_fitness=active_fitness[1:],
+            initial_condition=start_fractions[active],
         )
         segment_times = timepoints[start_idx : end_idx + 1]
         if not is_founding_segment:
@@ -108,12 +126,16 @@ def predict_clonal_fractions_with_appearing_subclones(
             # reflected in start_fractions from prior segments.
             segment_times = segment_times - start_t
         predicted = predict_clonal_fraction_timepoints(segment_evolution, segment_times)
-        clonal_fractions = clonal_fractions.at[np.ix_(active, np.arange(start_idx, end_idx + 1))].set(predicted)
+        clonal_fractions = clonal_fractions.at[
+            np.ix_(active, np.arange(start_idx, end_idx + 1))
+        ].set(predicted)
 
     return clonal_fractions
 
 
-def compute_expected_cappseq_VAF(structure: ClonalStructure, clone_fractions: jnp.ndarray) -> jnp.ndarray:
+def compute_expected_cappseq_VAF(
+    structure: ClonalStructure, clone_fractions: jnp.ndarray
+) -> jnp.ndarray:
     """Expected per-variant, per-timepoint VAFs, given `structure`'s genotype and `clone_fractions`.
 
     `expected_alt_alleles = variant_alleles.T @ clone_fractions`, `expected_counts =
@@ -147,9 +169,7 @@ def compute_expected_cappseq_VAF(structure: ClonalStructure, clone_fractions: jn
     expected_counts_safe = jnp.where(expected_counts == 0, 1.0, expected_counts)
 
     expected_vafs = jnp.where(
-        expected_counts != 0,
-        expected_alt_alleles / expected_counts_safe,
-        jnp.nan
+        expected_counts != 0, expected_alt_alleles / expected_counts_safe, jnp.nan
     )
 
     return expected_vafs
@@ -170,11 +190,11 @@ def log_binom(supporting_reads, depth, vaf):
     doesn't need the analogous clamp, since sampled depths are never used to divide by zero).
     """
     # Compute log-likelihood, return 0 if invalid
-    valid = ~jnp.isnan(supporting_reads) & ~jnp.isnan(depth) & ~jnp.isnan(vaf) & (depth > 0)
+    valid = (
+        ~jnp.isnan(supporting_reads) & ~jnp.isnan(depth) & ~jnp.isnan(vaf) & (depth > 0)
+    )
     log_likelihood = jnp.where(
-        valid,
-        binom.logpmf(supporting_reads.astype(int), depth.astype(int), vaf),
-        0.0
+        valid, binom.logpmf(supporting_reads.astype(int), depth.astype(int), vaf), 0.0
     )
     return log_likelihood
 

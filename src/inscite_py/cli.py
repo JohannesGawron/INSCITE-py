@@ -35,7 +35,12 @@ import polars as pl
 from scipy.optimize import OptimizeResult
 
 from inscite_py.model import CappseqModel
-from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure, SingleCellData
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    SingleCellData,
+)
 
 
 @dataclass(frozen=True)
@@ -85,11 +90,13 @@ class Inscite:
         """
         return cls(
             capp_data=CappseqData.from_matrices(
-                total_alleles=capp_total_alleles, variant_alleles=capp_variant_alleles,
+                total_alleles=capp_total_alleles,
+                variant_alleles=capp_variant_alleles,
                 reference_genome=reference_genome,
             ),
             structure=ClonalStructure.from_matrices(
-                total_alleles=structure_total_alleles, variant_alleles=structure_variant_alleles,
+                total_alleles=structure_total_alleles,
+                variant_alleles=structure_variant_alleles,
                 reference_genome=reference_genome,
             ),
             **kwargs,
@@ -119,7 +126,8 @@ class Inscite:
         """
         return cls(
             capp_data=CappseqData.from_csv(
-                total_alleles_path=capp_total_alleles_path, variant_alleles_path=capp_variant_alleles_path,
+                total_alleles_path=capp_total_alleles_path,
+                variant_alleles_path=capp_variant_alleles_path,
                 reference_genome=reference_genome,
             ),
             structure=ClonalStructure.from_csv(
@@ -131,7 +139,9 @@ class Inscite:
         )
 
     @classmethod
-    def from_h5ad(cls, *, capp_h5ad_path: str, structure_h5ad_path: str, **kwargs) -> Inscite:
+    def from_h5ad(
+        cls, *, capp_h5ad_path: str, structure_h5ad_path: str, **kwargs
+    ) -> Inscite:
         """Construct directly from CAPP-seq + structure H5AD files, propagating
         `CappseqData.from_h5ad`/`ClonalStructure.from_h5ad`.
 
@@ -167,10 +177,19 @@ class Inscite:
         Returns:
             An immutable `InsciteResults` snapshot of this fit.
         """
-        clonal_evolution, optimize_result = CappseqModel(self.capp_data, self.structure).fit(
-            mode=mode, fix_initial_timepoint=fix_initial_timepoint, n_restarts=n_restarts, random_seed=random_seed
+        clonal_evolution, optimize_result = CappseqModel(
+            self.capp_data, self.structure
+        ).fit(
+            mode=mode,
+            fix_initial_timepoint=fix_initial_timepoint,
+            n_restarts=n_restarts,
+            random_seed=random_seed,
         )
-        return InsciteResults(model=self, clonal_evolution=clonal_evolution, optimize_result=optimize_result)
+        return InsciteResults(
+            model=self,
+            clonal_evolution=clonal_evolution,
+            optimize_result=optimize_result,
+        )
 
 
 @dataclass(frozen=True)

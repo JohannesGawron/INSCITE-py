@@ -5,7 +5,11 @@ import jax.numpy as jnp
 import polars as pl
 
 from inscite_py.data.scdna import get_allele_matrices
-from inscite_py.types import CappseqData, ClonalEvolutionData, ClonalStructure #, compute_vafs
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolutionData,
+    ClonalStructure,
+)  # , compute_vafs
 
 
 def extract_patient_number(name: str) -> int | float:
@@ -17,8 +21,8 @@ def extract_patient_number(name: str) -> int | float:
     Returns:
         The extracted patient number, or infinity when no identifier is found.
     """
-    match = re.search(r'LYM004-P(\d+)', name)
-    return int(match.group(1)) if match else float('inf')
+    match = re.search(r"LYM004-P(\d+)", name)
+    return int(match.group(1)) if match else float("inf")
 
 
 def load_data(cappseq_dir: str) -> tuple[dict[str, pl.DataFrame], jnp.ndarray]:
@@ -32,35 +36,47 @@ def load_data(cappseq_dir: str) -> tuple[dict[str, pl.DataFrame], jnp.ndarray]:
     tuple[dict[str, pl.DataFrame], jnp.ndarray]: Dictionary of cappseq DataFrames and array of pseudotime points.
     """
     cappseq_tables = {}
-    for file in Path(cappseq_dir).glob('LYM004*'):
+    for file in Path(cappseq_dir).glob("LYM004*"):
         if file.is_file():
             table_name = file.stem
-            cappseq_tables[table_name] = pl.read_csv(str(file), separator='\t')
+            cappseq_tables[table_name] = pl.read_csv(str(file), separator="\t")
             # Transform the first column format from chr1:203275512,T to chr1.203275512.C_T
             df = cappseq_tables[table_name]
-            first_col = 'id_base'
+            first_col = "id_base"
             cappseq_tables[table_name] = df.with_columns(
-                pl.concat_str([
-                pl.col(first_col).str.extract(r'(chr\d+):', 1),
-                pl.lit(':'),
-                pl.col(first_col).str.extract(r':(\d+),', 1),
-                pl.lit(':'),
-                pl.col('ref'),
-                pl.lit('/'),
-                pl.col('alt')
-                ]).alias(first_col),
-            (pl.col('AF').str.replace('%', '').cast(pl.Float64) / 100.0).alias('AF'),
-            ).select('id_base','depth', 'Supporting_reads', 'AF')
+                pl.concat_str(
+                    [
+                        pl.col(first_col).str.extract(r"(chr\d+):", 1),
+                        pl.lit(":"),
+                        pl.col(first_col).str.extract(r":(\d+),", 1),
+                        pl.lit(":"),
+                        pl.col("ref"),
+                        pl.lit("/"),
+                        pl.col("alt"),
+                    ]
+                ).alias(first_col),
+                (pl.col("AF").str.replace("%", "").cast(pl.Float64) / 100.0).alias(
+                    "AF"
+                ),
+            ).select("id_base", "depth", "Supporting_reads", "AF")
 
-            cappseq_tables = dict(sorted(cappseq_tables.items(), key=lambda x: extract_patient_number(x[0])))
+            cappseq_tables = dict(
+                sorted(
+                    cappseq_tables.items(), key=lambda x: extract_patient_number(x[0])
+                )
+            )
 
     # Extract Time points in pseudotime from cappseq table names into a numerical vector
-    pseudotime_points = jnp.array([extract_patient_number(table_name)-1 for table_name in cappseq_tables.keys()])
+    pseudotime_points = jnp.array(
+        [extract_patient_number(table_name) - 1 for table_name in cappseq_tables.keys()]
+    )
 
     return cappseq_tables, pseudotime_points
 
 
-def convert_cappseq_data(cappseq_tables: dict[str, pl.DataFrame]) -> tuple[pl.DataFrame, pl.DataFrame]:
+def convert_cappseq_data(
+    cappseq_tables: dict[str, pl.DataFrame],
+) -> tuple[pl.DataFrame, pl.DataFrame]:
     """
     Pivot per-timepoint cappseq tables into wide depth and supporting-reads tables.
 
@@ -75,16 +91,26 @@ def convert_cappseq_data(cappseq_tables: dict[str, pl.DataFrame]) -> tuple[pl.Da
     supporting_reads_tables = []
 
     for table_name, table in cappseq_tables.items():
-        depth_tables.append(table.select(['id_base', 'depth']).rename({'id_base': 'variant', 'depth': table_name}))
-        supporting_reads_tables.append(table.select(['id_base', 'Supporting_reads']).rename({'id_base': 'variant', 'Supporting_reads': table_name}))
+        depth_tables.append(
+            table.select(["id_base", "depth"]).rename(
+                {"id_base": "variant", "depth": table_name}
+            )
+        )
+        supporting_reads_tables.append(
+            table.select(["id_base", "Supporting_reads"]).rename(
+                {"id_base": "variant", "Supporting_reads": table_name}
+            )
+        )
 
     depths = depth_tables[0]
     supporting_reads = supporting_reads_tables[0]
 
     for dt in depth_tables[1:]:
-        depths = depths.join(dt, on='variant', how='full', coalesce=True)
+        depths = depths.join(dt, on="variant", how="full", coalesce=True)
     for srt in supporting_reads_tables[1:]:
-        supporting_reads = supporting_reads.join(srt, on='variant', how='full', coalesce=True)
+        supporting_reads = supporting_reads.join(
+            srt, on="variant", how="full", coalesce=True
+        )
 
     return depths, supporting_reads
 

@@ -63,6 +63,34 @@ print("Ground-truth initial condition:", simulation.clonal_evolution.initial_con
 print("Clone first appearance:", simulation.clonal_evolution.clone_first_appearance)
 ```
 
+### A first, exploratory look at the raw data
+
+Before fitting anything — or even knowing there's a ground truth to compare against —
+it's worth just looking at what was actually observed. `CappseqData.plot()` is a
+model-free heatmap of the raw variant allele frequencies over time (rows are variants,
+clustered by how similar their VAF trajectories are, which is often the first visual
+hint of clonal structure in real data):
+
+```{python}
+#| label: plot-raw-capp-data
+#| echo: true
+#| fig-cap: "Raw observed CAPP-seq VAFs over time, variants clustered by trajectory"
+
+simulation.capp_data.plot(title="Observed CAPP-seq VAFs (Raw Data)")
+```
+
+`ClonalStructure.plot()` is the analogous model-free heatmap for the clonal genotype
+itself — same layout (rows are variants, clustered), but columns are clones instead of
+pseudotime:
+
+```{python}
+#| label: plot-structure
+#| echo: true
+#| fig-cap: "Clonal structure: variant allele frequencies by clone"
+
+simulation.structure.plot(title="Clonal Structure")
+```
+
 ### Plotting the ground truth
 
 `simulation.clonal_evolution` already carries its own `pseudotime_points` (copied from the
@@ -174,6 +202,24 @@ appearing_simulation = SimulationData.simulate(
 )
 
 print("Clone first appearance:", appearing_simulation.clonal_evolution.clone_first_appearance)
+```
+
+Same model-free first look as before, this time for the appearing-subclones data:
+
+```{python}
+#| label: plot-raw-appearing-capp-data
+#| echo: true
+#| fig-cap: "Raw observed CAPP-seq VAFs over time (appearing-subclones data)"
+
+appearing_simulation.capp_data.plot(title="Observed CAPP-seq VAFs (Raw Data)")
+```
+
+```{python}
+#| label: plot-appearing-structure
+#| echo: true
+#| fig-cap: "Clonal structure: variant allele frequencies by clone (appearing-subclones data)"
+
+appearing_simulation.structure.plot(title="Clonal Structure")
 ```
 
 ```{python}

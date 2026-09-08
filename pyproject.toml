@@ -40,21 +40,44 @@ docs = { features = ["docs"], solve-group = "default" }
 #### Define test environment #####
 ##################################
 [tool.pixi.feature.test.tasks]
+# Run tests
 test = "pytest --cov-report=term-missing --cov=src"
-typecheck = "pyright src/"
-typecheck-ci = "mypy src/"
+
+# Run linter
+lint = "ruff check src/ tests/"
+
+# Auto-fix lint issues
+lint-fix = "ruff check src/ tests/ --fix"
+
+# Format code
+format = "ruff format src/ tests/"
+
+# Check formatting without changing files
+format-check = "ruff format src/ tests/ --check"
+
+# Type checking - pyright for local dev (fast), mypy for CI (stable)
+typecheck = "pyright src/"           # Default: fast local feedback
+typecheck-strict = "pyright src/ --level error"  # Stricter checking
+typecheck-ci = "mypy src/"           # Used in CI/pre-commit
+
+# Docstring coverage
+docstring-cov = "interrogate src/ -v --fail-under=80"
+
+# Run all quality checks (uses mypy for CI compatibility)
+check = { depends-on = ["lint", "format-check", "typecheck-ci", "docstring-cov", "test"] }
 
 [tool.pixi.feature.test.dependencies]
-pyright = ">=1.1.408,<2"
+pyright = ">=1.1.411,<2"
 mypy = ">=1.19.1,<2"
 pytest = ">=9.1"
 pytest-cov = ">=7.1"
+ruff = ">=0.16.0"
 
 ##################################
 #### Define docs environment #####
 ##################################
 [tool.pixi.feature.docs.tasks]
-docs = "quarto render notebooks/ && rm docs/tutorials && mv notebooks/_site docs/tutorials"
+docs = "quarto render notebooks/ && rm -rf docs/tutorials && mv notebooks/_site docs/tutorials"
 
 
 
