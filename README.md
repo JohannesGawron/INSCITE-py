@@ -1,230 +1,156 @@
 # INSCITE-py
 
-Infers clonal evolution dynamics of a tumor by combining single-cell DNA
-sequencing (scDNA-seq) genotypes with longitudinal circulating tumor DNA
-(ctDNA / CAPP-Seq) variant allele frequencies (VAFs). The model fits either
-a fitness-based exponential growth model or independent per-timepoint clone
-frequencies to the observed ctDNA read counts, and visualizes the result as
-a "fish plot" of clonal abundance over pseudotime.
+Infers clonal evolution dynamics of a tumor by fitting a model of clonal growth to
+longitudinal circulating tumor DNA (ctDNA / CAPP-seq) variant allele frequencies
+(VAFs), given a fixed clonal genotype (typically derived from single-cell DNA
+sequencing). The model fits either a fitness-based exponential growth model or free
+per-timepoint clone frequencies to the observed CAPP-seq read counts, and can
+visualize the result as a "fish plot" (stacked-area / Muller-style plot) of clonal
+abundance over pseudotime.
 
 ## Scientific idea
 
-1. **scDNA-seq (COMPASS)** gives you a clone tree: which clones exist, and
-   their copy number / genotype at each variant site
-   (`data/scdna.py: get_allele_matrices`).
-2. **CAPP-Seq** gives you longitudinal, bulk allele counts (depth +
-   supporting reads) for a panel of variants across several pseudotime
-   points, but *not* which clone each read came from
-   (`data/cappseq.py: load_data`, `convert_cappseq_data`).
-3. Both are combined into a single `ClonalEvolutionData` object (see
-   [Loading data](#loading-data) below) — the shared contract between data
-   loading and the model.
-4. The model asks: *given the clones' known genotypes, what mixture of
-   clones at each timepoint best explains the bulk ctDNA read counts?* It
-   optimizes clone fractions per timepoint against a binomial read-count
-   likelihood (`model/plot_fish.py: log_binom`, `create_binomial_objective`,
-   `create_independent_vaf_objective`), either:
-   - **Fitness model**: clone fractions follow deterministic exponential
-     growth from a shared initial condition, parametrized by a per-clone
-     growth rate (`model/growth.py: predict_clonal_fractions`), or
-   - **Independent model**: clone fractions are optimized separately at
-     each timepoint with no temporal model.
-5. Results are rendered as a stacked-area "fish plot" (`plot_fish`) and a
-   boxplot of predicted-vs-observed VAF deviations
-   (`plot_deviations_from_observed_vafs`).
+1. **`CappseqData`** holds longitudinal, bulk CAPP-seq read counts (depth +
+   supporting reads per variant, per observed pseudotime) — but not which clone each
+   read came from.
+2. **`ClonalStructure`** holds a fixed clonal genotype (which clones exist, what
+   variants each carries) — given directly, or derived from single-cell DNA-seq data
+   (`SingleCellData`) via `ClonalStructure.from_scDNA`, given a cell → clone
+   assignment.
+3. **`CappseqModel`** (wrapped by the user-facing `Inscite` class) pairs a fixed
+   `CappseqData` + `ClonalStructure` and asks: *given the clones' known genotypes,
+   what mixture of clones at each timepoint best explains the observed bulk CAPP-seq
+   read counts?* It optimizes a `ClonalEvolution` (the fitted parameters) against a
+   binomial read-count likelihood, in one of two modes:
+   - **`mode="dependent"`** — clone fractions follow deterministic exponential
+     growth from a per-clone fitness and initial condition, optionally with clones
+     appearing partway through the observed history rather than all being present
+     from the start.
+   - **`mode="independent"`** — clone fractions are free, fit separately at each
+     timepoint with no temporal model.
+4. **`SimulationData.simulate()`** is the generative counterpart: it samples a
+   ground-truth `ClonalEvolution`/`ClonalStructure` and CAPP-seq reads from them,
+   using the exact same growth/VAF math the fitting engine uses — for validating
+   that fitting recovers a known ground truth.
+5. Results can be visualized directly: `ClonalEvolution.plot_fish()` (a fish plot of
+   clonal fractions over time), and `CappseqData.plot()` / `ClonalStructure.plot()`
+   (heatmaps of variant allele frequencies, rows clustered by trajectory similarity).
 
 ## Repository layout
 
 ```
 src/inscite_py/
-  __init__.py           # package init: enables jax's x64 mode, exposes __version__
-  types.py               # ClonalEvolutionData / ObservedReads / ClonalStructure — the
-                          # shared data contract between loading and modeling code
-  data/
-    cappseq.py            # CAPP-Seq loading + MONDRIAN/COMPASS pipeline adapter
-                           # -> load_mondrian_cappseq_data() returns a ClonalEvolutionData
-    scdna.py               # scDNA-seq (COMPASS) -> per-clone allele/copy-number matrices
-  model/
-    growth.py               # pure math: fitness -> clonal fractions over time
-    simulate.py              # simulate_clonal_evolution(): generates a ground-truth
-                              # ClonalEvolutionData for validating the model against
-                              # known clonal trajectories
-    plot_fish.py              # likelihood model, optimization, plotting — the main module
+  __init__.py    # package init: enables jax's x64 mode, exposes Inscite/CappseqModel/SimulationData
+  types.py       # VariantData (AnnData-backed base) + CappseqData/SingleCellData/ClonalStructure,
+                 # and ClonalEvolution (model parameters/results) — the shared data layer;
+                 # depends on nothing else in this package
+  growth.py      # pure clonal-growth/VAF math (no data-loading, no fitting); depends only on types.py
+  model.py       # CappseqModel (the fitting engine) + SingleCellModel (early scaffold);
+                 # depends on growth.py + types.py
+  simulate.py    # SimulationData.simulate() — the generative counterpart to model.py's fitting
+                 # engine, calling growth.py directly rather than depending on model.py
+  cli.py         # Inscite / InsciteResults — the user-facing, statsmodels-style front-end
+  data/          # legacy, pre-refactor loaders (cappseq.py, scdna.py) — not migrated to the
+                 # current AnnData-based types yet; currently broken if imported (see below)
 tests/
-  test_plot_fish.py     # unit tests for the growth model and optimization objectives
-  test_instability.py   # currently all commented out
-  test_plot_fish_coverage.py # currently empty
+  test_types.py             # VariantData subclasses, ClonalEvolution
+  test_model.py             # CappseqModel: both fit modes, likelihood, appearance heuristic
+  test_cli.py               # Inscite / InsciteResults
+  test_plot_fish_coverage.py  # plot_fish / CappseqData.plot / ClonalStructure.plot,
+                              # including lazy-loading of matplotlib/scipy
+  test_instability.py       # currently all commented out
+notebooks/
+  00_getting_started.qmd    # worked example: simulate, plot, fit both modes, compare to ground truth
+sandbox/
+  simulation_study.py, held_out_timepoint_study.py  # preliminary, ad hoc simulation studies
+  comparing both fit modes and a naive single-variant VAF-tracking baseline; not part of the
+  package or its test suite
+docs/
+  tutorials/     # quarto-rendered notebooks/ (generated, gitignored)
 ```
 
-There is no top-level CLI yet; `model/plot_fish.py`'s
-`if __name__ == "__main__":` block is a runnable script.
+## Installation & running checks
 
-## Data flow
+Dependencies and tasks are managed with [pixi](https://pixi.sh)
+(`pyproject.toml` / `pixi.lock`); core deps are `polars`, `matplotlib`, `jax` (with
+`jax.config.update("jax_enable_x64", True)`), `anndata`, `pandas`, `pyarrow`.
 
-```
-ClonalEvolutionData.from_csv()          plain CSV files already in this project's
-        |                               shape (see "Loading data" below), OR
-data.cappseq.load_mondrian_cappseq_data()   MONDRIAN/COMPASS raw pipeline output, OR
-        |                               (real data)
-model.simulate.simulate_clonal_evolution()  synthetic ground truth
-        |                               (simulated data)
-        v
-ClonalEvolutionData                    reconciles CAPP-Seq variants against scDNA
-        |                              variants once, at construction (drops anything
-        |                              not shared by both, with a warning)
-        v
-plot_fish.setup_ctDNA_model()      builds the objective/hessian (fitness or
-        |                          independent mode) + initial guess/bounds/
-        |                          simplex constraints
-        v
-plot_fish.optimize_parameters()    SLSQP with multi-restart
-        |
-        v
-plot_fish.run_optimization_diagnostics()
-plot_fish.generate_fish_plot()             -> fish plot PNG
-plot_fish.plot_deviations_from_observed_vafs() -> deviation boxplot PNG
+```bash
+pixi install
+pixi run -e test test              # pytest --cov-report=term-missing --cov=src
+pixi run -e test lint              # ruff check
+pixi run -e test format-check       # ruff format --check
+pixi run -e test typecheck          # pyright src/ (typecheck-ci uses mypy instead, for CI)
+pixi run -e test docstring-cov      # interrogate src/ -v --fail-under=80
+pixi run -e test check              # all of the above together
+pixi run -e docs docs               # quarto-render notebooks/ into docs/tutorials/
 ```
 
-`plot_fish.run_model()` wires the optimization/plotting half of this
-together (given a `ClonalEvolutionData`'s fields) and is the function
-`plot_fish.py`'s own `__main__` block calls.
+There is no committed CI workflow in this repository yet (no `.github/workflows/`) —
+the `check` task above is what a CI pipeline would need to run.
 
-## Loading data
-
-Everything downstream (`plot_fish.run_model()` and friends) consumes a
-single `inscite_py.types.ClonalEvolutionData` object, regardless of
-whether the data is real or simulated. It bundles two independently
-meaningful pieces:
-
-- `reads` (`ObservedReads`): longitudinal read counts — `depths`,
-  `supporting_reads`, `vafs` (computed automatically as
-  `supporting_reads / depths`), and `pseudotime_points`.
-- `structure` (`ClonalStructure`): the clonal genotype from scDNA-seq —
-  `alt_allele_matrix` and `allele_count_matrix`.
-
-At construction, `ClonalEvolutionData` reconciles the variant sets of
-`reads` and `structure` against each other exactly once — any variant not
-shared by both is dropped, with a warning. There are three ways to build
-one, depending on where your data comes from:
-
-**1. From plain CSV files**, already in this project's shape (a `variant`
-column plus one column per timepoint/clone):
-
-```python
-from inscite_py.types import ClonalEvolutionData
-
-data = ClonalEvolutionData.from_csv(
-    depths_path="depths.csv",                       # variant,<time_0>,<time_1>,...
-    supporting_reads_path="supporting_reads.csv",    # same columns as depths_path
-    alt_allele_matrix_path="alt_allele_matrix.csv",  # variant,<clone_0>,<clone_1>,...
-    allele_count_matrix_path="allele_count_matrix.csv",  # same columns as alt_allele_matrix_path
-    pseudotime_points=[0.0, 1.0],                    # one entry per timepoint column, in order
-)
-```
-
-Run `help(ClonalEvolutionData.from_csv)` for the exact CSV layout and a
-worked example. If you already have depths/supporting-reads and
-allele-count matrices as `polars.DataFrame`s in memory instead of on
-disk, construct `ObservedReads` and `ClonalStructure` directly and pass
-them to `ClonalEvolutionData(reads=..., structure=...)` — see
-`help(ClonalEvolutionData)` for that lower-level form.
-
-**2. From this lab's raw MONDRIAN/COMPASS pipeline output** — the CAPP-Seq
-`LYM004-P<n>` tables plus COMPASS scDNA-seq variant/cell-assignment/copy-
-number files:
-
-```python
-from inscite_py.data.cappseq import load_mondrian_cappseq_data
-
-data = load_mondrian_cappseq_data(
-    cappseq_dir,          # dir of LYM004-P<n>-named CAPP-Seq TSVs, one per pseudotime point
-    df_alt_file,           # scDNA-seq alt-allele counts (CSV)
-    df_dp_file,            # scDNA-seq total read depths (CSV)
-    cell_assignments_file, # cell -> clone assignment (TSV)
-    copy_numbers_file,     # per-clone copy numbers (TSV)
-    region_name_file,      # variant -> amplicon/region name mapping (CSV)
-)
-```
-
-This is one adapter for one lab's file layout (see
-`model/plot_fish.py`'s `__main__` block for a full example with real
-paths). For any other raw format, write the equivalent function for your
-own files and end it with the `ClonalEvolutionData` constructor.
-
-**3. Simulated**, for validating the model against a known ground truth:
+## Getting started
 
 ```python
 import numpy as np
 import jax.numpy as jnp
-from inscite_py.model.simulate import simulate_clonal_evolution
+from inscite_py import Inscite, SimulationData
 
-result = simulate_clonal_evolution(
-    relative_fitness=jnp.array([1.2, 0.9]),  # fitness of clones 1, 2 relative to clone 0
-    n_variants=20,
-    n_pseudotime_points=5,
-    resolution=10,
-    sequencing_depth_n=50.0,
-    sequencing_depth_p=0.5,
+# Simulate a ground-truth clonal evolution and the CAPP-seq reads it would produce.
+simulation = SimulationData.simulate(
+    relative_fitness=jnp.array([1.3, 0.8]),
+    n_variants=12,
+    n_pseudotime_points=6,
+    sequencing_depth_n=30.0,
+    sequencing_depth_p=0.4,
     rng=np.random.default_rng(42),
 )
-data = result.data              # a ClonalEvolutionData, same shape as real data
-ground_truth = result.ground_truth  # the latent fitness/trajectory used to generate it
+
+# Fit clonal dynamics back to the simulated reads.
+model = Inscite(capp_data=simulation.capp_data, structure=simulation.structure)
+results = model.fit(mode="dependent", n_restarts=10, random_seed=42)
+
+print(results.clonal_evolution.relative_fitness)
+print(results.neg_log_likelihood)
+
+# Visualize: a fish plot of the fit, and model-free heatmaps of the raw data.
+results.clonal_evolution.plot_fish(path="fish_plot.png")
+simulation.capp_data.plot(path="raw_vafs.png")
+simulation.structure.plot(path="clonal_structure.png")
 ```
 
-Once you have a `ClonalEvolutionData`, feed its fields into
-`plot_fish.run_model()`:
+`Inscite.from_matrices(...)`/`.from_csv(...)`/`.from_h5ad(...)` construct directly
+from real CAPP-seq + clonal-structure data instead of simulating it — see their
+docstrings for the expected matrix/file layout.
 
-```python
-from inscite_py.model.plot_fish import run_model
+For a fuller worked example (both fit modes, subclones appearing partway through
+history, comparing fitted trajectories to ground truth), see
+`notebooks/00_getting_started.qmd`, or its rendered form in `docs/tutorials/` after
+running the `docs` task above.
 
-run_model(
-    use_fitness_model=True,
-    cappseq_supporting_reads=data.reads.supporting_reads.drop("variant").to_jax(),
-    cappseq_depths=data.reads.depths.drop("variant").to_jax(),
-    alt_allele_matrix=data.structure.alt_allele_matrix,
-    allele_count_matrix=data.structure.allele_count_matrix,
-    pseudotime_points=data.reads.pseudotime_points,
-    cappseq_vafs=data.reads.vafs.drop("variant").to_jax(),
-    fixed_ic=None,
-    fish_plot_path="fish_plot.png",
-    vaf_deviations_path="vaf_deviations_boxplot.png",
-    random_seed=42,
-    n_restarts=10,
-)
-```
+## Known limitations / good places to pick back up
 
-## Environment & running
-
-Dependencies and tasks are managed with [pixi](https://pixi.sh)
-(`pyproject.toml` / `pixi.lock`); core deps are `polars`, `matplotlib`,
-`jax` (with `jax.config.update('jax_enable_x64', True)`), `scipy`.
-
-```bash
-pixi install
-pixi run -e test test           # pytest --cov-report=term-missing --cov=src
-pixi run -e test typecheck      # pyright src/
-pixi run -e test typecheck-ci   # mypy src/
-```
-
-**There is no configurable entry point yet.** `plot_fish.py`'s `__main__`
-block hardcodes absolute input/output paths under
-`/cluster/work/bewi/members/jgawron/...` (an ETH Euler cluster path). To
-run against your own data you currently have to edit those paths directly,
-or — preferably — build a `ClonalEvolutionData` yourself (see
-[Loading data](#loading-data)) and call `run_model()` from your own
-script, rather than pass CLI args or a config file. Introducing a proper
-CLI/config layer is the most impactful thing to fix if you want this to be
-runnable outside your own cluster session.
-
-## Known issues / good places to pick back up
-
-- **Dead/empty test files:** `tests/test_instability.py` is fully
-  commented out and `tests/test_plot_fish_coverage.py` is empty — either
-  finish them or remove them so `pixi run test` output isn't misleading.
-- **No CLI/config layer:** all real-data paths are hardcoded literals in
-  `plot_fish.py`'s `__main__` block (see above) — introducing argparse/a
-  config file would be the natural next step toward making this usable by
-  anyone but you.
-- **Stale docstring reference:** `model/simulate.py`'s module docstring
-  refers to `inscite_py.data.cappseq.preprocessing`, which doesn't exist —
-  the real loader is `inscite_py.data.cappseq.load_mondrian_cappseq_data`.
+- **Clonal structure is always fixed input, never searched.** Everything above
+  assumes `ClonalStructure` is given. Searching over candidate clonal structures
+  (e.g. Metropolis-Hastings over mutation trees, refitting `ClonalEvolution` at each
+  proposal) is designed but not built — see `cli.py`'s module docstring for the
+  pieces this would need (`ClonalDynamics`, `CellAssignment`, `StructureSample`,
+  `ClonalStructureSampler`), none of which exist yet.
+- **`SingleCellModel`** (assigning single cells to clones via a likelihood model) is
+  an early scaffold; `assign_cells_by_max_likelihood` raises `NotImplementedError`.
+- **`ClonalStructure.update_allele_counts`** (cheaply mutating one clone's allele
+  counts in place, needed for an eventual structure-search MH loop) is a documented
+  but unimplemented stub.
+- **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
+  works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
+  `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
+- **`CappseqModel._compute_clonal_first_appearance`** (the heuristic that seeds
+  `clone_first_appearance` for `mode="dependent"`) calls a variant "detected" from a
+  bare nonzero-read-count check, with no VAF or significance threshold — a single
+  spurious read can bias its appearance-time estimate too early. See the tracked
+  enhancement idea for a VAF-aware detection threshold instead.
+- **`data/cappseq.py` / `data/scdna.py`** are legacy, pre-refactor loaders, not
+  migrated to the current AnnData-based types — `data/cappseq.py` currently fails to
+  import at all (it imports a class name that no longer exists).
+- **`reconcile_variants`** (in `types.py`, for aligning two independently-produced
+  variant panels) exists but isn't wired into any real data-loading path yet.
