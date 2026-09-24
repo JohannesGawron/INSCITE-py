@@ -7,9 +7,6 @@ reference_genome: hg19
 # One entry per MONDRIAN library to convert. Libraries whose COMPASS run failed (the
 # cell-assignment file is only an error message) make the rule fail — leave them out.
 samples:
-  - patient: P0453
-    sample: 12PB0339
-    library: GFB-12549_GFB-12555
-  - patient: PID647
-    sample: SID2287
-    library: GFB-12549_GFB-12555
+  - patient: PID2236
+    sample: G2022_498
+    library: GFB-14191
