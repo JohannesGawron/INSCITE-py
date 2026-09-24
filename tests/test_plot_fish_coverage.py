@@ -117,7 +117,6 @@ def test_package_import_and_construction_do_not_require_matplotlib(monkeypatch):
     _reimport_inscite_py_with_blocked(monkeypatch, {"matplotlib"})
 
     import inscite_py  # noqa: F401 -- re-executes __init__ -> cli -> model -> types with matplotlib blocked
-
     from inscite_py.types import ClonalEvolution as FreshClonalEvolution
 
     evolution = FreshClonalEvolution(
@@ -138,7 +137,6 @@ def test_heatmap_plot_methods_do_not_require_scipy_clustering_until_called(monke
     _reimport_inscite_py_with_blocked(monkeypatch, {"scipy.cluster", "scipy.spatial"})
 
     import inscite_py  # noqa: F401 -- re-executes the package; scipy.optimize still importable, clustering isn't
-
     from inscite_py.types import CappseqData as FreshCappseqData
 
     total_alleles, variant_alleles = _capp_matrices()
@@ -218,7 +216,7 @@ def test_plot_fish_most_recent_time_point_fade_out_runs():
 def test_plot_fish_reuses_given_axes_and_custom_title(tmp_path):
     import matplotlib.pyplot as plt
 
-    fig, given_ax = plt.subplots()
+    _fig, given_ax = plt.subplots()
     fractions = jnp.array([[0.6, 0.5], [0.4, 0.5]])
     evolution = ClonalEvolution(clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0))
 
@@ -280,7 +278,7 @@ def test_cappseq_data_plot_masks_the_zero_depth_cell():
 def test_cappseq_data_plot_reuses_given_axes_and_custom_title():
     import matplotlib.pyplot as plt
 
-    fig, given_ax = plt.subplots()
+    _fig, given_ax = plt.subplots()
 
     returned_ax = _capp_data().plot(ax=given_ax, title="Custom Title")
 

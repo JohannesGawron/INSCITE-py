@@ -40,10 +40,9 @@ import pandas as pd
 import polars as pl
 
 if TYPE_CHECKING:
-    from matplotlib import pyplot as plt
+    from matplotlib.axes import Axes
     from matplotlib.figure import Figure
     from matplotlib.typing import ColorType
-    from matplotlib.axes import Axes
 
 logger = logging.getLogger(__name__)
 
@@ -695,10 +694,10 @@ class ClonalStructure(VariantData):
         self,
         *,
         path: str | Path | None = None,
-        ax: Axes | None = None,
+        ax: "Axes | None" = None,
         cmap: str = "viridis",
         title: str | None = None,
-    ) -> Axes:
+    ) -> "Axes":
         """Heatmap of variant allele frequencies (VAF) by clone: rows are variants
         (reordered by hierarchical clustering on their VAF profile across clones),
         columns are clones, color encodes VAF. Layout matches
@@ -1017,11 +1016,11 @@ class ClonalEvolution:
         self,
         *,
         path: str | Path | None = None,
-        ax: Axes | None = None,
+        ax: "Axes | None" = None,
         n_smooth_points: int = 500,
         title: str | None = None,
         most_recent_time_point: float | None = None,
-    ) -> Axes:
+    ) -> "Axes":
         """Fish plot (stacked-area / Muller-style plot) of clonal fractions over
         `self.pseudotime_points`.
 
@@ -1067,13 +1066,13 @@ class ClonalEvolution:
                 "populated automatically by CappseqModel.fit()/SimulationData.simulate()."
             )
 
-        # Deferred: growth.py imports from this module, so importing it at module level
-        # here would be circular (see module docstring / growth.py's docstring).
-        from inscite_py import growth
-
         # Deferred: matplotlib is only needed for plotting — don't force every import
         # of this module to pay its import cost (or require it installed at all).
         from matplotlib import pyplot as plt
+
+        # Deferred: growth.py imports from this module, so importing it at module level
+        # here would be circular (see module docstring / growth.py's docstring).
+        from inscite_py import growth
 
         timepoints = jnp.asarray(self.pseudotime_points)
 

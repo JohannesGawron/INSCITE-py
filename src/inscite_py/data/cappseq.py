@@ -4,12 +4,6 @@ from pathlib import Path
 import jax.numpy as jnp
 import polars as pl
 
-from inscite_py.data.scdna import get_allele_matrices
-from inscite_py.types import (
-    CappseqData,
-    ClonalStructure,
-)  # , compute_vafs
-
 
 def extract_patient_number(name: str) -> int | float:
     """Extract the numeric patient identifier from a CAPP-Seq table name.
@@ -67,7 +61,7 @@ def load_data(cappseq_dir: str) -> tuple[dict[str, pl.DataFrame], jnp.ndarray]:
 
     # Extract Time points in pseudotime from cappseq table names into a numerical vector
     pseudotime_points = jnp.array(
-        [extract_patient_number(table_name) - 1 for table_name in cappseq_tables.keys()]
+        [extract_patient_number(table_name) - 1 for table_name in cappseq_tables]
     )
 
     return cappseq_tables, pseudotime_points
