@@ -202,12 +202,12 @@ class VariantData:
         column_labels: Sequence[str] | pd.Index,
         *,
         path: str | Path | None,
-        ax: Axes | None,
+        ax: "Axes | None",
         cmap: str,
         title: str,
         row_axis_label: str,
         column_axis_label: str,
-    ) -> Axes:
+    ) -> "Axes":
         """Shared rendering for `CappseqData.plot`/`ClonalStructure.plot` (and any
         future `plot` on a `VariantData` subclass, e.g. `SingleCellData` — override
         this hook rather than duplicating the rendering if its VAF matrix needs
