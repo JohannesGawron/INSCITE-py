@@ -87,7 +87,7 @@ jobs:
           cache: true
 
       - name: Run tests with coverage
-        run: pixi run test-cov
+        run: pixi run test
 
       - name: Upload coverage report
         uses: codecov/codecov-action@v4

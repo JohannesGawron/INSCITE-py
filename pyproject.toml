@@ -41,7 +41,7 @@ workflow = { features = ["workflow"], solve-group = "default" }
 ##################################
 [tool.pixi.feature.test.tasks]
 # Run tests
-test = "pytest --cov-report=term-missing --cov=src"
+test = "pytest --cov-report=term-missing --cov-report=xml --cov=src"
 
 # Run linter
 lint = "ruff check src/ tests/"
