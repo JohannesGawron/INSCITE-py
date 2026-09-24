@@ -31,7 +31,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, ClassVar, Self, cast
 
 import anndata as ad
 import jax.numpy as jnp
@@ -41,6 +41,9 @@ import polars as pl
 
 if TYPE_CHECKING:
     from matplotlib import pyplot as plt
+    from matplotlib.figure import Figure
+    from matplotlib.typing import ColorType
+    from matplotlib.axes import Axes
 
 logger = logging.getLogger(__name__)
 
@@ -197,12 +200,12 @@ class VariantData:
         column_labels: Sequence[str],
         *,
         path: str | Path | None,
-        ax: "plt.Axes | None",
+        ax: Axes | None,
         cmap: str,
         title: str,
         row_axis_label: str,
         column_axis_label: str,
-    ) -> "plt.Axes":
+    ) -> Axes:
         """Shared rendering for `CappseqData.plot`/`ClonalStructure.plot` (and any
         future `plot` on a `VariantData` subclass, e.g. `SingleCellData` — override
         this hook rather than duplicating the rendering if its VAF matrix needs
@@ -252,7 +255,14 @@ class VariantData:
         if ax is None:
             fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
         else:
-            fig = ax.figure
+            # ax.figure is typed Figure | SubFigure (an Axes could in principle live
+            # inside a SubFigure); root=True walks up to the actual top-level Figure,
+            # which is what savefig/tight_layout need — always a real Figure in
+            # practice (every Axes is attached to one), never None. A `cast` (not an
+            # `assert`, which python -O strips) documents that for type checkers with
+            # no runtime behavior either way — there's nothing here worth checking at
+            # runtime, since a None here isn't a state we could sensibly recover from.
+            fig = cast("Figure", ax.get_figure(root=True))
 
         cmap_obj = plt.get_cmap(cmap).with_extremes(bad="lightgrey")
         im = ax.imshow(
@@ -466,10 +476,10 @@ class CappseqData(VariantData):
         self,
         *,
         path: str | Path | None = None,
-        ax: "plt.Axes | None" = None,
+        ax: "Axes | None" = None,
         cmap: str = "viridis",
         title: str | None = None,
-    ) -> "plt.Axes":
+    ) -> "Axes":
         """Heatmap of variant allele frequencies (VAF) over time: rows are variants
         (reordered by hierarchical clustering on their VAF time series), columns are
         `_OBS_PSEUDOTIME_COL`'s observed pseudotimes, color encodes VAF. Layout matches
@@ -683,10 +693,10 @@ class ClonalStructure(VariantData):
         self,
         *,
         path: str | Path | None = None,
-        ax: "plt.Axes | None" = None,
+        ax: Axes | None = None,
         cmap: str = "viridis",
         title: str | None = None,
-    ) -> "plt.Axes":
+    ) -> Axes:
         """Heatmap of variant allele frequencies (VAF) by clone: rows are variants
         (reordered by hierarchical clustering on their VAF profile across clones),
         columns are clones, color encodes VAF. Layout matches
@@ -860,53 +870,53 @@ class ClonalStructure(VariantData):
         )
 
 
-def reconcile_variants(
-    reads: CappseqData, structure: ClonalStructure
-) -> tuple[CappseqData, ClonalStructure]:
-    """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
+# def reconcile_variants(
+#     reads: CappseqData, structure: ClonalStructure
+# ) -> tuple[CappseqData, ClonalStructure]:
+#     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
 
-    `reads` and `structure` are typically produced independently and may not cover the same
-    variants; anything not shared by both is dropped, with a warning. Intended as a
-    one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
-    (see module docstring) — not something to repeat every time a new `ClonalStructure`
-    is derived later (e.g. from successive mutation-tree proposals in a search): the
-    variant panel is meant to be fixed once here, and stay fixed for the life of
-    whatever holds onto the resulting `CappseqData`.
+#     `reads` and `structure` are typically produced independently and may not cover the same
+#     variants; anything not shared by both is dropped, with a warning. Intended as a
+#     one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
+#     (see module docstring) — not something to repeat every time a new `ClonalStructure`
+#     is derived later (e.g. from successive mutation-tree proposals in a search): the
+#     variant panel is meant to be fixed once here, and stay fixed for the life of
+#     whatever holds onto the resulting `CappseqData`.
 
-    Raises:
-        ValueError: if `reads` and `structure` share no variants at all.
-    """
-    reads_variants = set(reads.variant_names)
-    structure_variants = set(structure.variant_names)
-    shared_variants = reads_variants & structure_variants
-    if not shared_variants:
-        raise ValueError(
-            "no variants are shared between the read-count data and the clonal structure"
-        )
+#     Raises:
+#         ValueError: if `reads` and `structure` share no variants at all.
+#     """
+#     reads_variants = set(reads.variant_names)
+#     structure_variants = set(structure.variant_names)
+#     shared_variants = reads_variants & structure_variants
+#     if not shared_variants:
+#         raise ValueError(
+#             "no variants are shared between the read-count data and the clonal structure"
+#         )
 
-    dropped_variants = (reads_variants | structure_variants) - shared_variants
-    if dropped_variants:
-        logger.warning(
-            "Dropping %d variant(s) not present in both the read-count data and the "
-            "clonal structure: %s",
-            len(dropped_variants),
-            sorted(dropped_variants),
-        )
+#     dropped_variants = (reads_variants | structure_variants) - shared_variants
+#     if dropped_variants:
+#         logger.warning(
+#             "Dropping %d variant(s) not present in both the read-count data and the "
+#             "clonal structure: %s",
+#             len(dropped_variants),
+#             sorted(dropped_variants),
+#         )
 
-    keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
-    reads = CappseqData(
-        depths=reads.depths.filter(keep).sort(_VARIANT_COL),
-        supporting_reads=reads.supporting_reads.filter(keep).sort(_VARIANT_COL),
-        vafs=reads.vafs.filter(keep).sort(_VARIANT_COL),
-        pseudotime_points=reads.pseudotime_points,
-    )
-    structure = ClonalStructure(
-        alt_allele_matrix=structure.alt_allele_matrix.filter(keep).sort(_VARIANT_COL),
-        allele_count_matrix=structure.allele_count_matrix.filter(keep).sort(
-            _VARIANT_COL
-        ),
-    )
-    return reads, structure
+#     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
+#     reads = CappseqData(
+#         depths=reads.depths.filter(keep).sort(_VARIANT_COL),
+#         supporting_reads=reads.supporting_reads.filter(keep).sort(_VARIANT_COL),
+#         vafs=reads.vafs.filter(keep).sort(_VARIANT_COL),
+#         pseudotime_points=reads.pseudotime_points,
+#     )
+#     structure = ClonalStructure(
+#         alt_allele_matrix=structure.data.layers[_LAYER_VARIANT_ALLELES].filter(keep).sort(_VARIANT_COL),
+#         allele_count_matrix=structure.data.layers[_LAYER_TOTAL_ALLELES].filter(keep).sort(
+#             _VARIANT_COL
+#         ),
+#     )
+#     return reads, structure
 
 
 @dataclass(frozen=True)
@@ -977,9 +987,24 @@ class ClonalEvolution:
             n_clones = next(iter(implied_n_clones.values()))
             object.__setattr__(self, "clone_first_appearance", jnp.zeros(n_clones))
         if self.initial_condition is not None:
-            is_founder = self.clone_first_appearance == jnp.min(
-                self.clone_first_appearance
-            )
+            # Guaranteed non-None here: initial_condition being set means
+            # implied_n_clones was non-empty above, so the block just above always
+            # defaults clone_first_appearance to zeros when it wasn't already set —
+            # but that's established via object.__setattr__ on a previous line, which
+            # type checkers can't trace back to this attribute read. Bind to a local
+            # and guard-raise (rather than cast/assert) so the invariant is both
+            # verified for type-narrowing purposes and enforced at runtime — if it's
+            # ever violated (e.g. by a future edit above), this fails loudly instead
+            # of silently comparing against None.
+            clone_first_appearance = self.clone_first_appearance
+            if clone_first_appearance is None:
+                raise ValueError(
+                    "initial_condition is set but clone_first_appearance is still "
+                    "None — this should never happen (would mean implied_n_clones "
+                    "was empty above despite initial_condition being one of the "
+                    "fields it's built from)."
+                )
+            is_founder = clone_first_appearance == jnp.min(clone_first_appearance)
             object.__setattr__(
                 self,
                 "initial_condition",
@@ -990,11 +1015,11 @@ class ClonalEvolution:
         self,
         *,
         path: str | Path | None = None,
-        ax: "plt.Axes | None" = None,
+        ax: Axes | None = None,
         n_smooth_points: int = 500,
         title: str | None = None,
         most_recent_time_point: float | None = None,
-    ) -> "plt.Axes":
+    ) -> Axes:
         """Fish plot (stacked-area / Muller-style plot) of clonal fractions over
         `self.pseudotime_points`.
 
@@ -1057,17 +1082,27 @@ class ClonalEvolution:
             times = jnp.linspace(
                 jnp.min(timepoints), jnp.max(timepoints), n_smooth_points
             )
-            has_heterogeneous_appearance = (
-                self.clone_first_appearance is not None
-                and not bool(
-                    jnp.all(
-                        self.clone_first_appearance == self.clone_first_appearance[0]
-                    )
+            # __post_init__ always defaults clone_first_appearance to zeros whenever
+            # relative_fitness/initial_condition are set (see its docstring) — so it
+            # being None here would mean that invariant was somehow violated. Fail
+            # loudly rather than silently falling back to the non-appearance-aware
+            # growth model below, which would mask the bug instead of surfacing it.
+            # This guard-clause form (raise, then use unconditionally) is also what
+            # lets type checkers narrow clone_first_appearance to non-None for the
+            # rest of this block — narrowing wouldn't survive being folded into a
+            # separate `has_heterogeneous_appearance` bool checked afterward instead.
+            clone_first_appearance = self.clone_first_appearance
+            if clone_first_appearance is None:
+                raise ValueError(
+                    "clone_first_appearance is unexpectedly None despite "
+                    "relative_fitness/initial_condition being set — __post_init__ "
+                    "should have defaulted it to zeros. This should never happen."
                 )
-            )
-            if has_heterogeneous_appearance:
+            if not bool(
+                jnp.all(clone_first_appearance == clone_first_appearance[0])
+            ):
                 times = jnp.sort(
-                    jnp.unique(jnp.concatenate([times, self.clone_first_appearance]))
+                    jnp.unique(jnp.concatenate([times, clone_first_appearance]))
                 )
                 predicted_fractions = (
                     growth.predict_clonal_fractions_with_appearing_subclones(
@@ -1091,12 +1126,24 @@ class ClonalEvolution:
         if ax is None:
             fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
         else:
-            fig = ax.figure
+            # ax.figure is typed Figure | SubFigure (an Axes could in principle live
+            # inside a SubFigure); root=True walks up to the actual top-level Figure,
+            # which is what savefig/tight_layout need — always a real Figure in
+            # practice (every Axes is attached to one), never None. A `cast` (not an
+            # `assert`, which python -O strips) documents that for type checkers with
+            # no runtime behavior either way — there's nothing here worth checking at
+            # runtime, since a None here isn't a state we could sensibly recover from.
+            fig = cast("Figure", ax.get_figure(root=True))
 
         if most_recent_time_point is not None:
             split_idx = int(np.searchsorted(times_np, most_recent_time_point))
             colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-            polycollections = None
+            # Default to the plain color cycle; overridden below with the actual
+            # colors stackplot picked, if the first (pre-split) segment was drawn at
+            # all — set unconditionally up front (rather than checked for `None`
+            # further down) so it's always bound by the time it's used, however the
+            # two `if`s below play out.
+            used_colors = colors[: n_clones - 1]
             if split_idx > 0:
                 polycollections = ax.stackplot(
                     times_np[: split_idx + 1],
@@ -1109,8 +1156,6 @@ class ClonalEvolution:
             if split_idx < len(times_np) - 1:
                 n_fade_points = len(times_np) - split_idx
                 alpha_values = np.linspace(1.0, 0.0, n_fade_points)
-                if polycollections is None:
-                    used_colors = colors[: n_clones - 1]
                 for i in range(n_fade_points - 1):
                     time_segment = times_np[split_idx + i : split_idx + i + 2]
                     fraction_segment = predicted_fractions_np[
@@ -1119,7 +1164,13 @@ class ClonalEvolution:
                     ax.stackplot(
                         time_segment,
                         fraction_segment,
-                        colors=used_colors,
+                        # get_facecolor()'s stubbed return element type is broader
+                        # than stackplot's `colors: Iterable[ColorType] | None` —
+                        # a mismatch between matplotlib's own stubs, not a real type
+                        # error (this is the standard way to reuse a previous plot's
+                        # colors, and get_facecolor() always returns valid color
+                        # specs at runtime).
+                        colors=cast("list[ColorType]", used_colors),
                         baseline="sym",
                         alpha=alpha_values[i],
                     )
