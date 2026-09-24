@@ -126,6 +126,10 @@ class VariantData:
     # override for subclasses
 
     def __post_init__(self) -> None:
+        """Validate and finish setting up `self.data`: expand `var_names` into
+        chr/pos/ref/alt columns, check the required layers/`uns` entries are present,
+        compute `X` (VAFs) from them, then run any subclass-specific checks.
+        """
         self._expand_variant_annotation()
         self._verify_ann_data_integrity()
         self._compute_vafs()
@@ -307,10 +311,12 @@ class VariantData:
 
     @property
     def n_variants(self) -> int:
+        """Number of variants (`self.data.n_vars`)."""
         return self.data.n_vars
 
     @property
     def variant_names(self) -> pd.Index:
+        """The variants' coordinate-based identifiers (`self.data.var_names`)."""
         return self.data.var_names
 
     @staticmethod
@@ -386,6 +392,25 @@ class VariantData:
         variant_alleles: pl.DataFrame | pd.DataFrame,
         reference_genome: str = "hg19",
     ) -> Self:
+        """Build an instance directly from a `total_alleles`/`variant_alleles` matrix
+        pair (polars or pandas), one row per observation and one column per variant.
+
+        Row-annotation columns (as declared by the subclass's `_OBS_ID_COLUMNS`, e.g.
+        pseudotime for `CappseqData`, cell ID for `SingleCellData`) are popped off both
+        matrices via `_extract_obs` and become `obs`; the remaining columns become the
+        `_LAYER_TOTAL_ALLELES`/`_LAYER_VARIANT_ALLELES` layers, and their (shared) column
+        labels become `var_names`.
+
+        Args:
+            total_alleles: Read depth per observation/variant, plus any
+                `_OBS_ID_COLUMNS` columns.
+            variant_alleles: Supporting-read count per observation/variant, plus any
+                `_OBS_ID_COLUMNS` columns.
+            reference_genome: Stored in `uns[_UNS_REFERENCE_GENOME]`.
+
+        Returns:
+            A new instance wrapping the assembled `AnnData`.
+        """
         obs, total_alleles, variant_alleles = cls._extract_obs(
             total_alleles, variant_alleles
         )
@@ -412,6 +437,17 @@ class VariantData:
         variant_alleles_path: str | Path,
         reference_genome: str = "hg19",
     ) -> Self:
+        """Build an instance from `total_alleles`/`variant_alleles` matrices saved as
+        CSV files, same shape/columns as `from_matrices` expects.
+
+        Args:
+            total_alleles_path: Path to the read-depth CSV.
+            variant_alleles_path: Path to the supporting-read-count CSV.
+            reference_genome: Stored in `uns[_UNS_REFERENCE_GENOME]`.
+
+        Returns:
+            A new instance wrapping the assembled `AnnData`.
+        """
         return cls.from_matrices(
             total_alleles=pl.read_csv(total_alleles_path),
             variant_alleles=pl.read_csv(variant_alleles_path),
@@ -446,6 +482,7 @@ class CappseqData(VariantData):
 
     @property
     def n_cells(self) -> int:
+        """Number of observed pseudotime points (`self.data.n_obs`)."""
         return self.data.n_obs
 
     def _verify_subclass_specific(self) -> None:
@@ -550,6 +587,7 @@ class SingleCellData(VariantData):
 
     @property
     def n_cells(self) -> int:
+        """Number of cells (`self.data.n_obs`)."""
         return self.data.n_obs
 
     @property
@@ -652,6 +690,7 @@ class ClonalStructure(VariantData):
 
     @property
     def n_clones(self) -> int:
+        """Number of clones (`self.data.n_obs`)."""
         return self.data.n_obs
 
     def _verify_subclass_specific(self) -> None:
@@ -811,6 +850,8 @@ class ClonalStructure(VariantData):
         ).to_list()
 
         def with_clone_obs_columns(df: pl.DataFrame) -> pl.DataFrame:
+            """Prepend `_OBS_CLONE_ID_COL`/`_OBS_RELATIVE_PROPORTION_COL` columns (the
+            row-identifying columns `from_matrices`/`_extract_obs` expect) to `df`."""
             return df.insert_column(
                 0, pl.Series(_OBS_RELATIVE_PROPORTION_COL, relative_proportions)
             ).insert_column(0, pl.Series(_OBS_CLONE_ID_COL, clone_ids))
@@ -957,6 +998,16 @@ class ClonalEvolution:
     def __post_init__(
         self,
     ) -> None:  ### Keep lightweight, as clonal structures might have the be generated many times throughout MCMC
+        """Cross-validate whichever fields were actually provided (every field is
+        optional — see class docstring), default `clone_first_appearance` to all-zeros
+        when it's unset but other fields imply `n_clones`, and zero out
+        `initial_condition` for any clone that isn't a founder (per the defaulted or
+        given `clone_first_appearance`).
+
+        Raises:
+            ValueError: if the provided fields imply different `n_clones`, or if
+                `clonal_fractions`' time-step count doesn't match `pseudotime_points`.
+        """
         # Every field is optional (see class docstring) — validate n_clones agreement only
         # across whichever fields are actually provided, rather than requiring all of them.
         implied_n_clones = {}

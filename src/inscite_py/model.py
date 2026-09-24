@@ -45,6 +45,11 @@ class SingleCellModel:
     clonal_structure: ClonalStructure | None = None
 
     def __post_init__(self):
+        """Validate that at least one of `single_cell_data`/`clonal_structure` was given.
+
+        Raises:
+            ValueError: if both `single_cell_data` and `clonal_structure` are `None`.
+        """
         if self.single_cell_data is None and self.clonal_structure is None:
             raise ValueError(
                 "Please provide either single_cell_data or clonal_structure for the SingleCellModel."
@@ -53,6 +58,15 @@ class SingleCellModel:
     def assign_cells_by_max_likelihood(
         self, sc: SingleCellData, structure: ClonalStructure, model
     ) -> None:
+        """Assign each cell in `sc` to its most likely clone in `structure` under `model`.
+
+        Not implemented yet — `SingleCellModel` is an early scaffold; this needs a
+        likelihood model for scDNA-seq read counts given a clone's genotype before it
+        can be written.
+
+        Raises:
+            NotImplementedError: always, for now.
+        """
         raise NotImplementedError("Define a likelihood model first, and resolve how .")
 
 
@@ -126,6 +140,12 @@ class CappseqModel:
     structure: ClonalStructure
 
     def __post_init__(self) -> None:
+        """Validate that `capp_data` and `structure` share the exact same variants, in
+        the exact same order.
+
+        Raises:
+            ValueError: if the two variant lists differ, whether in membership or order.
+        """
         capp_variants = list(self.capp_data.variant_names)
         structure_variants = list(self.structure.variant_names)
         if capp_variants != structure_variants:
@@ -437,9 +457,11 @@ class CappseqModel:
         """
 
         def constraint_fun(params):
+            """`params[start:end]`'s sum minus 1 — zero exactly on the simplex."""
             return jnp.sum(params[start:end]) - 1
 
         def constraint_jac(params):
+            """Gradient of `constraint_fun`: 1 on `[start:end)`, 0 elsewhere."""
             return jnp.zeros_like(params).at[start:end].set(1.0)
 
         return {"type": "eq", "fun": constraint_fun, "jac": constraint_jac}
@@ -452,6 +474,26 @@ class CappseqModel:
         n_restarts: int,
         random_seed: int | None,
     ):
+        """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free)
+        and `initial_condition` (free unless `fix_initial_timepoint`) against
+        `binomial_objective`, with `clone_first_appearance` held fixed throughout.
+
+        Builds a flat optimizer parameter vector, an `objective`/`unpack` closure pair
+        matching that layout (differing depending on `fix_initial_timepoint`), and hands
+        them to `_optimize_parameters`.
+
+        Args:
+            fix_initial_timepoint: If True, `initial_condition` is fixed at `structure`'s
+                own `relative_proportions` and only `relative_fitness` is optimized. If
+                False, both are free parameters.
+            clone_first_appearance: Fixed (not fit) per-clone first-appearance pseudotimes,
+                normally from `_compute_clonal_first_appearance`.
+            n_restarts: Number of random restarts (see `_optimize_parameters`).
+            random_seed: Random seed for the restarts.
+
+        Returns:
+            A `(clonal_evolution, optimize_result)` pair, as documented on `fit`.
+        """
         n_clones = self.structure.n_clones
         pseudotimes = jnp.asarray(
             self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
@@ -467,6 +509,8 @@ class CappseqModel:
             )
 
             def objective(params: jnp.ndarray) -> jax.Array:
+                """`binomial_objective` with `params` as `relative_fitness` and
+                `initial_condition` fixed at `fixed_ic`."""
                 evolution = ClonalEvolution(
                     relative_fitness=params,
                     initial_condition=fixed_ic,
@@ -475,6 +519,8 @@ class CappseqModel:
                 return self.binomial_objective(evolution)
 
             def unpack(params: jnp.ndarray) -> ClonalEvolution:
+                """The optimizer's flat `params` (= `relative_fitness`), rebuilt into a
+                full `ClonalEvolution` with `initial_condition` fixed at `fixed_ic`."""
                 return ClonalEvolution(
                     relative_fitness=params,
                     initial_condition=fixed_ic,
@@ -489,6 +535,8 @@ class CappseqModel:
             # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,)],
             # same layout as plot_fish.setup_ctDNA_model's fitness-model, fixed_ic=None branch.
             def objective(params: jnp.ndarray) -> jax.Array:
+                """`binomial_objective` with `params` split into a leading
+                `relative_fitness` block and a trailing `initial_condition` block."""
                 evolution = ClonalEvolution(
                     relative_fitness=params[: n_clones - 1],
                     initial_condition=params[n_clones - 1 :],
@@ -497,6 +545,8 @@ class CappseqModel:
                 return self.binomial_objective(evolution)
 
             def unpack(params: jnp.ndarray) -> ClonalEvolution:
+                """The optimizer's flat `params` (= `relative_fitness` then
+                `initial_condition`), rebuilt into a full `ClonalEvolution`."""
                 return ClonalEvolution(
                     relative_fitness=params[: n_clones - 1],
                     initial_condition=params[n_clones - 1 :],
@@ -524,6 +574,25 @@ class CappseqModel:
     def _fit_independent(
         self, *, fix_initial_timepoint: bool, n_restarts: int, random_seed: int | None
     ):
+        """`fit(mode="independent")`'s implementation: fit free, per-time-point clone
+        fractions against `independent_vaf_objective`, with no growth-rate model tying
+        time points together.
+
+        Builds a flat optimizer parameter vector (one probability-simplex block of
+        `n_clones` entries per free time point), an `objective` closure over
+        `unpack_clonal_fractions` for that layout, and hands them to
+        `_optimize_parameters`.
+
+        Args:
+            fix_initial_timepoint: If True, the first time point's fractions are fixed at
+                `structure`'s own `relative_proportions` and only the remaining time
+                points are optimized. If False, every time point is free.
+            n_restarts: Number of random restarts (see `_optimize_parameters`).
+            random_seed: Random seed for the restarts.
+
+        Returns:
+            A `(clonal_evolution, optimize_result)` pair, as documented on `fit`.
+        """
         n_clones = self.structure.n_clones
         pseudotimes = jnp.asarray(
             self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
@@ -540,6 +609,11 @@ class CappseqModel:
         )
 
         def unpack_clonal_fractions(params: jnp.ndarray) -> jnp.ndarray:
+            """The optimizer's flat `params` (`n_free_timepoints * n_clones,`, one
+            `n_clones`-block per free time point), reshaped to `(n_clones,
+            n_free_timepoints)` and, if `fix_initial_timepoint`, prepended with the
+            fixed `fixed_t0` column.
+            """
             # params is flat, (n_free_timepoints * n_clones,); one n_clones-block per free
             # time point (same flattening convention as plot_fish.setup_ctDNA_model's
             # independent mode). -> (n_clones, n_free_timepoints), prepending the fixed
@@ -550,6 +624,8 @@ class CappseqModel:
             return free
 
         def objective(params: jnp.ndarray) -> jax.Array:
+            """`independent_vaf_objective` with `params` unpacked into
+            `clonal_fractions` via `unpack_clonal_fractions`."""
             evolution = ClonalEvolution(
                 clonal_fractions=unpack_clonal_fractions(params)
             )
