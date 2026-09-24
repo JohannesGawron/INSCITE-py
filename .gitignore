@@ -1,6 +1,9 @@
 # pixi environments
 .pixi/*
 !.pixi/config.toml
+# pixi environments
+.pixi/*
+!.pixi/config.toml
 
 # =============================================================================
 # Python
@@ -183,4 +186,4 @@ sandbox
 # =============================================================================
 
 # Hatch-vcs generated version file
-src/hive_protocol/_version_generated.py
+src/inscite_py/_version_generated.py

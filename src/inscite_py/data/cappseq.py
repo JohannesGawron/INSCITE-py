@@ -7,7 +7,6 @@ import polars as pl
 from inscite_py.data.scdna import get_allele_matrices
 from inscite_py.types import (
     CappseqData,
-    ClonalEvolutionData,
     ClonalStructure,
 )  # , compute_vafs
 

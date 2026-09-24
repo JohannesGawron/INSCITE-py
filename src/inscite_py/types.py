@@ -22,8 +22,8 @@ deliberately not tied to any particular ``CappseqData``/``ClonalStructure`` pair
 ``CappseqModel`` (in ``inscite_py.model``) is what pairs a fixed ``CappseqData`` +
 ``ClonalStructure`` and evaluates/fits ``ClonalEvolution`` candidates against them.
 
-``reconcile_variants`` below is for a ``SingleCellData`` integration path that isn't
-wired up yet — not used by anything else here yet.
+A draft variant-reconciliation helper remains commented out below for future reuse
+in a ``SingleCellData`` integration path that isn't wired up yet.
 """
 
 import logging
@@ -154,10 +154,12 @@ class VariantData:
                 f"format (e.g. 'chr1:12345:A/G'), got invalid entries: {invalid_variants[:5]}"
             )
 
-        self.data.var[_VAR_CHR_COL] = [m.group("chr") for m in matches]
-        self.data.var[_VAR_POS_COL] = [int(m.group("pos")) for m in matches]
-        self.data.var[_VAR_REF_COL] = [m.group("ref") for m in matches]
-        self.data.var[_VAR_ALT_COL] = [m.group("alt") for m in matches]
+        # Every entry matched (invalid ones raised above); filtering only narrows the type.
+        valid_matches = [m for m in matches if m is not None]
+        self.data.var[_VAR_CHR_COL] = [m.group("chr") for m in valid_matches]
+        self.data.var[_VAR_POS_COL] = [int(m.group("pos")) for m in valid_matches]
+        self.data.var[_VAR_REF_COL] = [m.group("ref") for m in valid_matches]
+        self.data.var[_VAR_ALT_COL] = [m.group("alt") for m in valid_matches]
 
     def _verify_ann_data_integrity(self) -> None:
         """Check that `self.data` has the expected structure: `_LAYER_TOTAL_ALLELES` and
@@ -196,16 +198,16 @@ class VariantData:
     def _plot_vaf_heatmap(
         self,
         vafs: np.ndarray,
-        row_labels: Sequence[str],
-        column_labels: Sequence[str],
+        row_labels: Sequence[str] | pd.Index,
+        column_labels: Sequence[str] | pd.Index,
         *,
         path: str | Path | None,
-        ax: Axes | None,
+        ax: "Axes | None",
         cmap: str,
         title: str,
         row_axis_label: str,
         column_axis_label: str,
-    ) -> Axes:
+    ) -> "Axes":
         """Shared rendering for `CappseqData.plot`/`ClonalStructure.plot` (and any
         future `plot` on a `VariantData` subclass, e.g. `SingleCellData` — override
         this hook rather than duplicating the rendering if its VAF matrix needs
@@ -241,7 +243,7 @@ class VariantData:
         from scipy.cluster.hierarchy import leaves_list, linkage
         from scipy.spatial.distance import pdist
 
-        row_labels = np.asarray(row_labels)
+        row_label_array = np.asarray(row_labels)
 
         if vafs.shape[0] > 1:
             vafs_for_clustering = np.nan_to_num(vafs, nan=0.0)
@@ -250,7 +252,7 @@ class VariantData:
             order = np.arange(vafs.shape[0])
 
         ordered_vafs = vafs[order]
-        ordered_row_labels = row_labels[order]
+        ordered_row_labels = row_label_array[order]
 
         if ax is None:
             fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
@@ -309,7 +311,7 @@ class VariantData:
         return self.data.n_vars
 
     @property
-    def variant_names(self) -> Sequence[str]:
+    def variant_names(self) -> pd.Index:
         return self.data.var_names
 
     @staticmethod
@@ -869,12 +871,12 @@ class ClonalStructure(VariantData):
             "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
         )
 
-
+# NOTE: intentionally commented out for now; kept as draft code for later reuse.
 # def reconcile_variants(
 #     reads: CappseqData, structure: ClonalStructure
 # ) -> tuple[CappseqData, ClonalStructure]:
 #     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
-
+#
 #     `reads` and `structure` are typically produced independently and may not cover the same
 #     variants; anything not shared by both is dropped, with a warning. Intended as a
 #     one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
@@ -882,7 +884,7 @@ class ClonalStructure(VariantData):
 #     is derived later (e.g. from successive mutation-tree proposals in a search): the
 #     variant panel is meant to be fixed once here, and stay fixed for the life of
 #     whatever holds onto the resulting `CappseqData`.
-
+#
 #     Raises:
 #         ValueError: if `reads` and `structure` share no variants at all.
 #     """
@@ -893,7 +895,7 @@ class ClonalStructure(VariantData):
 #         raise ValueError(
 #             "no variants are shared between the read-count data and the clonal structure"
 #         )
-
+#
 #     dropped_variants = (reads_variants | structure_variants) - shared_variants
 #     if dropped_variants:
 #         logger.warning(
@@ -902,7 +904,7 @@ class ClonalStructure(VariantData):
 #             len(dropped_variants),
 #             sorted(dropped_variants),
 #         )
-
+#
 #     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
 #     reads = CappseqData(
 #         depths=reads.depths.filter(keep).sort(_VARIANT_COL),
