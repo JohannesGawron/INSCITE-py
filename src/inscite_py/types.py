@@ -154,10 +154,12 @@ class VariantData:
                 f"format (e.g. 'chr1:12345:A/G'), got invalid entries: {invalid_variants[:5]}"
             )
 
-        self.data.var[_VAR_CHR_COL] = [m.group("chr") for m in matches]
-        self.data.var[_VAR_POS_COL] = [int(m.group("pos")) for m in matches]
-        self.data.var[_VAR_REF_COL] = [m.group("ref") for m in matches]
-        self.data.var[_VAR_ALT_COL] = [m.group("alt") for m in matches]
+        # Every entry matched (invalid ones raised above); filtering only narrows the type.
+        valid_matches = [m for m in matches if m is not None]
+        self.data.var[_VAR_CHR_COL] = [m.group("chr") for m in valid_matches]
+        self.data.var[_VAR_POS_COL] = [int(m.group("pos")) for m in valid_matches]
+        self.data.var[_VAR_REF_COL] = [m.group("ref") for m in valid_matches]
+        self.data.var[_VAR_ALT_COL] = [m.group("alt") for m in valid_matches]
 
     def _verify_ann_data_integrity(self) -> None:
         """Check that `self.data` has the expected structure: `_LAYER_TOTAL_ALLELES` and
@@ -196,8 +198,8 @@ class VariantData:
     def _plot_vaf_heatmap(
         self,
         vafs: np.ndarray,
-        row_labels: Sequence[str],
-        column_labels: Sequence[str],
+        row_labels: Sequence[str] | pd.Index,
+        column_labels: Sequence[str] | pd.Index,
         *,
         path: str | Path | None,
         ax: Axes | None,
@@ -241,7 +243,7 @@ class VariantData:
         from scipy.cluster.hierarchy import leaves_list, linkage
         from scipy.spatial.distance import pdist
 
-        row_labels = np.asarray(row_labels)
+        row_label_array = np.asarray(row_labels)
 
         if vafs.shape[0] > 1:
             vafs_for_clustering = np.nan_to_num(vafs, nan=0.0)
@@ -250,7 +252,7 @@ class VariantData:
             order = np.arange(vafs.shape[0])
 
         ordered_vafs = vafs[order]
-        ordered_row_labels = row_labels[order]
+        ordered_row_labels = row_label_array[order]
 
         if ax is None:
             fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
@@ -309,7 +311,7 @@ class VariantData:
         return self.data.n_vars
 
     @property
-    def variant_names(self) -> Sequence[str]:
+    def variant_names(self) -> pd.Index:
         return self.data.var_names
 
     @staticmethod
