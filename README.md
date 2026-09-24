@@ -152,5 +152,5 @@ running the `docs` task above.
 - **`data/cappseq.py` / `data/scdna.py`** are legacy, pre-refactor loaders, not
   migrated to the current AnnData-based types — `data/cappseq.py` currently fails to
   import at all (it imports a class name that no longer exists).
-- **`reconcile_variants`** (in `types.py`, for aligning two independently-produced
-  variant panels) exists but isn't wired into any real data-loading path yet.
+- A draft variant-reconciliation helper remains commented out in `types.py` and
+  isn't wired into any real data-loading path yet.

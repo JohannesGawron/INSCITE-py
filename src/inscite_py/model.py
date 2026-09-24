@@ -113,8 +113,7 @@ class CappseqModel:
 
     `capp_data` and `structure` must already share the exact same variants, in the exact
     same order — checked at construction. Reconciling two independently-produced variant
-    sets is `reconcile_variants`'s job (see `types.py`), not this class's; this class
-    assumes that's already been done.
+    sets is out of scope for this class; this class assumes that's already been done.
 
     Deliberately stateless with respect to model parameters: a `ClonalEvolution` (the thing
     an optimizer/MH sampler searches over) is never stored on `self` — it's passed as an
@@ -132,7 +131,7 @@ class CappseqModel:
         if capp_variants != structure_variants:
             raise ValueError(
                 "capp_data and structure must share the exact same variants, in the exact "
-                "same order (see reconcile_variants) — got "
+                "same order — got "
                 f"{len(capp_variants)} vs. {len(structure_variants)} variants, "
                 f"{'same set, different order' if set(capp_variants) == set(structure_variants) else 'different sets'}."
             )

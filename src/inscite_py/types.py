@@ -22,8 +22,8 @@ deliberately not tied to any particular ``CappseqData``/``ClonalStructure`` pair
 ``CappseqModel`` (in ``inscite_py.model``) is what pairs a fixed ``CappseqData`` +
 ``ClonalStructure`` and evaluates/fits ``ClonalEvolution`` candidates against them.
 
-``reconcile_variants`` below is for a ``SingleCellData`` integration path that isn't
-wired up yet — not used by anything else here yet.
+A draft variant-reconciliation helper remains commented out below for future reuse
+in a ``SingleCellData`` integration path that isn't wired up yet.
 """
 
 import logging
