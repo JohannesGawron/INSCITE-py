@@ -181,3 +181,7 @@ logs/
 
 # Hatch-vcs generated version file
 src/hive_protocol/_version_generated.py
+
+# Snakemake workflow
+workflow/.snakemake/
+workflow/results/

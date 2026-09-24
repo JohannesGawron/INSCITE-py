@@ -1,0 +1,67 @@
+"""Convert MONDRIAN (Tapestri scDNA) output into INSCITE `SingleCellData` h5ad files,
+one per `{patient}/{sample}/{library}` listed in the config.
+
+    snakemake --cores 4 --use-conda --configfile config/config.yaml
+"""
+
+from pathlib import Path
+
+
+configfile: "config/config.yaml"
+
+
+MONDRIAN_DIR = Path(config["mondrian_output_directory"]) / "patients"
+OUTPUT_DIR = Path(config["output_directory"])
+SAMPLES = {(s["patient"], s["sample"], s["library"]) for s in config["samples"]}
+LIBRARY_DIR = "{patient}/{sample}/{library}"
+PREFIX = "{patient}.{sample}.{library}"
+
+
+wildcard_constraints:
+    patient=r"[^/]+",
+    sample=r"[^/]+",
+    library=r"[^/]+",
+
+
+rule all:
+    input:
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/single_cell.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+        ],
+
+
+rule mondrian_to_single_cell:
+    input:
+        variants=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "dna"
+        / "variants"
+        / f"{PREFIX}.variants.COMPASS.filtered.csv",
+        cell_assignments=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "COMPASS"
+        / f"{PREFIX}.COMPASS_cellAssignments.tsv",
+        copy_numbers=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "dna"
+        / "read_depth"
+        / f"{PREFIX}.read_depths_COMPASS_clustering_denoised_pseudobulk.clonal_copy_numbers.csv",
+        variant_copies=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "dna"
+        / "variants"
+        / f"{PREFIX}.alternative_allele_count.clone_level.tsv",
+    output:
+        single_cell=OUTPUT_DIR / LIBRARY_DIR / "single_cell.h5ad",
+    params:
+        reference_genome=config.get("reference_genome", "hg19"),
+        provenance=lambda wc: {
+            "patient": wc.patient,
+            "sample": wc.sample,
+            "library": wc.library,
+        },
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/mondrian_to_single_cell.py"
