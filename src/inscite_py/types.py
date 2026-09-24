@@ -870,6 +870,7 @@ class ClonalStructure(VariantData):
             "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
         )
 
+
 # NOTE: intentionally commented out for now; kept as draft code for later reuse.
 # def reconcile_variants(
 #     reads: CappseqData, structure: ClonalStructure
@@ -1099,9 +1100,7 @@ class ClonalEvolution:
                     "relative_fitness/initial_condition being set — __post_init__ "
                     "should have defaulted it to zeros. This should never happen."
                 )
-            if not bool(
-                jnp.all(clone_first_appearance == clone_first_appearance[0])
-            ):
+            if not bool(jnp.all(clone_first_appearance == clone_first_appearance[0])):
                 times = jnp.sort(
                     jnp.unique(jnp.concatenate([times, clone_first_appearance]))
                 )
