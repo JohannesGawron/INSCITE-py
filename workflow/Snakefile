@@ -1,7 +1,7 @@
 """Convert MONDRIAN (Tapestri scDNA) output into INSCITE `SingleCellData` h5ad files,
 one per `{patient}/{sample}/{library}` listed in the config.
 
-    snakemake --cores 4 --use-conda --configfile config/config.yaml
+    pixi run -e workflow snakemake --cores 4
 """
 
 from pathlib import Path

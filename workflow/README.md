@@ -11,8 +11,13 @@ List the libraries to convert and MONDRIAN's `output_directory` in `config/confi
 
 ```bash
 cd workflow
-snakemake --cores 4 --use-conda
+pixi run -e workflow snakemake --cores 4 -n   # dry run
+pixi run -e workflow snakemake --cores 4
 ```
+
+The `workflow` pixi environment (see `pyproject.toml`) has Snakemake, the SLURM executor
+plugin, and INSCITE's dependencies, so `--use-conda` isn't needed; outside pixi,
+`snakemake --use-conda` builds `envs/anndata.yaml` instead.
 
 Load the result with `SingleCellData.from_h5ad(...)`; `ClonalStructure.from_scDNA(...)`
 works on it directly, since clone assignments are included.

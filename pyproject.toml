@@ -36,7 +36,6 @@ test = { features = ["test"], solve-group = "default" }
 docs = { features = ["docs"], solve-group = "default" }
 workflow = { features = ["workflow"], solve-group = "default" }
 
-
 ##################################
 #### Define test environment #####
 ##################################
@@ -68,7 +67,7 @@ docstring-cov = "interrogate src/ -v --fail-under=80"
 check = { depends-on = ["lint", "format-check", "typecheck-ci", "docstring-cov", "test"] }
 
 [tool.pixi.feature.test.dependencies]
-pyright = ">=1.1.411,<2"
+pyright = ">=1.1.414,<2"
 mypy = ">=1.19.1,<2"
 pytest = ">=9.1"
 pytest-cov = ">=7.1"
@@ -90,6 +89,19 @@ pyyaml = ">=6.0"       # Required by Quarto's jupyter integration
 matplotlib = ">=3.7"
 seaborn = ">=0.12"
 
+[tool.pixi.feature.workflow]
+channels = ["conda-forge", "bioconda"]
+
+[tool.pixi.feature.workflow.dependencies]
+snakemake = ">=8.0"
+snakemake-executor-plugin-slurm = ">=2.0"
+# Pinned below 0.6.1: that release strips SLURM_MEM_* env vars before the
+# nested srun call (meant to fix a GPU-only conflict), which silently drops
+# the job's real memory allocation and falls back to the cluster's tiny
+# default-mem-per-cpu for every job, GPU or not.
+# https://github.com/snakemake/snakemake-executor-plugin-slurm-jobstep
+snakemake-executor-plugin-slurm-jobstep = "<0.6.1"
+
 
 ##################################
 ###### Build configuration #######
@@ -97,15 +109,3 @@ seaborn = ">=0.12"
 [tool.hatch.version]
 # Version from git tags (e.g., v0.1.0 -> 0.1.0)
 source = "vcs"
-
-
-##################################
-### Define workflow environment ##
-##################################
-# Snakemake for workflow/ (MONDRIAN -> SingleCellData h5ad):
-#   cd workflow && pixi run -e workflow snakemake --cores 2 -n
-[tool.pixi.feature.workflow]
-channels = ["conda-forge", "bioconda"]
-
-[tool.pixi.feature.workflow.dependencies]
-snakemake-minimal = ">=8"
