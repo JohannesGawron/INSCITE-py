@@ -1710,7 +1710,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pthread-stubs-0.4-hb9d3cd8_1002.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyarrow-23.0.0-py314hdafbbf9_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyarrow-core-23.0.0-py314h969be7f_0_cpu.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.411-py314hfe1a184_1.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.414-py314hfe1a184_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/pyside6-6.10.1-py314hf36963e_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.14.2-h32b2ec7_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/python-librt-0.7.8-py314h0f05182_0.conda
@@ -1982,7 +1982,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-64/pthread-stubs-0.4-ha1e9b39_1003.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/pyarrow-23.0.0-py314hee6578b_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/pyarrow-core-23.0.0-py314hf51c35e_0_cpu.conda
-      - conda: https://conda.anaconda.org/conda-forge/osx-64/pyright-1.1.411-py314h0b69929_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/osx-64/pyright-1.1.414-py314h17af80e_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/python-3.14.7-hafa0b4b_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/python-librt-0.15.0-py314h0b69929_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/pyyaml-6.0.3-py314h10d0514_1.conda
@@ -2179,7 +2179,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pthread-stubs-0.4-h84a0fba_1003.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyarrow-23.0.0-py314he55896b_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyarrow-core-23.0.0-py314h109bba2_0_cpu.conda
-      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyright-1.1.411-py314ha14b1ff_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyright-1.1.414-py314hd98292b_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.14.7-h0ae1c2c_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-librt-0.15.0-py314ha14b1ff_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyyaml-6.0.3-py314h6e9b3f0_1.conda
@@ -4648,9 +4648,9 @@ packages:
   run_exports: {}
   size: 5385344
   timestamp: 1770672654686
-- conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.411-py314hfe1a184_1.conda
-  sha256: 6450ab5f03b9b1fe42a27970cd2fa9563e340185d95bc24788feccebb402ce4e
-  md5: 7feeaa13115f56e28d968cbdcd730e04
+- conda: https://conda.anaconda.org/conda-forge/linux-64/pyright-1.1.414-py314hfe1a184_0.conda
+  sha256: a581cfec5d716c067b6bb9fc003bdce045f8a6ed2f06169dddc7e5f5268771d6
+  md5: 7b51ad662036b4bc6e764a4121cab0fa
   depends:
   - nodeenv >=1.6.0
   - nodejs
@@ -4664,8 +4664,8 @@ packages:
   purls:
   - pkg:pypi/pyright?source=compressed-mapping
   run_exports: {}
-  size: 3858441
-  timestamp: 1788614296562
+  size: 3893080
+  timestamp: 1789058976760
 - conda: https://conda.anaconda.org/conda-forge/linux-64/pyside6-6.10.1-py314hf36963e_0.conda
   sha256: 400bf53007d7fd70b4a7e060db51ebf42dbd93b7d0319944f69be6eb94b065da
   md5: 7092c03811619ce1344ea40c31328264
@@ -4917,7 +4917,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/ruff?source=compressed-mapping
+  - pkg:pypi/ruff?source=hash-mapping
   run_exports: {}
   size: 8983605
   timestamp: 1788474545889
@@ -7387,7 +7387,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/scverse-misc?source=compressed-mapping
+  - pkg:pypi/scverse-misc?source=hash-mapping
   run_exports: {}
   size: 28600
   timestamp: 1787916451332
@@ -10098,9 +10098,9 @@ packages:
   run_exports: {}
   size: 382526
   timestamp: 1786682590703
-- conda: https://conda.anaconda.org/conda-forge/osx-64/pyright-1.1.411-py314h0b69929_0.conda
-  sha256: 9a376b27c3f3e5514524352d7553a9c6f52539352d8e20f671b43d7f068f5c9a
-  md5: 21f936755b1238371ada9bf43504b864
+- conda: https://conda.anaconda.org/conda-forge/osx-64/pyright-1.1.414-py314h17af80e_0.conda
+  sha256: 7056ec83e7c634ab5edc5e05d2266027c7cff6d455d7f58e6b39761cee1fe9be
+  md5: 8c3b19c5b208ea30f47ad4a18a622377
   depends:
   - nodeenv >=1.6.0
   - nodejs
@@ -10111,10 +10111,10 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/pyright?source=hash-mapping
+  - pkg:pypi/pyright?source=compressed-mapping
   run_exports: {}
-  size: 3859284
-  timestamp: 1782369566319
+  size: 3894122
+  timestamp: 1789059219742
 - conda: https://conda.anaconda.org/conda-forge/osx-64/python-3.14.7-hafa0b4b_101_cp314.conda
   build_number: 101
   sha256: 7d36e1fd9711fb263d7ffc590cbd471ed2dc779af252567037b255acdb047783
@@ -10189,7 +10189,7 @@ packages:
   license: BSD-3-Clause
   license_family: BSD
   purls:
-  - pkg:pypi/pyzmq?source=compressed-mapping
+  - pkg:pypi/pyzmq?source=hash-mapping
   run_exports: {}
   size: 196398
   timestamp: 1787301121949
@@ -12798,24 +12798,23 @@ packages:
   run_exports: {}
   size: 382991
   timestamp: 1786682078806
-- conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyright-1.1.411-py314ha14b1ff_0.conda
-  sha256: 9a61a2a68a952c8779d45bc7c91b2e6386487702f0fc070090834f0877cd47ea
-  md5: 3444bc4f35144755d4c2cbdec02c0db3
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/pyright-1.1.414-py314hd98292b_0.conda
+  sha256: c6ad7901d9d8c5fbb66e439e53a682d32754262f8cccfe36fb301cd0c84e086a
+  md5: 42594cf1bd996f6b289a0c20a7378921
   depends:
   - nodeenv >=1.6.0
   - nodejs
   - python
   - typing_extensions >=4.1
   - __osx >=11.0
-  - python 3.14.* *_cp314
   - python_abi 3.14.* *_cp314
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/pyright?source=hash-mapping
+  - pkg:pypi/pyright?source=compressed-mapping
   run_exports: {}
-  size: 3863191
-  timestamp: 1782369598342
+  size: 3894432
+  timestamp: 1789059037865
 - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.14.7-h0ae1c2c_101_cp314.conda
   build_number: 101
   sha256: 7d7ce17a7465af42e1b294ec8ad9a6abcb95aa386d36f98f005827707065503b
@@ -12984,7 +12983,7 @@ packages:
   license: MIT
   license_family: MIT
   purls:
-  - pkg:pypi/ruff?source=compressed-mapping
+  - pkg:pypi/ruff?source=hash-mapping
   run_exports: {}
   size: 8188680
   timestamp: 1788474751389

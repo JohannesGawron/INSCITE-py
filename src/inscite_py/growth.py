@@ -28,7 +28,7 @@ INITIAL_CLONE_FREQUENCY = 1e-3
 
 
 def predict_clonal_fractions(
-    clonal_evolution: ClonalEvolution, pseudotime: float
+    clonal_evolution: ClonalEvolution, pseudotime: float | jnp.ndarray
 ) -> jnp.ndarray:
     """Clonal fractions at one `pseudotime`, under exponential-growth-rate dynamics.
 

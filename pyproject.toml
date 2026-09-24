@@ -67,7 +67,7 @@ docstring-cov = "interrogate src/ -v --fail-under=80"
 check = { depends-on = ["lint", "format-check", "typecheck-ci", "docstring-cov", "test"] }
 
 [tool.pixi.feature.test.dependencies]
-pyright = ">=1.1.411,<2"
+pyright = ">=1.1.414,<2"
 mypy = ">=1.19.1,<2"
 pytest = ">=9.1"
 pytest-cov = ">=7.1"
