@@ -871,12 +871,12 @@ class ClonalStructure(VariantData):
             "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
         )
 
-
+# NOTE: intentionally commented out for now; kept as draft code for later reuse.
 # def reconcile_variants(
 #     reads: CappseqData, structure: ClonalStructure
 # ) -> tuple[CappseqData, ClonalStructure]:
 #     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
-
+#
 #     `reads` and `structure` are typically produced independently and may not cover the same
 #     variants; anything not shared by both is dropped, with a warning. Intended as a
 #     one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
@@ -884,7 +884,7 @@ class ClonalStructure(VariantData):
 #     is derived later (e.g. from successive mutation-tree proposals in a search): the
 #     variant panel is meant to be fixed once here, and stay fixed for the life of
 #     whatever holds onto the resulting `CappseqData`.
-
+#
 #     Raises:
 #         ValueError: if `reads` and `structure` share no variants at all.
 #     """
@@ -895,7 +895,7 @@ class ClonalStructure(VariantData):
 #         raise ValueError(
 #             "no variants are shared between the read-count data and the clonal structure"
 #         )
-
+#
 #     dropped_variants = (reads_variants | structure_variants) - shared_variants
 #     if dropped_variants:
 #         logger.warning(
@@ -904,7 +904,7 @@ class ClonalStructure(VariantData):
 #             len(dropped_variants),
 #             sorted(dropped_variants),
 #         )
-
+#
 #     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
 #     reads = CappseqData(
 #         depths=reads.depths.filter(keep).sort(_VARIANT_COL),
