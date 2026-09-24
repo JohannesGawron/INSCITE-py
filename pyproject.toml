@@ -34,6 +34,7 @@ pyarrow = ">=18"
 default = { solve-group = "default" }
 test = { features = ["test"], solve-group = "default" }
 docs = { features = ["docs"], solve-group = "default" }
+workflow = { features = ["workflow"], solve-group = "default" }
 
 
 ##################################
@@ -96,3 +97,15 @@ seaborn = ">=0.12"
 [tool.hatch.version]
 # Version from git tags (e.g., v0.1.0 -> 0.1.0)
 source = "vcs"
+
+
+##################################
+### Define workflow environment ##
+##################################
+# Snakemake for workflow/ (MONDRIAN -> SingleCellData h5ad):
+#   cd workflow && pixi run -e workflow snakemake --cores 2 -n
+[tool.pixi.feature.workflow]
+channels = ["conda-forge", "bioconda"]
+
+[tool.pixi.feature.workflow.dependencies]
+snakemake-minimal = ">=8"
