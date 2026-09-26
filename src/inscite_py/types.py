@@ -592,6 +592,10 @@ class CappseqData(VariantData):
         """
         vaf = np.asarray(self.data.X)
         reads = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
+        if not 0.0 <= min_vaf <= 1.0:
+            raise ValueError("min_vaf must be between 0 and 1.")
+        if min_reads < 0:
+            raise ValueError("min_reads must be non-negative.")
         return np.where((vaf > min_vaf) & (reads >= min_reads), vaf, np.nan)
 
 
