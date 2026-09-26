@@ -58,7 +58,7 @@ works on it directly, since clone assignments are included.
 | `layers["total_alleles"]`, `["variant_alleles"]`, `["genotype"]` | per-cell ref+alt, alt, genotype (0/1/2, 3 = no call) | per-cell `ref:alt:genotype` entries of the same file |
 | `obs["cell_assignment"]` | `Clone_<node>` | `COMPASS/*.COMPASS_cellAssignments.tsv` |
 | `varm["clonal_copy_numbers"]` | copy number per variant × clone (at the variant's amplicon) | `dna/read_depth/*.read_depths_COMPASS_clustering_denoised_pseudobulk.clonal_copy_numbers.csv` |
-| `varm["clonal_variant_copies"]` | mutated copies per variant × clone | `dna/variants/*.alternative_allele_count.clone_level.tsv` |
+| `varm["clonal_variant_copies"]` | mutated copies per variant × clone, derived as `round(mean VAF by clone × clonal copy number)` | variants file and clonal copy-number table |
 | `var` | `gene`, `amplicon`, `mondrian_name`, and MONDRIAN's annotation/filter flags (`germline_or_false_positive`, `CNV_affected`, …) — kept, not applied | variants file |
 | `uns` | `reference_genome` (hg19), `patient`, `sample`, `library` | config |
 
