@@ -38,7 +38,5 @@ samples:
   - patient: PID2236
     sample: G2022_498
     library: GFB-14191
-    # NOT a real biological correspondence — LYM004 and PID2236 are different,
-    # unrelated patients. Wired in only to exercise/demo the reconciliation
-    # mechanism end-to-end; replace with the real matching CAPP-seq patient ID.
-    cappseq_patient: LYM004
+    # Set this only to a biologically matching CAPP-seq patient ID.
+    # cappseq_patient: <matching CAPP-seq patient ID>
