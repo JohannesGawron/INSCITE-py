@@ -11,7 +11,9 @@ compresses B-SCITE's mutation tree into a clonal tree) -> bscite_clonal_structur
 configured; converts the clonal tree into an INSCITE ClonalStructure + cell
 assignment) -> render_clonal_tree (if configured; renders the clonal tree to a PNG).
 reconcile_bscite is the one explicit step where the two datasets meet —
-preprocess_bscite's own output never depends on CAPP-seq config.
+preprocess_bscite's own output never depends on CAPP-seq config. Separately,
+preprocess_cappseq (if configured) builds an INSCITE CappseqData h5ad straight from
+the raw CAPP-seq bulk tables, independent of the B-SCITE side entirely.
 
     pixi run -e workflow snakemake --cores 4
 """
@@ -89,6 +91,11 @@ rule all:
         ],
         [
             OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/input.bulk"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/cappseq_data.h5ad"
             for patient, sample, library in sorted(SAMPLES)
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
@@ -219,6 +226,22 @@ rule preprocess_bscite_bulk:
         "envs/anndata.yaml"
     script:
         "scripts/preprocess_bscite.py"
+
+
+rule preprocess_cappseq:
+    """Builds an INSCITE `CappseqData` h5ad directly from raw CAPP-seq bulk tables —
+    always CAPP-seq-only, independent of any scDNA-seq/B-SCITE reconciliation (see
+    scripts/preprocess_cappseq.py's module docstring). Only for samples with a
+    `cappseq_patient` configured.
+    """
+    input:
+        bulk_tables=sample_cappseq_bulk_tables,
+    output:
+        cappseq_data=OUTPUT_DIR / LIBRARY_DIR / "cappseq_data.h5ad",
+    params:
+        reference_genome=config.get("reference_genome", "hg19"),
+    script:
+        "scripts/preprocess_cappseq.py"
 
 
 rule run_bscite:

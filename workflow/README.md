@@ -24,6 +24,7 @@ results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.png                 # rendered clonal_tree.gv; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/clonal_structure.h5ad           # INSCITE ClonalStructure; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/cell_assignment.tsv            # cell -> clone, for SingleCellData.set_cell_assignment
+results/{patient}/{sample}/{library}/cappseq_data.h5ad                     # INSCITE CappseqData; only if cappseq_patient is set
 ```
 
 Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `reconcile_bscite`
@@ -32,7 +33,9 @@ meet) → `filter_bscite_variants` (drops variants with weak CAPP-seq support, i
 → `preprocess_bscite_bulk` (CAPP-seq only, if configured) → `run_bscite` (if configured) →
 `compress_bscite_tree` (if configured) → `bscite_clonal_structure` (if configured) →
 `render_clonal_tree` (if configured). `preprocess_bscite`'s own output never depends on
-CAPP-seq config — see "Reconciliation" below.
+CAPP-seq config — see "Reconciliation" below. Separately, `preprocess_cappseq` (if
+configured) builds `cappseq_data.h5ad` straight from the raw CAPP-seq bulk tables,
+independent of the B-SCITE side entirely — see "CappseqData" below.
 
 List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
 
@@ -220,3 +223,23 @@ unlikely with continuous log-scores) breaks toward the lowest clone id.
 `dot` (the `graphviz` pixi package, not a Python binding — just the CLI), for a quick
 visual check of tree size/shape without needing a separate Graphviz install or
 viewer.
+
+## CappseqData
+
+`preprocess_cappseq` (`scripts/preprocess_cappseq.py`) builds `cappseq_data.h5ad`
+directly from the raw CAPP-seq bulk tables, loadable via
+`CappseqData.from_h5ad(...)` — entirely independent of the scDNA-seq/B-SCITE side
+(no `mutation_order.txt`/reconciliation involved at all): `CappseqData` is
+"longitudinal read counts, independent of any clonal structure" (see
+`inscite_py.types`'s module docstring), so whoever later pairs it with a
+`ClonalStructure` (e.g. `CappseqModel`, or `inscite_py.types.reconcile_variants`)
+reconciles the two variant panels themselves.
+
+One row per pseudotime (one per CAPP-seq bulk table for that sample's
+`cappseq_patient`); `pseudotime_points` is the 0-indexed pseudotime number from each
+table's own `-P<n>` filename suffix (`n - 1`), matching this lab's established
+convention (`inscite_py.data.cappseq.load_data`'s own
+`extract_patient_number(...) - 1`). A variant missing from one pseudotime's table
+(rare — CAPP-seq panels are normally fixed across timepoints) gets `0` mutant / `0`
+reference reads for that timepoint, not dropped — same padding convention as
+`preprocess_bscite.py`'s `build_bulk_table`.

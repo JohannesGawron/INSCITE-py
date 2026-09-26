@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from inscite_py.types import ClonalStructure, SingleCellData
+from inscite_py.types import CappseqData, ClonalStructure, SingleCellData
 
 
 def _load_script(name: str):
@@ -28,6 +28,7 @@ m2sc = _load_script("mondrian_to_single_cell")
 bscite = _load_script("preprocess_bscite")
 compress = _load_script("compress_bscite_tree")
 bscite_to_inscite = _load_script("bscite_to_inscite")
+cappseq = _load_script("preprocess_cappseq")
 
 # The full compress_bscite_tree pipeline needs R + B-SCITE's own VAFclusterEMpackage
 # source (not vendored into this repo) -- skip rather than fail where either is
@@ -1184,3 +1185,62 @@ def test_build_clonal_structure_and_attachment_raises_if_a_mutation_is_unassigne
             clonal_structure_output_path=tmp_path / "out" / "clonal_structure.h5ad",
             cell_assignment_output_path=tmp_path / "out" / "cell_assignment.tsv",
         )
+
+
+# ---------------------------------------------------------------------------
+# preprocess_cappseq.py
+# ---------------------------------------------------------------------------
+
+
+def test_extract_pseudotime_reads_the_dash_p_suffix():
+    assert cappseq.extract_pseudotime(Path("LYM004-P1.clean_GT.txt")) == 0
+    assert cappseq.extract_pseudotime(Path("LYM004-P12.clean_GT.txt")) == 11
+
+
+def test_extract_pseudotime_raises_without_a_suffix():
+    with pytest.raises(ValueError, match="pseudotime suffix"):
+        cappseq.extract_pseudotime(Path("no_pseudotime_here.txt"))
+
+
+def test_build_cappseq_data_end_to_end(tmp_path):
+    """Two pseudotime tables, given out of order and with one variant missing from
+    the second -- output must be sorted by pseudotime ascending (0, 1, not 1, 0) and
+    the missing variant padded with 0/0 for that timepoint, not dropped."""
+    p1 = tmp_path / "LYM004-P2.clean_GT.txt"  # pseudotime 1 -- deliberately written
+    p2 = tmp_path / "LYM004-P1.clean_GT.txt"  # pseudotime 0 -- before p1's file
+    _write_cappseq_table(p1, depth=[150, 250], supporting_reads=[15, 5])
+    # p2 (pseudotime 0) is missing chr3:187463011:T/AT entirely.
+    pd.DataFrame(
+        {
+            "chr": ["chr1"],
+            "pos": [203275512],
+            "ref": ["C"],
+            "alt": ["T"],
+            "depth": [100],
+            "Supporting_reads": [10],
+        }
+    ).to_csv(p2, sep="\t", index=False)
+
+    cappseq_data = cappseq.build_cappseq_data([p1, p2], reference_genome="hg19")
+
+    assert list(cappseq_data.variant_names) == MUTATION_ORDER
+    assert cappseq_data.data.obs["pseudotime_points"].tolist() == [0, 1]
+    assert cappseq_data.data.uns["reference_genome"] == "hg19"
+    np.testing.assert_array_equal(
+        cappseq_data.data.layers["total_alleles"], [[100, 0], [150, 250]]
+    )
+    np.testing.assert_array_equal(
+        cappseq_data.data.layers["variant_alleles"], [[10, 0], [15, 5]]
+    )
+
+
+def test_convert_writes_loadable_cappseq_data(tmp_path):
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+
+    output_path = tmp_path / "out" / "cappseq_data.h5ad"
+    cappseq.convert(bulk_paths=[p1], reference_genome="hg19", output_path=output_path)
+
+    loaded = CappseqData.from_h5ad(output_path)
+    assert list(loaded.variant_names) == MUTATION_ORDER
+    assert loaded.data.obs["pseudotime_points"].tolist() == [0]
