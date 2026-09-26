@@ -111,6 +111,29 @@ def write_mutation_order(var_names: list[str], output_path: str | Path) -> None:
     output_path.write_text("\n".join(var_names) + "\n")
 
 
+def read_sc_calls(path: str | Path, *, n_mutations: int) -> np.ndarray:
+    """`write_sc_file`'s own output format read back: whitespace-separated, no
+    header, n_mutations rows x n_cells columns.
+
+    Reshaped explicitly to `n_mutations` rows rather than trusting `loadtxt`'s own
+    shape inference (e.g. via `atleast_2d`): `loadtxt` collapses a single-*row* file
+    (one mutation) to 1-D just as readily as a single-*column* one (one cell), and
+    `atleast_2d` always turns a 1-D array into one row -- silently transposing
+    mutations and cells for a one-cell panel instead of restoring the one-mutation
+    case it was meant to guard. Knowing the true row count from the caller's own
+    already-loaded mutation order sidesteps the ambiguity entirely.
+
+    Raises:
+        ValueError: if the file's value count isn't a multiple of `n_mutations`.
+    """
+    raw = np.loadtxt(path, dtype=int).reshape(-1)
+    if raw.size % n_mutations != 0:
+        raise ValueError(
+            f"{path} has {raw.size} value(s), not a multiple of n_mutations={n_mutations}."
+        )
+    return raw.reshape(n_mutations, -1)
+
+
 def write_cell_order(cell_ids: list[str], output_path: str | Path) -> None:
     """Write `cell_ids`, one per line, in the column order used by `write_sc_file` —
     the mapping from a `.SC` column index (and B-SCITE's own `s<j>` sample index, e.g.
@@ -273,10 +296,7 @@ def reconcile_single_cell(
     not it has CAPP-seq data — only its content differs).
     """
     scdna_mutation_order = Path(scdna_mutation_order_path).read_text().splitlines()
-    # write_sc_file's own output format (whitespace-separated, n_variants x n_cells) —
-    # loadtxt reads it back the same way it was written; atleast_2d guards against a
-    # single-variant panel, where loadtxt would otherwise collapse to 1-D.
-    scdna_calls = np.atleast_2d(np.loadtxt(scdna_sc_path, dtype=int))
+    scdna_calls = read_sc_calls(scdna_sc_path, n_mutations=len(scdna_mutation_order))
 
     if bulk_paths:
         cappseq_variants = sorted(
@@ -314,9 +334,7 @@ def filter_by_bulk_support(
     `bulk_paths`, this is a pass-through: there's no bulk data to filter against.
     """
     mutation_order = Path(mutation_order_path).read_text().splitlines()
-    # write_sc_file's own output format (whitespace-separated, n_variants x n_cells);
-    # atleast_2d guards against a single-variant panel collapsing to 1-D.
-    calls = np.atleast_2d(np.loadtxt(sc_path, dtype=int))
+    calls = read_sc_calls(sc_path, n_mutations=len(mutation_order))
 
     if bulk_paths:
         tables = [

@@ -320,6 +320,40 @@ def test_reconcile_bscite_variants_is_the_sorted_union():
     ) == ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"]
 
 
+def test_read_sc_calls_handles_a_single_cell_without_transposing(tmp_path):
+    """Regression test: a one-cell `.SC` file (3 mutations x 1 cell) is a single
+    *column*, which `np.loadtxt` collapses to a 1-D array just like a single *row*
+    would -- naively re-expanding via `atleast_2d` (always adds a row, never a
+    column) would silently transpose it into 1 mutation x 3 cells instead."""
+    path = tmp_path / "input.SC"
+    np.savetxt(path, np.array([[0], [1], [3]]), fmt="%d")
+
+    calls = bscite.read_sc_calls(path, n_mutations=3)
+
+    assert calls.shape == (3, 1)
+    np.testing.assert_array_equal(calls, [[0], [1], [3]])
+
+
+def test_read_sc_calls_handles_a_single_mutation(tmp_path):
+    """The complementary one-row case (1 mutation x 3 cells) must still come back
+    the right way round too, not just avoid the one-cell regression above."""
+    path = tmp_path / "input.SC"
+    np.savetxt(path, np.array([[0, 1, 3]]), fmt="%d")
+
+    calls = bscite.read_sc_calls(path, n_mutations=1)
+
+    assert calls.shape == (1, 3)
+    np.testing.assert_array_equal(calls, [[0, 1, 3]])
+
+
+def test_read_sc_calls_rejects_a_value_count_not_matching_n_mutations(tmp_path):
+    path = tmp_path / "input.SC"
+    np.savetxt(path, np.array([[0, 1], [1, 0]]), fmt="%d")  # 4 values, 3 mutations
+
+    with pytest.raises(ValueError, match="not a multiple of n_mutations=3"):
+        bscite.read_sc_calls(path, n_mutations=3)
+
+
 def _write_scdna_only_bscite_files(tmp_path: Path) -> tuple[Path, Path]:
     """convert_single_cell's scDNA-only output, as reconcile_single_cell consumes it."""
     paths = _write_mondrian_files(tmp_path)
