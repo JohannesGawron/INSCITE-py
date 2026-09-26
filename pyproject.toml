@@ -41,7 +41,7 @@ workflow = { features = ["workflow"], solve-group = "default" }
 ##################################
 [tool.pixi.feature.test.tasks]
 # Run tests
-test = "pytest --cov-report=term-missing --cov=src"
+test = "pytest --cov-report=term-missing --cov-report=xml --cov=src"
 
 # Run linter
 lint = "ruff check src/ tests/"
@@ -72,7 +72,7 @@ mypy = ">=1.19.1,<2"
 pytest = ">=9.1"
 pytest-cov = ">=7.1"
 ruff = ">=0.16.0"
-
+interrogate = ">=1.7"
 ##################################
 #### Define docs environment #####
 ##################################
@@ -106,6 +106,16 @@ snakemake-executor-plugin-slurm = ">=2.0"
 # https://github.com/snakemake/snakemake-executor-plugin-slurm-jobstep
 snakemake-executor-plugin-slurm-jobstep = "<0.6.1"
 
+
+##################################
+##### Type checking (mypy) #######
+##################################
+# anndata/pandas/scipy ship no py.typed marker / stubs; mypy can't analyze them
+# either way, so silence import-untyped for these specific modules rather than
+# pulling in extra stub packages (pandas-stubs, scipy-stubs) to maintain.
+[[tool.mypy.overrides]]
+module = ["anndata", "pandas", "scipy.*"]
+ignore_missing_imports = true
 
 ##################################
 ###### Build configuration #######

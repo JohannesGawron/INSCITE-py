@@ -47,7 +47,9 @@ def _capp_matrices():
 
 def _capp_data():
     total_alleles, variant_alleles = _capp_matrices()
-    return CappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    return CappseqData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
 
 
 def _structure_matrices():
@@ -74,7 +76,9 @@ def _structure_matrices():
 
 def _structure():
     total_alleles, variant_alleles = _structure_matrices()
-    return ClonalStructure.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
+    return ClonalStructure.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +105,10 @@ def _reimport_inscite_py_with_blocked(monkeypatch, blocked_prefixes):
     real_import = builtins.__import__
 
     def blocking_import(name, *args, **kwargs):
-        if any(name == prefix or name.startswith(prefix + ".") for prefix in blocked_prefixes):
+        if any(
+            name == prefix or name.startswith(prefix + ".")
+            for prefix in blocked_prefixes
+        ):
             raise ImportError(f"blocked for this test: {name}")
         return real_import(name, *args, **kwargs)
 
@@ -117,13 +124,14 @@ def test_package_import_and_construction_do_not_require_matplotlib(monkeypatch):
     _reimport_inscite_py_with_blocked(monkeypatch, {"matplotlib"})
 
     import inscite_py  # noqa: F401 -- re-executes __init__ -> cli -> model -> types with matplotlib blocked
-
     from inscite_py.types import ClonalEvolution as FreshClonalEvolution
 
     evolution = FreshClonalEvolution(
         clonal_fractions=jnp.ones((2, 3)) / 2, pseudotime_points=jnp.arange(3.0)
     )
-    assert evolution.clonal_fractions is not None  # construction alone never touched matplotlib
+    assert (
+        evolution.clonal_fractions is not None
+    )  # construction alone never touched matplotlib
 
     with pytest.raises(ImportError, match="matplotlib"):
         evolution.plot_fish()
@@ -138,12 +146,15 @@ def test_heatmap_plot_methods_do_not_require_scipy_clustering_until_called(monke
     _reimport_inscite_py_with_blocked(monkeypatch, {"scipy.cluster", "scipy.spatial"})
 
     import inscite_py  # noqa: F401 -- re-executes the package; scipy.optimize still importable, clustering isn't
-
     from inscite_py.types import CappseqData as FreshCappseqData
 
     total_alleles, variant_alleles = _capp_matrices()
-    data = FreshCappseqData.from_matrices(total_alleles=total_alleles, variant_alleles=variant_alleles)
-    assert data.n_variants == 3  # construction alone never touched scipy's clustering submodules
+    data = FreshCappseqData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    assert (
+        data.n_variants == 3
+    )  # construction alone never touched scipy's clustering submodules
 
     with pytest.raises(ImportError, match="scipy"):
         data.plot()
@@ -168,7 +179,9 @@ def test_plot_fish_requires_something_to_plot():
 
 def test_plot_fish_independent_mode_plots_given_fractions_directly():
     fractions = jnp.array([[0.5, 0.4, 0.3], [0.3, 0.3, 0.3], [0.2, 0.3, 0.4]])
-    evolution = ClonalEvolution(clonal_fractions=fractions, pseudotime_points=jnp.arange(3.0))
+    evolution = ClonalEvolution(
+        clonal_fractions=fractions, pseudotime_points=jnp.arange(3.0)
+    )
 
     ax = evolution.plot_fish()
 
@@ -218,9 +231,11 @@ def test_plot_fish_most_recent_time_point_fade_out_runs():
 def test_plot_fish_reuses_given_axes_and_custom_title(tmp_path):
     import matplotlib.pyplot as plt
 
-    fig, given_ax = plt.subplots()
+    _fig, given_ax = plt.subplots()
     fractions = jnp.array([[0.6, 0.5], [0.4, 0.5]])
-    evolution = ClonalEvolution(clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0))
+    evolution = ClonalEvolution(
+        clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0)
+    )
 
     returned_ax = evolution.plot_fish(ax=given_ax, title="Custom Title")
 
@@ -230,7 +245,9 @@ def test_plot_fish_reuses_given_axes_and_custom_title(tmp_path):
 
 def test_plot_fish_saves_to_path(tmp_path):
     fractions = jnp.array([[0.6, 0.5], [0.4, 0.5]])
-    evolution = ClonalEvolution(clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0))
+    evolution = ClonalEvolution(
+        clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0)
+    )
     out_path = tmp_path / "fish.png"
 
     evolution.plot_fish(path=str(out_path))
@@ -280,7 +297,7 @@ def test_cappseq_data_plot_masks_the_zero_depth_cell():
 def test_cappseq_data_plot_reuses_given_axes_and_custom_title():
     import matplotlib.pyplot as plt
 
-    fig, given_ax = plt.subplots()
+    _fig, given_ax = plt.subplots()
 
     returned_ax = _capp_data().plot(ax=given_ax, title="Custom Title")
 
@@ -301,7 +318,13 @@ def test_clonal_structure_plot_matches_cappseq_layout_with_clones_as_columns():
     pseudotime on the columns — variants stay on the rows either way."""
     ax = _structure().plot()
 
-    assert [t.get_text() for t in ax.get_xticklabels()] == ["clone_0", "clone_1", "clone_2"]
+    assert [t.get_text() for t in ax.get_xticklabels()] == [
+        "clone_0",
+        "clone_1",
+        "clone_2",
+    ]
     assert ax.get_xlabel() == "Clone"
     assert ax.get_ylabel() == "Variant"
-    assert sorted(t.get_text() for t in ax.get_yticklabels()) == sorted(_structure().variant_names)
+    assert sorted(t.get_text() for t in ax.get_yticklabels()) == sorted(
+        _structure().variant_names
+    )

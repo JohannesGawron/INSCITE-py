@@ -150,7 +150,7 @@ running the `docs` task above.
   spurious read can bias its appearance-time estimate too early. See the tracked
   enhancement idea for a VAF-aware detection threshold instead.
 - **`data/cappseq.py` / `data/scdna.py`** are legacy, pre-refactor loaders, not
-  migrated to the current AnnData-based types — `data/cappseq.py` currently fails to
-  import at all (it imports a class name that no longer exists).
-- **`reconcile_variants`** (in `types.py`, for aligning two independently-produced
-  variant panels) exists but isn't wired into any real data-loading path yet.
+  migrated to the current AnnData-based types and not part of the primary
+  AnnData-based workflow.
+- A draft variant-reconciliation helper remains commented out in `types.py` and
+  isn't wired into any real data-loading path yet.

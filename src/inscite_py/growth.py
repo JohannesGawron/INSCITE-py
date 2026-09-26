@@ -28,7 +28,7 @@ INITIAL_CLONE_FREQUENCY = 1e-3
 
 
 def predict_clonal_fractions(
-    clonal_evolution: ClonalEvolution, pseudotime: float
+    clonal_evolution: ClonalEvolution, pseudotime: float | jnp.ndarray
 ) -> jnp.ndarray:
     """Clonal fractions at one `pseudotime`, under exponential-growth-rate dynamics.
 
@@ -44,13 +44,17 @@ def predict_clonal_fractions(
     Returns:
         Clonal fractions at `pseudotime`, shape (n_clones,), summing to 1.
     """
+    relative_fitness = clonal_evolution.relative_fitness
     initial_condition = clonal_evolution.initial_condition
+    if relative_fitness is None or initial_condition is None:
+        raise ValueError(
+            "clonal_evolution.relative_fitness and initial_condition are required to "
+            "predict clonal fractions."
+        )
     # relative_fitness has shape (n_clones - 1,) — clone 0 is the reference (fitness 1.0,
     # growth_rate 0), so prepend 0 to get one growth rate per clone before broadcasting
     # against initial_condition (shape (n_clones,)).
-    growth_rate_vector = jnp.concatenate(
-        [jnp.zeros(1), jnp.log(clonal_evolution.relative_fitness)]
-    )
+    growth_rate_vector = jnp.concatenate([jnp.zeros(1), jnp.log(relative_fitness)])
 
     unnormalized_freqs = initial_condition * jnp.exp(growth_rate_vector * pseudotime)
 
@@ -64,7 +68,7 @@ predict_clonal_fraction_timepoints = jax.vmap(
 
 def predict_clonal_fractions_with_appearing_subclones(
     clonal_evolution: ClonalEvolution,
-    timepoints: jnp.ndarray,
+    timepoints: np.ndarray | jnp.ndarray,
 ) -> jnp.ndarray:
     """Clonal fractions across `timepoints`, honoring `clonal_evolution.clone_first_appearance`:
     a clone contributes exactly 0 before its appearance time, is seeded at
@@ -84,8 +88,13 @@ def predict_clonal_fractions_with_appearing_subclones(
     Returns:
         Clonal fractions, shape (n_clones, len(timepoints)).
     """
-    n_clones = clonal_evolution.relative_fitness.shape[0] + 1
-    full_fitness = jnp.concatenate([jnp.ones(1), clonal_evolution.relative_fitness])
+    relative_fitness = clonal_evolution.relative_fitness
+    if relative_fitness is None:
+        raise ValueError(
+            "clonal_evolution.relative_fitness is required to predict clonal fractions."
+        )
+    n_clones = relative_fitness.shape[0] + 1
+    full_fitness = jnp.concatenate([jnp.ones(1), relative_fitness])
     appearance = np.asarray(
         clonal_evolution.clone_first_appearance
     )  # fixed, never traced
@@ -118,7 +127,7 @@ def predict_clonal_fractions_with_appearing_subclones(
             relative_fitness=active_fitness[1:],
             initial_condition=start_fractions[active],
         )
-        segment_times = timepoints[start_idx : end_idx + 1]
+        segment_times = jnp.asarray(timepoints[start_idx : end_idx + 1])
         if not is_founding_segment:
             # start_fractions represents the fraction AT start_t (not at absolute pseudotime
             # 0, unlike the founding segment's initial_condition) — growth here must be
