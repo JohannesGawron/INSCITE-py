@@ -60,14 +60,28 @@ _CLONE_LABEL = "bscite_clone_{}"
 _CALL_ROW = {0: 0, 1: 1, 3: 2}
 
 
-def read_sc_matrix(path: str | Path) -> np.ndarray:
+def read_sc_matrix(path: str | Path, *, n_mutations: int) -> np.ndarray:
     """B-SCITE's own `.SC` format read back: whitespace-separated, no header, one row
     per mutation (`mutation_order`-aligned) and one column per cell
     (`cell_order`-aligned) -- exactly the file `run_bscite` itself was invoked on.
-    `atleast_2d` guards against a single-mutation panel, where `loadtxt` would
-    otherwise collapse to 1-D.
+
+    Reshaped explicitly to `n_mutations` rows rather than trusting `loadtxt`'s own
+    shape inference (e.g. via `atleast_2d`): `loadtxt` collapses a single-*row* file
+    (one mutation) to 1-D just as readily as a single-*column* one (one cell), and
+    `atleast_2d` always turns a 1-D array into one row -- silently transposing
+    mutations and cells for a one-cell panel instead of restoring the one-mutation
+    case it was meant to guard. Knowing the true row count from `mutation_order`
+    (already loaded by the caller) sidesteps the ambiguity entirely.
+
+    Raises:
+        ValueError: if the file's value count isn't a multiple of `n_mutations`.
     """
-    return np.atleast_2d(np.loadtxt(path, dtype=int))
+    raw = np.loadtxt(path, dtype=int).reshape(-1)
+    if raw.size % n_mutations != 0:
+        raise ValueError(
+            f"{path} has {raw.size} value(s), not a multiple of n_mutations={n_mutations}."
+        )
+    return raw.reshape(n_mutations, -1)
 
 
 def compute_log_scores(fd: float, ad: float) -> dict[tuple[int, int], float]:
@@ -290,7 +304,7 @@ def build_clonal_structure_and_attachment(
     """
     mutation_order = Path(mutation_order_path).read_text().splitlines()
     cell_order = Path(cell_order_path).read_text().splitlines()
-    sc_matrix = read_sc_matrix(sc_path)
+    sc_matrix = read_sc_matrix(sc_path, n_mutations=len(mutation_order))
 
     clone_mutations, clone_parent, root_clone = read_clonal_tree(
         clonal_tree_mutations_path, clonal_tree_parents_path

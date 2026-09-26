@@ -1026,6 +1026,37 @@ def _write_sc_matrix(tmp_path: Path, matrix: list[list[int]]) -> Path:
     return path
 
 
+def test_read_sc_matrix_handles_a_single_cell_without_transposing(tmp_path):
+    """Regression test: a one-cell `.SC` file (3 mutations x 1 cell) is a single
+    *column*, which `np.loadtxt` collapses to a 1-D array just like a single *row*
+    would -- naively re-expanding via `atleast_2d` (always adds a row, never a
+    column) would silently transpose it into 1 mutation x 3 cells instead."""
+    sc_path = _write_sc_matrix(tmp_path, [[0], [1], [3]])
+
+    matrix = bscite_to_inscite.read_sc_matrix(sc_path, n_mutations=3)
+
+    assert matrix.shape == (3, 1)
+    np.testing.assert_array_equal(matrix, [[0], [1], [3]])
+
+
+def test_read_sc_matrix_handles_a_single_mutation(tmp_path):
+    """The complementary one-row case (1 mutation x 3 cells) must still come back
+    the right way round too, not just avoid the one-cell regression above."""
+    sc_path = _write_sc_matrix(tmp_path, [[0, 1, 3]])
+
+    matrix = bscite_to_inscite.read_sc_matrix(sc_path, n_mutations=1)
+
+    assert matrix.shape == (1, 3)
+    np.testing.assert_array_equal(matrix, [[0, 1, 3]])
+
+
+def test_read_sc_matrix_rejects_a_value_count_not_matching_n_mutations(tmp_path):
+    sc_path = _write_sc_matrix(tmp_path, [[0, 1], [1, 0]])  # 4 values, 3 mutations
+
+    with pytest.raises(ValueError, match="not a multiple of n_mutations=3"):
+        bscite_to_inscite.read_sc_matrix(sc_path, n_mutations=3)
+
+
 def test_compute_log_scores_matches_bscite_formula():
     """src/scoreTree.cpp::getLogScores, with ad2=cc=0 (this pipeline's own
     invocation): observed/implied pairs map to log(1-fd), log(fd), log(ad),
