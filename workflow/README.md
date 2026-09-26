@@ -1,11 +1,37 @@
-# MONDRIAN → INSCITE workflow
+# MONDRIAN → INSCITE → B-SCITE workflow
 
 Converts [MONDRIAN](https://github.com/JohannesGawron/MONDRIAN) (Tapestri scDNA) output into
-INSCITE `SingleCellData` h5ad files, one per `{patient}/{sample}/{library}`:
+INSCITE `SingleCellData` h5ad files, one per `{patient}/{sample}/{library}`, prepares
+[B-SCITE](https://algo-cancer.github.io/projects/bsite.html) input from it — scDNA-seq
+always, plus matching CAPP-seq bulk data for samples that configure a `cappseq_patient` —
+and, for those same samples, runs B-SCITE itself:
 
 ```
 results/{patient}/{sample}/{library}/single_cell.h5ad
+results/{patient}/{sample}/{library}/bscite/scdna/input.SC                  # scDNA-only, intermediate
+results/{patient}/{sample}/{library}/bscite/scdna/mutation_order.txt        # scDNA-only, intermediate
+results/{patient}/{sample}/{library}/bscite/reconciled/input.SC             # union, unfiltered, intermediate
+results/{patient}/{sample}/{library}/bscite/reconciled/mutation_order.txt   # union, unfiltered, intermediate
+results/{patient}/{sample}/{library}/bscite/input.SC                        # final (see "Reconciliation")
+results/{patient}/{sample}/{library}/bscite/mutation_order.txt              # final
+results/{patient}/{sample}/{library}/bscite/input.bulk                      # only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/output.matrices                 # B-SCITE's output; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/output.gv
+results/{patient}/{sample}/{library}/bscite/output.newick
+results/{patient}/{sample}/{library}/bscite/clonal_tree.mutations.tsv       # compressed clonal tree; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/clonal_tree.parents.tsv
+results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
+results/{patient}/{sample}/{library}/bscite/clonal_structure.h5ad           # INSCITE ClonalStructure; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/cell_assignment.tsv            # cell -> clone, for SingleCellData.set_cell_assignment
 ```
+
+Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `reconcile_bscite`
+(merges in CAPP-seq variants, if configured — the one explicit step where the two datasets
+meet) → `filter_bscite_variants` (drops variants with weak CAPP-seq support, if configured)
+→ `preprocess_bscite_bulk` (CAPP-seq only, if configured) → `run_bscite` (if configured) →
+`compress_bscite_tree` (if configured) → `bscite_clonal_structure` (if configured).
+`preprocess_bscite`'s own output never depends on CAPP-seq config — see "Reconciliation"
+below.
 
 List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
 
@@ -37,3 +63,139 @@ works on it directly, since clone assignments are included.
 COMPASS doublets are dropped (MONDRIAN already leaves them out of the variants file).
 Libraries whose COMPASS run failed make the rule fail with an explicit error — leave them
 out of the config.
+
+## B-SCITE input
+
+`input.SC` is B-SCITE's ternary single-cell matrix (whitespace-separated, no header, one
+row per mutation and one column per cell — verified against B-SCITE's own
+`src/findBestTrees.cpp::getDataMatrix`, not just its README). It's built from the h5ad's
+`layers["genotype"]`, collapsing MONDRIAN/COMPASS's het (1) and hom (2) calls to B-SCITE's
+single "present" value (1), since B-SCITE has no zygosity concept — `0`/`3` (wt/no-call)
+map straight across to B-SCITE's absent/missing.
+
+`mutation_order.txt` lists the variants in the exact row order used in `input.SC`/`input.bulk`
+— needed to map B-SCITE's output (which refers to mutations only by row index) back to
+variant identities.
+
+`input.bulk` is B-SCITE's tab-separated bulk file (`ID  Chromosome  Position  MutantCount
+ReferenceCount  INFO`, one header line — verified against B-SCITE's own
+`src/findBestTrees.cpp::readMutationsFromBulkFile`), built from `<cappseq_patient>-P<n>...`
+CAPP-seq variant-call tables under `cappseq_directory` (`inscite_py.data.cappseq`'s raw
+format), one per pseudotime. `MutantCount`/`ReferenceCount` are `;`-joined per-pseudotime
+read counts (`ReferenceCount` = depth - supporting reads, not total depth).
+
+## Reconciliation
+
+**The scDNA-seq and CAPP-seq variant panels don't have to match** (different assays,
+different filtering). Reconciling them is a separate, explicit step (`reconcile_bscite`)
+rather than folded into scDNA conversion — `preprocess_bscite`'s own output
+(`bscite/scdna/input.SC`) is always scDNA-only and never depends on whether a sample
+happens to have CAPP-seq data configured; anyone reading its row count doesn't need to
+also know about `cappseq_patient`.
+
+`reconcile_bscite` runs for every sample (every sample needs a final `bscite/input.SC`),
+but only actually merges in CAPP-seq data for samples with `cappseq_patient` set —
+otherwise it's a pass-through of the scDNA-only files. When both are present,
+`mutation_order` is their *union*, not either one alone: a variant CAPP-seq called but
+scDNA-seq didn't gets genotype `3` (no call) for every cell in `input.SC`; a variant
+scDNA-seq called but CAPP-seq didn't gets `0` mutant / `0` reference reads for every
+pseudotime in `input.bulk` (in `preprocess_bscite_bulk`). Either way it's padded, not
+dropped — dropping it would silently discard real information the other assay does have.
+
+After reconciliation, `filter_bscite_variants` drops any variant CAPP-seq detected
+(mutant-read support > 0) in fewer than `MIN_BULK_SAMPLES_DETECTED` (2) bulk samples —
+including one detected in none of them (e.g. a variant only scDNA-seq called). A variant
+seen in at most one sample is more likely panel noise/an artifact than a real, trackable
+mutation. Like `reconcile_bscite`, it's a pass-through with no CAPP-seq data configured.
+
+## Running B-SCITE
+
+`run_bscite` invokes a pre-built B-SCITE executable (`bscite_executable` in the config) —
+this workflow doesn't compile B-SCITE itself, since it needs CPLEX (a licensed optimization
+solver) to build; point `bscite_executable` at one you've already built (see B-SCITE's own
+README for build instructions). `-n`/`-m` (mutation/cell counts) are derived from
+`input.SC`'s own dimensions rather than kept in the config, so they can't drift out of sync
+with it; `bscite_params` (`fd`/`ad`/`r`/`l` — false-discovery rate, allele-dropout rate,
+MCMC repeats, MCMC loops) are B-SCITE's own parameters, verified against its
+`testExample/run_B-SCITE.py` — `fd`/`ad` are the scDNA assay's real error rates, not
+universal constants, so tune them to the actual data rather than trusting the defaults
+(which just match B-SCITE's own example). Output: `output.matrices` (ancestry matrix),
+`output.gv` (Graphviz tree), `output.newick` (Newick tree) — see B-SCITE's own README for
+how to interpret them; `mutation_order.txt` maps a row/column index back to a variant.
+
+`-names {input.mutation_order}` makes B-SCITE label tree nodes with real variant ids
+instead of bare indices in `output.gv`/`output.newick`. Cell -> clone attachment is
+*not* taken from B-SCITE's own `-a` flag — see "Converting to INSCITE's clonal
+structure and cell assignment" below for why, and how it's computed instead.
+
+## Compressing into a clonal tree
+
+`compress_bscite_tree` implements B-SCITE's own README section "Compression of mutation
+trees into clonal trees": a branch-point mutation (the root, or a node with >=2 children
+in the best-scoring tree from `output.matrices`) is always its own clone; only a maximal
+unbranched run of mutations strictly between two such points is a candidate to merge.
+Which of a chain's mutations actually belong together is decided by B-SCITE's own
+`VAFclusterEMpackage` — a Gaussian-mixture EM over each mutation's bulk VAF (from
+`input.bulk`) — not by tree structure alone; consecutive mutations the EM assigns the same
+cluster collapse into one clonal-tree node. `VAFclusterEMpackage`'s R package is installed
+(exactly as its own instructions say: `install.packages(path, repos=NULL, type="source")`)
+from `<bscite_executable's repo root>/VAFclusterEMpackage/VAFclusterEM`, into a
+pipeline-local library directory, the first time it's needed.
+
+Output: `clonal_tree.mutations.tsv` (`clone_id`, `mutations` — `;`-joined member variant
+ids; clone `0` is always the root, with no members), `clonal_tree.parents.tsv` (`clone_id`,
+`parent_clone_id` — the root has no row), and `clonal_tree.gv` (Graphviz, for
+visualization, matching B-SCITE's own `.gv` convention).
+
+**Performance:** chains are independent, so they're clustered concurrently, one
+`Rscript` subprocess per chain at a time, up to the rule's `threads` (8 by default —
+override with `--set-threads compress_bscite_tree=N`). This matters in practice: on
+real, noisy bulk data, B-SCITE's own `bestAICsearch` can be slow per chain (it tries
+every cluster count up to the chain's length until the AIC stops improving, each with
+40 EM restarts), so a tree with many multi-mutation chains genuinely benefits from
+running several at once rather than one after another. Run this (and the rest of the
+pipeline) via `sbatch` with `--cpus-per-task` matching (or exceeding)
+`compress_bscite_tree`'s `threads`, not interactively on a login node — sustained heavy
+computation there is against typical HPC etiquette and risks being killed by a
+watchdog. `VAFclusterEMpackage` is still installed exactly once, synchronously, before
+any chain is clustered — installing it from several concurrent processes into the same
+library directory would race.
+
+## Converting to INSCITE's clonal structure and cell assignment
+
+`bscite_clonal_structure` (`scripts/bscite_to_inscite.py`) turns the compressed
+clonal tree into two INSCITE-native artifacts:
+
+- `clonal_structure.h5ad`, loadable via `ClonalStructure.from_h5ad(...)`.
+- `cell_assignment.tsv` (`cell_id`, `clone_id`), loadable via
+  `pandas.read_csv(...).set_index("cell_id")["clone_id"]` and passed straight to
+  `SingleCellData.set_cell_assignment(...)`. Clone ids are `bscite_clone_<n>` —
+  prefixed so they're never confused with the original MONDRIAN/COMPASS
+  `Clone_<node>` labels already in `single_cell.h5ad`'s own `cell_assignment` column;
+  this is a *separate*, B-SCITE-derived assignment.
+
+A clone's genotype is the union of its own member mutations and every ancestor
+clone's (the standard infinite-sites convention — a clone carries every mutation its
+lineage acquired, not just the ones assigned to its own clonal-tree node). Since
+B-SCITE's clones don't correspond to any independently known copy-number state
+(they're derived from the mutation tree alone, not from MONDRIAN/COMPASS), each
+variant's allele counts in `clonal_structure.h5ad` are a simple presence/absence call
+(`total_alleles=1`, `variant_alleles=1` if the clone's genotype carries the variant,
+else `0`) — a deliberate simplification, not an attempt at quantitative copy number.
+
+**Cell attachment is scored directly against each compressed clone, not taken from
+B-SCITE's own `-a` flag.** B-SCITE's `-a` output scores every cell against the
+*original, uncompressed* mutation-tree nodes; a cell's best-scoring node there can sit
+partway through a chain that `compress_bscite_tree` then merges into a single, larger
+clone (chains are merged by clustering their *bulk* VAFs, a signal a per-cell
+attachment score never sees) — mapping that node to its post-compression clone would
+silently credit the cell with every mutation the clone's *other*, later member
+mutations added, not just the ones its own single-cell data actually supports. Instead,
+`bscite_to_inscite.py` reuses B-SCITE's own per-mutation log-likelihood formula
+(`compute_log_scores`/`score_cells_against_clones`, verified against
+`src/output.cpp::attachmentPoints`/`src/scoreTree.cpp::getLogScores` — B-SCITE's own
+attachment-scoring source) but applies it to each clone's cumulative genotype directly,
+using `bscite/input.SC` and the same `fd`/`ad` error rates `run_bscite` itself was
+invoked with. A cell's clone is whichever scores highest; an exact tie (vanishingly
+unlikely with continuous log-scores) breaks toward the lowest clone id.
+`relative_proportions` is the fraction of cells assigned to each clone this way.

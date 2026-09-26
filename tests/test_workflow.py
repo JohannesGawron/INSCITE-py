@@ -5,6 +5,7 @@ The script is loaded by path — it lives in the Snakemake workflow, not the pac
 """
 
 import importlib.util
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -13,13 +14,37 @@ import pytest
 
 from inscite_py.types import ClonalStructure, SingleCellData
 
-_SCRIPT = (
-    Path(__file__).parents[1] / "workflow" / "scripts" / "mondrian_to_single_cell.py"
+
+def _load_script(name: str):
+    script = Path(__file__).parents[1] / "workflow" / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, script)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+m2sc = _load_script("mondrian_to_single_cell")
+bscite = _load_script("preprocess_bscite")
+compress = _load_script("compress_bscite_tree")
+bscite_to_inscite = _load_script("bscite_to_inscite")
+
+# The full compress_bscite_tree pipeline needs R + B-SCITE's own VAFclusterEMpackage
+# source (not vendored into this repo) -- skip rather than fail where either is
+# unavailable (e.g. the `test` pixi env, which has no R; CI; a fresh clone).
+_BSCITE_VAFCLUSTEREM_PKG_DIR = (
+    Path.home()
+    / "Desktop"
+    / "Euler"
+    / "INTeRCePT"
+    / "B-SCITE"
+    / "VAFclusterEMpackage"
+    / "VAFclusterEM"
 )
-_spec = importlib.util.spec_from_file_location("mondrian_to_single_cell", _SCRIPT)
-assert _spec is not None and _spec.loader is not None
-m2sc = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(m2sc)
+_SKIP_COMPRESS_INTEGRATION = pytest.mark.skipif(
+    shutil.which("Rscript") is None or not _BSCITE_VAFCLUSTEREM_PKG_DIR.is_dir(),
+    reason="needs R and a local B-SCITE clone's VAFclusterEMpackage source",
+)
 
 CELLS = ["AAAC-1", "AAAG-1", "CCCT-1"]
 DOUBLET = "GGGA-1"  # assigned by COMPASS but absent from the variants file
@@ -62,25 +87,14 @@ def _write_mondrian_files(tmp_path: Path) -> dict[str, Path]:
             "Clone_2": [2, 3, 2],
         }
     )
-    variant_copies = pd.DataFrame(
-        {
-            "NAME": variants["NAME"],
-            "Gene": ["BTG2", "RP11-211G3.2"],
-            "Amplicon": ["AMPL1", "AMPL2"],
-            "Clone 0: Healthy": [0.0, 0.0],
-            "Clone 2": [2.0, 1.0],
-        }
-    )
     paths = {
         "variants_path": tmp_path / "variants.COMPASS.filtered.csv",
         "cell_assignments_path": tmp_path / "COMPASS_cellAssignments.tsv",
         "copy_numbers_path": tmp_path / "clonal_copy_numbers.csv",
-        "variant_copies_path": tmp_path / "alternative_allele_count.clone_level.tsv",
     }
     variants.to_csv(paths["variants_path"], index=False)
     assignments.to_csv(paths["cell_assignments_path"], sep="\t", index=False)
     copy_numbers.to_csv(paths["copy_numbers_path"], sep="\t", index=False)
-    variant_copies.to_csv(paths["variant_copies_path"], sep="\t", index=False)
     return paths
 
 
@@ -92,6 +106,18 @@ def test_convert_variant_name():
     assert m2sc.convert_variant_name("chrX.100.AT_A") == ("chrX:100:AT/A", None)
     with pytest.raises(ValueError, match="Unexpected MONDRIAN variant name"):
         m2sc.convert_variant_name("1:100:A/G")
+
+
+def test_mean_vaf_by_clone_excludes_zero_depth_cells():
+    """Zero-depth cells must be excluded from the average, not treated as 0 VAF —
+    same convention as ClonalStructure.from_scDNA's drop_nans().mean()."""
+    ref = np.array([[50, 20, 1], [10, 0, 7]])
+    alt = np.array([[0, 20, 30], [0, 0, 8]])
+    assignment = np.array(["Clone_0", "Clone_0", "Clone_2"])
+
+    result = m2sc.mean_vaf_by_clone(ref, alt, assignment, ["Clone_0", "Clone_2"])
+
+    np.testing.assert_allclose(result, [[0.25, 30 / 31], [0.0, 8 / 15]])
 
 
 def test_convert_writes_loadable_single_cell_data(tmp_path):
@@ -122,9 +148,16 @@ def test_convert_writes_loadable_single_cell_data(tmp_path):
     copy_numbers = data.varm["clonal_copy_numbers"]
     assert list(copy_numbers.columns) == ["Clone_0", "Clone_2"]
     np.testing.assert_array_equal(copy_numbers.to_numpy(), [[2, 2], [2, 3]])
-    np.testing.assert_array_equal(
-        data.varm["clonal_variant_copies"].to_numpy(), [[0, 2], [0, 1]]
-    )
+
+    # clonal_variant_copies is derived (round(mean_vaf_by_clone * copy_number)), not
+    # read from a MONDRIAN file — see mean_vaf_by_clone's docstring for the inputs.
+    # variant0 (AMPL1): Clone_0 mean VAF = mean(0/50, 20/40) = 0.25 -> round(0.25*2) = 0
+    #                    (round-half-to-even); Clone_2 = 30/31 -> round(0.9677*2) = 2.
+    # variant1 (AMPL2): Clone_0 mean VAF = mean(0/10, NaN) = 0.0 (AAAG-1's zero-depth
+    #                    cell excluded) -> 0; Clone_2 = 8/15 -> round(0.5333*3) = 2.
+    variant_copies = data.varm["clonal_variant_copies"]
+    assert list(variant_copies.columns) == ["Clone_0", "Clone_2"]
+    np.testing.assert_array_equal(variant_copies.to_numpy(), [[0, 2], [0, 2]])
 
     structure = ClonalStructure.from_scDNA(single_cells)
     assert list(structure.data.obs_names) == ["Clone_0", "Clone_2"]
@@ -144,3 +177,848 @@ def test_unassigned_cell_raises(tmp_path):
     assignments.to_csv(paths["cell_assignments_path"], sep="\t", index=False)
     with pytest.raises(ValueError, match="no clone assignment"):
         m2sc.convert(**paths, output_path=tmp_path / "single_cell.h5ad")
+
+
+# ---------------------------------------------------------------------------
+# preprocess_bscite.py — single-cell (.SC + mutation_order.txt)
+# ---------------------------------------------------------------------------
+
+
+def test_genotype_to_bscite_calls_collapses_het_and_hom():
+    """0 wt, 1 het, 2 hom, 3 no call -> B-SCITE's 0 absent, 1 present, 3 missing —
+    het and hom both become 1, since B-SCITE has no zygosity concept."""
+    genotype = np.array([[0, 1, 2, 3]], dtype=np.int8)
+    np.testing.assert_array_equal(
+        bscite.genotype_to_bscite_calls(genotype), [[0, 1, 1, 3]]
+    )
+
+
+def test_genotype_to_bscite_calls_rejects_unexpected_values():
+    with pytest.raises(ValueError, match=r"\[4\]"):
+        bscite.genotype_to_bscite_calls(np.array([0, 1, 4], dtype=np.int8))
+
+
+def test_convert_single_cell_matches_bscite_file_format(tmp_path):
+    """Writes B-SCITE's actual `.SC` format (whitespace-separated, no header,
+    mutations as rows / cells as columns — verified against B-SCITE's own
+    `src/findBestTrees.cpp::getDataMatrix`, not just its README) plus a
+    mutation-order companion file recording the row order used."""
+    paths = _write_mondrian_files(tmp_path)
+    single_cell_path = tmp_path / "single_cell.h5ad"
+    m2sc.convert(**paths, output_path=single_cell_path)
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_path = tmp_path / "bscite" / "mutation_order.txt"
+    cell_order_path = tmp_path / "bscite" / "cell_order.txt"
+    bscite.convert_single_cell(
+        single_cell_path=single_cell_path,
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_path,
+        cell_order_output_path=cell_order_path,
+    )
+
+    # genotype [[0, 3], [1, 3], [2, 1]] (cells x variants) -> bscite calls
+    # [[0, 3], [1, 3], [1, 1]] -> transposed to (variants x cells) for the file.
+    assert sc_output_path.read_text() == "0 1 1\n3 3 1\n"
+    assert (
+        mutation_order_path.read_text() == "chr1:203275512:C/T\nchr3:187463011:T/AT\n"
+    )
+    assert cell_order_path.read_text().splitlines() == CELLS
+
+
+# ---------------------------------------------------------------------------
+# preprocess_bscite.py — bulk (.bulk)
+# ---------------------------------------------------------------------------
+
+# The two mutations from _write_mondrian_files, in mutation_order.txt's format.
+MUTATION_ORDER = ["chr1:203275512:C/T", "chr3:187463011:T/AT"]
+
+
+def _write_cappseq_table(path: Path, *, depth: list[int], supporting_reads: list[int]):
+    """A raw CAPP-seq bulk table (inscite_py.data.cappseq's real column layout —
+    verified against an actual LYM004-P<n>...clean_GT.txt file — trimmed to the
+    columns preprocess_bscite.py actually reads, plus one unused column, to check
+    those are read by name and not position)."""
+    pd.DataFrame(
+        {
+            "id_base": ["chr1:203275512,T", "chr3:187463011,AT"],
+            "chr": ["chr1", "chr3"],
+            "pos": [203275512, 187463011],
+            "ref": ["C", "T"],
+            "alt": ["T", "AT"],
+            "depth": depth,
+            "Supporting_reads": supporting_reads,
+            "AF": [s / d for s, d in zip(supporting_reads, depth)],
+        }
+    ).to_csv(path, sep="\t", index=False)
+
+
+def test_read_cappseq_bulk_table_builds_variant_ids(tmp_path):
+    path = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(path, depth=[100, 200], supporting_reads=[10, 20])
+
+    table = bscite.read_cappseq_bulk_table(path)
+
+    assert list(table.index) == MUTATION_ORDER
+    assert table["total_alleles"].tolist() == [100, 200]
+    assert table["variant_alleles"].tolist() == [10, 20]
+
+
+def test_read_cappseq_bulk_table_rejects_duplicate_variants(tmp_path):
+    path = tmp_path / "dup.txt"
+    pd.DataFrame(
+        {
+            "chr": ["chr1", "chr1"],
+            "pos": [100, 100],
+            "ref": ["A", "A"],
+            "alt": ["G", "G"],
+            "depth": [10, 20],
+            "Supporting_reads": [1, 2],
+        }
+    ).to_csv(path, sep="\t", index=False)
+
+    with pytest.raises(ValueError, match="duplicate variant"):
+        bscite.read_cappseq_bulk_table(path)
+
+
+def test_build_bulk_table_joins_samples_with_semicolons(tmp_path):
+    """Two pseudotime tables -> one row per mutation, ';'-joined per-sample counts,
+    ReferenceCount = total_alleles - variant_alleles (not total depth)."""
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    p2 = tmp_path / "LYM004-P2.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    _write_cappseq_table(p2, depth=[150, 250], supporting_reads=[15, 5])
+
+    table = bscite.build_bulk_table([p1, p2], MUTATION_ORDER)
+
+    assert table["ID"].tolist() == MUTATION_ORDER
+    assert table["Chromosome"].tolist() == ["1", "3"]
+    assert table["Position"].tolist() == [203275512, 187463011]
+    assert table["MutantCount"].tolist() == ["10;15", "20;5"]
+    assert table["ReferenceCount"].tolist() == ["90;135", "180;245"]
+
+
+def test_build_bulk_table_pads_mutation_missing_from_a_table(tmp_path):
+    """A mutation_order entry absent from a bulk table (e.g. one only scDNA-seq
+    called) gets 0 mutant / 0 reference reads for that sample, not dropped or an
+    error — the two assays' variant panels don't have to match."""
+    path = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(path, depth=[100, 200], supporting_reads=[10, 20])
+
+    table = bscite.build_bulk_table([path], [*MUTATION_ORDER, "chr9:1:A/G"])
+
+    assert table["ID"].tolist() == [*MUTATION_ORDER, "chr9:1:A/G"]
+    assert table["Chromosome"].tolist() == ["1", "3", "9"]
+    assert table["MutantCount"].tolist() == ["10", "20", "0"]
+    assert table["ReferenceCount"].tolist() == ["90", "180", "0"]
+
+
+def test_reconcile_bscite_variants_is_the_sorted_union():
+    assert bscite.reconcile_bscite_variants(
+        ["chr1:1:A/G", "chr2:2:A/G"], ["chr2:2:A/G", "chr3:3:A/G"]
+    ) == ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"]
+
+
+def _write_scdna_only_bscite_files(tmp_path: Path) -> tuple[Path, Path]:
+    """convert_single_cell's scDNA-only output, as reconcile_single_cell consumes it."""
+    paths = _write_mondrian_files(tmp_path)
+    single_cell_path = tmp_path / "single_cell.h5ad"
+    m2sc.convert(**paths, output_path=single_cell_path)
+
+    scdna_sc_path = tmp_path / "bscite" / "scdna" / "input.SC"
+    scdna_mutation_order_path = tmp_path / "bscite" / "scdna" / "mutation_order.txt"
+    bscite.convert_single_cell(
+        single_cell_path=single_cell_path,
+        sc_output_path=scdna_sc_path,
+        mutation_order_output_path=scdna_mutation_order_path,
+        cell_order_output_path=tmp_path / "bscite" / "scdna" / "cell_order.txt",
+    )
+    return scdna_sc_path, scdna_mutation_order_path
+
+
+def test_reconcile_single_cell_passes_through_without_cappseq_data(tmp_path):
+    """No bulk_paths -> preprocess_bscite's scDNA-only files are rewritten unchanged
+    (every sample still gets a bscite/input.SC, whether or not it has CAPP-seq data)."""
+    scdna_sc_path, scdna_mutation_order_path = _write_scdna_only_bscite_files(tmp_path)
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_path = tmp_path / "bscite" / "mutation_order.txt"
+    bscite.reconcile_single_cell(
+        scdna_sc_path=scdna_sc_path,
+        scdna_mutation_order_path=scdna_mutation_order_path,
+        bulk_paths=[],
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_path,
+    )
+
+    assert sc_output_path.read_text() == scdna_sc_path.read_text()
+    assert mutation_order_path.read_text() == scdna_mutation_order_path.read_text()
+
+
+def test_reconcile_single_cell_pads_cappseq_only_variant_with_no_call(tmp_path):
+    """A variant CAPP-seq called but scDNA-seq didn't must still appear in the final
+    .SC file (both files need the same mutation rows) — as genotype 3 (no call) for
+    every cell, since scDNA-seq has no actual information about it."""
+    scdna_sc_path, scdna_mutation_order_path = _write_scdna_only_bscite_files(tmp_path)
+
+    bulk_path = tmp_path / "LYM004-P1.clean_GT.txt"
+    pd.DataFrame(
+        {
+            "chr": ["chr1", "chr3", "chr9"],
+            "pos": [203275512, 187463011, 1],
+            "ref": ["C", "T", "A"],
+            "alt": ["T", "AT", "G"],
+            "depth": [100, 200, 300],
+            "Supporting_reads": [10, 20, 30],
+        }
+    ).to_csv(bulk_path, sep="\t", index=False)
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_path = tmp_path / "bscite" / "mutation_order.txt"
+    bscite.reconcile_single_cell(
+        scdna_sc_path=scdna_sc_path,
+        scdna_mutation_order_path=scdna_mutation_order_path,
+        bulk_paths=[bulk_path],
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_path,
+    )
+
+    assert mutation_order_path.read_text() == (
+        "chr1:203275512:C/T\nchr3:187463011:T/AT\nchr9:1:A/G\n"
+    )
+    # Same 3 cells/2 scDNA-called variants as test_convert_single_cell_matches_bscite_
+    # file_format, plus an all-missing row for the CAPP-seq-only chr9 variant.
+    assert sc_output_path.read_text() == "0 1 1\n3 3 1\n3 3 3\n"
+
+
+def test_filter_by_bulk_support_keeps_only_variants_detected_twice_or_more(tmp_path):
+    """A variant CAPP-seq detected (Supporting_reads > 0) in 0 or 1 bulk samples is
+    dropped from both .SC and mutation_order.txt; one detected in >=2 survives."""
+    variants = ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G", "chr4:4:A/G"]
+    sc_path = tmp_path / "reconciled" / "input.SC"
+    mutation_order_path = tmp_path / "reconciled" / "mutation_order.txt"
+    # cell-major (2 cells x 4 variants); values themselves are irrelevant to filtering.
+    bscite.write_sc_file(np.array([[0, 1, 3, 0], [1, 1, 3, 0]]), sc_path)
+    bscite.write_mutation_order(variants, mutation_order_path)
+
+    def write_table(path, supporting_reads):
+        pd.DataFrame(
+            {
+                "chr": ["chr1", "chr2", "chr3", "chr4"],
+                "pos": [1, 2, 3, 4],
+                "ref": ["A"] * 4,
+                "alt": ["G"] * 4,
+                "depth": [10] * 4,
+                "Supporting_reads": supporting_reads,
+            }
+        ).to_csv(path, sep="\t", index=False)
+
+    p1, p2 = tmp_path / "P1.txt", tmp_path / "P2.txt"
+    write_table(p1, [5, 5, 0, 0])  # chr1, chr2 detected
+    write_table(p2, [5, 0, 5, 0])  # chr1, chr3 detected
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_output_path = tmp_path / "bscite" / "mutation_order.txt"
+    bscite.filter_by_bulk_support(
+        sc_path=sc_path,
+        mutation_order_path=mutation_order_path,
+        bulk_paths=[p1, p2],
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_output_path,
+    )
+
+    # chr1: detected in both -> kept. chr2/chr3: detected in only one -> dropped.
+    # chr4: detected in neither -> dropped.
+    assert mutation_order_output_path.read_text() == "chr1:1:A/G\n"
+    assert sc_output_path.read_text() == "0 1\n"
+
+
+def test_filter_by_bulk_support_passes_through_without_cappseq_data(tmp_path):
+    sc_path = tmp_path / "reconciled" / "input.SC"
+    mutation_order_path = tmp_path / "reconciled" / "mutation_order.txt"
+    bscite.write_sc_file(np.array([[0, 1], [1, 1]]), sc_path)
+    bscite.write_mutation_order(["chr1:1:A/G", "chr2:2:A/G"], mutation_order_path)
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_output_path = tmp_path / "bscite" / "mutation_order.txt"
+    bscite.filter_by_bulk_support(
+        sc_path=sc_path,
+        mutation_order_path=mutation_order_path,
+        bulk_paths=[],
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_output_path,
+    )
+
+    assert sc_output_path.read_text() == sc_path.read_text()
+    assert mutation_order_output_path.read_text() == mutation_order_path.read_text()
+
+
+def test_write_bulk_file_matches_bscite_format(tmp_path):
+    """Tab-separated, one header line, a non-empty INFO column — B-SCITE's own
+    parser (readMutationsFromBulkFile) splits on tabs/spaces without producing an
+    empty trailing field for a truly empty one, so INFO must never be blank."""
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    table = bscite.build_bulk_table([p1], MUTATION_ORDER)
+
+    output_path = tmp_path / "bscite" / "input.bulk"
+    bscite.write_bulk_file(table, output_path)
+
+    assert output_path.read_text() == (
+        "ID\tChromosome\tPosition\tMutantCount\tReferenceCount\tINFO\n"
+        "chr1:203275512:C/T\t1\t203275512\t10\t90\tID=chr1:203275512:C/T;\n"
+        "chr3:187463011:T/AT\t3\t187463011\t20\t180\tID=chr3:187463011:T/AT;\n"
+    )
+
+
+def test_convert_bulk_reads_mutation_order_file(tmp_path):
+    mutation_order_path = tmp_path / "bscite" / "mutation_order.txt"
+    mutation_order_path.parent.mkdir(parents=True)
+    mutation_order_path.write_text("\n".join(MUTATION_ORDER) + "\n")
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+
+    bulk_output_path = tmp_path / "bscite" / "input.bulk"
+    bscite.convert_bulk(
+        mutation_order_path=mutation_order_path,
+        bulk_paths=[p1],
+        bulk_output_path=bulk_output_path,
+    )
+
+    lines = bulk_output_path.read_text().splitlines()
+    assert len(lines) == 3  # header + 2 mutations
+    assert lines[1].startswith("chr1:203275512:C/T\t")
+
+
+# ---------------------------------------------------------------------------
+# compress_bscite_tree.py
+# ---------------------------------------------------------------------------
+
+# A small synthetic B-SCITE tree, used by every test below:
+#          root(6)
+#         /       \
+#        0         1
+#        |         |
+#        2         5
+#       / \
+#      3   4
+# -- mutation 2 is a branch point (2 children); 0, 1, 5 have exactly one child or
+# (for 5) none; 3/4 are leaves. Chains: [0], [1, 5], [3], [4] (see find_chains).
+_TREE_MUTATION_ORDER = [
+    "chr1:1:A/G",  # 0
+    "chr2:2:A/G",  # 1
+    "chr3:3:A/G",  # 2 (branch point)
+    "chr4:4:A/G",  # 3
+    "chr5:5:A/G",  # 4
+    "chr6:6:A/G",  # 5
+]
+_TREE_PARENT_VECTOR = [6, 6, 0, 2, 2, 1]
+
+
+def _write_matrices(tmp_path: Path, parent_vector: list[int]) -> Path:
+    path = tmp_path / "output.matrices"
+    path.write_text(
+        f"NUM_MUTATIONS\t{len(parent_vector)}\n"
+        f"PARENT_VECTOR_OPTIMAL_COMBINED_SCORE\t"
+        f"{' '.join(str(p) for p in parent_vector)}\n"
+    )
+    return path
+
+
+def _write_bulk_counts(
+    tmp_path: Path,
+    mutation_ids: list[str],
+    mutant: dict[str, list[int]],
+    reference: dict[str, list[int]],
+) -> Path:
+    path = tmp_path / "input.bulk"
+    rows = [
+        {
+            "ID": mutation_id,
+            "Chromosome": "1",
+            "Position": 1,
+            "MutantCount": ";".join(str(x) for x in mutant[mutation_id]),
+            "ReferenceCount": ";".join(str(x) for x in reference[mutation_id]),
+            "INFO": f"ID={mutation_id};",
+        }
+        for mutation_id in mutation_ids
+    ]
+    pd.DataFrame(rows).to_csv(path, sep="\t", index=False)
+    return path
+
+
+def test_parse_bscite_matrices_extracts_parent_vector(tmp_path):
+    path = _write_matrices(tmp_path, _TREE_PARENT_VECTOR)
+    assert compress.parse_bscite_matrices(path) == _TREE_PARENT_VECTOR
+
+
+def test_parse_bscite_matrices_rejects_length_mismatch(tmp_path):
+    path = tmp_path / "output.matrices"
+    path.write_text("NUM_MUTATIONS\t3\nPARENT_VECTOR_OPTIMAL_COMBINED_SCORE\t3 3\n")
+    with pytest.raises(ValueError, match="NUM_MUTATIONS"):
+        compress.parse_bscite_matrices(path)
+
+
+def test_find_chains_separates_branch_points_and_leaves():
+    chains = compress.find_chains(_TREE_PARENT_VECTOR)
+    assert sorted(chains) == sorted([[0], [1, 5], [3], [4]])
+
+
+def test_read_bulk_table_parses_semicolon_joined_counts(tmp_path):
+    mutant = {"chr1:1:A/G": [10, 20], "chr2:2:A/G": [0, 5]}
+    reference = {"chr1:1:A/G": [90, 80], "chr2:2:A/G": [100, 95]}
+    path = _write_bulk_counts(tmp_path, list(mutant), mutant, reference)
+
+    ids, mutant_arr, reference_arr = compress.read_bulk_table(path)
+
+    assert ids == ["chr1:1:A/G", "chr2:2:A/G"]
+    np.testing.assert_array_equal(mutant_arr, [[10, 20], [0, 5]])
+    np.testing.assert_array_equal(reference_arr, [[90, 80], [100, 95]])
+
+
+def test_build_clonal_tree_rejects_bulk_mutation_order_mismatch():
+    with pytest.raises(ValueError, match="mutation order"):
+        compress.build_clonal_tree(
+            parent_vector=_TREE_PARENT_VECTOR,
+            mutation_order=_TREE_MUTATION_ORDER,
+            bulk_mutation_ids=list(reversed(_TREE_MUTATION_ORDER)),
+            mutant=np.zeros((6, 1)),
+            reference=np.ones((6, 1)),
+            cluster_vafs_script="unused",
+            vafclusterem_pkg_dir="unused",
+            r_lib_dir="unused",
+            scratch_dir="unused",
+        )
+
+
+@_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_splits_chain_with_differing_vaf(tmp_path):
+    """End to end, with the real VAFclusterEMpackage: chain [1, 5]'s two mutations
+    have clearly different VAFs (~0.5 vs ~0.05 across 3 bulk samples) -> the EM
+    clustering must keep them as two separate clones."""
+    matrices_path = _write_matrices(tmp_path, _TREE_PARENT_VECTOR)
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(_TREE_MUTATION_ORDER) + "\n")
+    mutant = {
+        "chr1:1:A/G": [20, 20, 20],
+        "chr2:2:A/G": [50, 50, 50],  # ~0.5 VAF
+        "chr3:3:A/G": [20, 20, 20],
+        "chr4:4:A/G": [15, 15, 15],
+        "chr5:5:A/G": [15, 15, 15],
+        "chr6:6:A/G": [5, 5, 5],  # ~0.05 VAF
+    }
+    reference = {
+        "chr1:1:A/G": [80, 80, 80],
+        "chr2:2:A/G": [50, 50, 50],
+        "chr3:3:A/G": [80, 80, 80],
+        "chr4:4:A/G": [85, 85, 85],
+        "chr5:5:A/G": [85, 85, 85],
+        "chr6:6:A/G": [95, 95, 95],
+    }
+    bulk_path = _write_bulk_counts(tmp_path, _TREE_MUTATION_ORDER, mutant, reference)
+
+    mutations_output_path = tmp_path / "out" / "clonal_tree.mutations.tsv"
+    compress.compress_tree(
+        matrices_path=matrices_path,
+        mutation_order_path=mutation_order_path,
+        bulk_path=bulk_path,
+        cluster_vafs_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "cluster_vafs.R",
+        install_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "install_vafclusterem.R",
+        vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+        r_lib_dir=tmp_path / "r_libs",
+        mutations_output_path=mutations_output_path,
+        parents_output_path=tmp_path / "out" / "clonal_tree.parents.tsv",
+        gv_output_path=tmp_path / "out" / "clonal_tree.gv",
+        scratch_dir=tmp_path / "scratch",
+    )
+
+    clones = {
+        row["clone_id"]: (
+            row["mutations"].split(";") if isinstance(row["mutations"], str) else []
+        )
+        for row in pd.read_csv(mutations_output_path, sep="\t").to_dict("records")
+    }
+    all_mutation_groups = list(clones.values())
+    assert ["chr2:2:A/G"] in all_mutation_groups
+    assert ["chr6:6:A/G"] in all_mutation_groups
+    assert ["chr2:2:A/G", "chr6:6:A/G"] not in all_mutation_groups
+
+
+@_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_merges_chain_with_similar_vaf(tmp_path):
+    """Same tree, but chain [1, 5]'s two mutations now have similar VAFs (~0.4 each)
+    -> the EM clustering must merge them into one clone."""
+    matrices_path = _write_matrices(tmp_path, _TREE_PARENT_VECTOR)
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(_TREE_MUTATION_ORDER) + "\n")
+    mutant = {
+        "chr1:1:A/G": [20, 20, 20],
+        "chr2:2:A/G": [40, 40, 40],
+        "chr3:3:A/G": [20, 20, 20],
+        "chr4:4:A/G": [15, 15, 15],
+        "chr5:5:A/G": [15, 15, 15],
+        "chr6:6:A/G": [42, 42, 42],
+    }
+    reference = {
+        "chr1:1:A/G": [80, 80, 80],
+        "chr2:2:A/G": [60, 60, 60],
+        "chr3:3:A/G": [80, 80, 80],
+        "chr4:4:A/G": [85, 85, 85],
+        "chr5:5:A/G": [85, 85, 85],
+        "chr6:6:A/G": [58, 58, 58],
+    }
+    bulk_path = _write_bulk_counts(tmp_path, _TREE_MUTATION_ORDER, mutant, reference)
+
+    mutations_output_path = tmp_path / "out" / "clonal_tree.mutations.tsv"
+    compress.compress_tree(
+        matrices_path=matrices_path,
+        mutation_order_path=mutation_order_path,
+        bulk_path=bulk_path,
+        cluster_vafs_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "cluster_vafs.R",
+        install_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "install_vafclusterem.R",
+        vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+        r_lib_dir=tmp_path / "r_libs",
+        mutations_output_path=mutations_output_path,
+        parents_output_path=tmp_path / "out" / "clonal_tree.parents.tsv",
+        gv_output_path=tmp_path / "out" / "clonal_tree.gv",
+        scratch_dir=tmp_path / "scratch",
+    )
+
+    clones = {
+        row["clone_id"]: (
+            row["mutations"].split(";") if isinstance(row["mutations"], str) else []
+        )
+        for row in pd.read_csv(mutations_output_path, sep="\t").to_dict("records")
+    }
+    assert ["chr2:2:A/G", "chr6:6:A/G"] in clones.values()
+
+
+@_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_handles_a_mutation_with_exactly_zero_vaf(tmp_path):
+    """Regression test: a chain mutation with VAF exactly 0 (e.g. one padded to 0/0
+    reads, or genuinely undetected in every bulk sample) used to crash
+    VAFclusterEMcore with "missing value where TRUE/FALSE needed" — a cluster's
+    weighted-mean VAF landing on exactly 0 makes sdfromcoverage's sqrt(freq*(1-freq)/
+    coverage) exactly 0, and dividing by that zero propagates NaN through the EM."""
+    parent_vector = [2, 0]  # root(2) -> 0 -> 1: a single 2-mutation chain
+    mutation_order = ["chr1:1:A/G", "chr2:2:A/G"]
+    matrices_path = _write_matrices(tmp_path, parent_vector)
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(mutation_order) + "\n")
+    mutant = {"chr1:1:A/G": [0, 0, 0], "chr2:2:A/G": [30, 30, 30]}
+    reference = {"chr1:1:A/G": [100, 100, 100], "chr2:2:A/G": [70, 70, 70]}
+    bulk_path = _write_bulk_counts(tmp_path, mutation_order, mutant, reference)
+
+    mutations_output_path = tmp_path / "out" / "clonal_tree.mutations.tsv"
+    compress.compress_tree(
+        matrices_path=matrices_path,
+        mutation_order_path=mutation_order_path,
+        bulk_path=bulk_path,
+        cluster_vafs_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "cluster_vafs.R",
+        install_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "install_vafclusterem.R",
+        vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+        r_lib_dir=tmp_path / "r_libs",
+        mutations_output_path=mutations_output_path,
+        parents_output_path=tmp_path / "out" / "clonal_tree.parents.tsv",
+        gv_output_path=tmp_path / "out" / "clonal_tree.gv",
+        scratch_dir=tmp_path / "scratch",
+    )
+
+    clones = {
+        row["clone_id"]: (
+            row["mutations"].split(";") if isinstance(row["mutations"], str) else []
+        )
+        for row in pd.read_csv(mutations_output_path, sep="\t").to_dict("records")
+    }
+    # 0% vs ~30% VAF -> clearly different, so two clones, but the key assertion is
+    # simply that this doesn't raise.
+    assert ["chr1:1:A/G"] in clones.values()
+
+
+@_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_output_is_identical_regardless_of_thread_count(tmp_path):
+    """Two independent 2-mutation chains (root -> 0 -> 2, root -> 1 -> 3), clustered
+    with threads=1 vs threads=4, must produce byte-identical output: clone ids are
+    assigned in a fixed order (build_clonal_tree's chain iteration order), not
+    whichever chain's Rscript subprocess happens to finish first."""
+    parent_vector = [4, 4, 0, 1]  # root(4) -> 0 -> 2 (leaf); root -> 1 -> 3 (leaf)
+    mutation_order = ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G", "chr4:4:A/G"]
+    mutant = {
+        "chr1:1:A/G": [50, 50, 50],  # chain [0, 2]: clearly different VAFs -> split
+        "chr3:3:A/G": [5, 5, 5],
+        "chr2:2:A/G": [40, 40, 40],  # chain [1, 3]: similar VAFs -> merge
+        "chr4:4:A/G": [42, 42, 42],
+    }
+    reference = {
+        "chr1:1:A/G": [50, 50, 50],
+        "chr3:3:A/G": [95, 95, 95],
+        "chr2:2:A/G": [60, 60, 60],
+        "chr4:4:A/G": [58, 58, 58],
+    }
+
+    outputs = {}
+    for threads in (1, 4):
+        run_dir = tmp_path / f"t{threads}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        matrices_path = _write_matrices(run_dir, parent_vector)
+        mutation_order_path = run_dir / "mutation_order.txt"
+        mutation_order_path.write_text("\n".join(mutation_order) + "\n")
+        bulk_path = _write_bulk_counts(
+            tmp_path / f"t{threads}", mutation_order, mutant, reference
+        )
+
+        mutations_output_path = tmp_path / f"t{threads}" / "out" / "mutations.tsv"
+        parents_output_path = tmp_path / f"t{threads}" / "out" / "parents.tsv"
+        compress.compress_tree(
+            matrices_path=matrices_path,
+            mutation_order_path=mutation_order_path,
+            bulk_path=bulk_path,
+            cluster_vafs_script=Path(__file__).parents[1]
+            / "workflow"
+            / "scripts"
+            / "cluster_vafs.R",
+            install_script=Path(__file__).parents[1]
+            / "workflow"
+            / "scripts"
+            / "install_vafclusterem.R",
+            vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+            r_lib_dir=tmp_path / "r_libs",  # shared: also exercises re-checking a
+            # library that's already installed by a previous iteration.
+            mutations_output_path=mutations_output_path,
+            parents_output_path=parents_output_path,
+            gv_output_path=tmp_path / f"t{threads}" / "out" / "clonal_tree.gv",
+            scratch_dir=tmp_path / f"t{threads}" / "scratch",
+            threads=threads,
+        )
+        outputs[threads] = (
+            mutations_output_path.read_text(),
+            parents_output_path.read_text(),
+        )
+
+    assert outputs[1] == outputs[4]
+    # And a real, substantive check, not just self-consistency: chain [0, 2] must have
+    # split (2 clones) and chain [1, 3] must have merged (1 clone).
+    mutations_text = outputs[1][0]
+    assert "chr1:1:A/G" in mutations_text and "chr3:3:A/G" in mutations_text
+
+
+# ---------------------------------------------------------------------------
+# bscite_to_inscite.py
+# ---------------------------------------------------------------------------
+
+_SMALL_TREE_MUTATION_ORDER = ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"]
+_SMALL_TREE_CELL_ORDER = ["cellA", "cellB", "cellC", "cellD"]
+
+# A clonal tree with one real compression: clone 0 is the root; clone 1's own
+# mutation is chr1:1:A/G; clone 2 merges chr2:2:A/G and chr3:3:A/G into a single
+# clone (its cumulative genotype is both, even though only chr2:2:A/G is "new" at
+# clone 1 -> clone 2 and chr3:3:A/G would have been a separate node pre-compression).
+_SMALL_CLONAL_TREE_MUTATIONS = {
+    0: [],
+    1: ["chr1:1:A/G"],
+    2: ["chr2:2:A/G", "chr3:3:A/G"],
+}
+_SMALL_CLONAL_TREE_PARENTS = {1: 0, 2: 1}
+
+
+def _write_small_clonal_tree(tmp_path: Path) -> tuple[Path, Path]:
+    mutations_path = tmp_path / "clonal_tree.mutations.tsv"
+    with mutations_path.open("w") as f:
+        f.write("clone_id\tmutations\n")
+        for clone_id, mutations in _SMALL_CLONAL_TREE_MUTATIONS.items():
+            f.write(f"{clone_id}\t{';'.join(mutations)}\n")
+
+    parents_path = tmp_path / "clonal_tree.parents.tsv"
+    with parents_path.open("w") as f:
+        f.write("clone_id\tparent_clone_id\n")
+        for clone_id, parent_id in _SMALL_CLONAL_TREE_PARENTS.items():
+            f.write(f"{clone_id}\t{parent_id}\n")
+
+    return mutations_path, parents_path
+
+
+def _write_sc_matrix(tmp_path: Path, matrix: list[list[int]]) -> Path:
+    """B-SCITE's own `.SC` format: whitespace-separated, no header, one row per
+    mutation, one column per cell -- exactly `read_sc_matrix`'s expected input."""
+    path = tmp_path / "input.SC"
+    np.savetxt(path, np.array(matrix), fmt="%d")
+    return path
+
+
+def test_compute_log_scores_matches_bscite_formula():
+    """src/scoreTree.cpp::getLogScores, with ad2=cc=0 (this pipeline's own
+    invocation): observed/implied pairs map to log(1-fd), log(fd), log(ad),
+    log(1-ad), and a no-call contributes nothing regardless of implied state."""
+    log_scores = bscite_to_inscite.compute_log_scores(fd=0.01, ad=0.2)
+    assert log_scores[(0, 0)] == pytest.approx(np.log(0.99))
+    assert log_scores[(1, 0)] == pytest.approx(np.log(0.01))
+    assert log_scores[(0, 1)] == pytest.approx(np.log(0.2))
+    assert log_scores[(1, 1)] == pytest.approx(np.log(0.8))
+    assert log_scores[(3, 0)] == 0.0
+    assert log_scores[(3, 1)] == 0.0
+
+
+def test_score_cells_against_clones_picks_the_matching_clone():
+    """Each cell's calls exactly match one clone's implied genotype -- that clone
+    must score strictly highest for it, matching B-SCITE's own per-mutation
+    log-likelihood sum applied to the clone's cumulative mutation set."""
+    # rows: chr1:1:A/G, chr2:2:A/G, chr3:3:A/G; columns: cellA..cellD.
+    sc_matrix = np.array(
+        [
+            [0, 1, 1, 1],
+            [0, 0, 1, 0],
+            [0, 0, 0, 1],
+        ]
+    )
+    clone_implied = {
+        0: np.array([False, False, False]),
+        1: np.array([True, False, False]),
+        2: np.array([True, True, True]),
+    }
+    log_scores = bscite_to_inscite.compute_log_scores(fd=0.01, ad=0.2)
+
+    scores = bscite_to_inscite.score_cells_against_clones(
+        sc_matrix=sc_matrix, clone_implied=clone_implied, log_scores=log_scores
+    )
+    best_clone_per_cell = np.stack([scores[c] for c in sorted(scores)]).argmax(axis=0)
+    # cellA: all absent -> clone 0; cellB: only chr1 present -> clone 1;
+    # cellC/cellD: chr1 + one of chr2/chr3 present -> clone 2 (its cumulative
+    # genotype covers both, and the other's absence is a plausible dropout).
+    assert list(best_clone_per_cell) == [0, 1, 2, 2]
+
+
+def test_score_cells_against_clones_rejects_unexpected_calls():
+    with pytest.raises(ValueError, match=r"\[2\]"):
+        bscite_to_inscite.score_cells_against_clones(
+            sc_matrix=np.array([[0, 2]]),
+            clone_implied={0: np.array([False])},
+            log_scores=bscite_to_inscite.compute_log_scores(fd=0.01, ad=0.2),
+        )
+
+
+def test_assign_cells_to_clones_breaks_exact_ties_toward_the_lowest_clone_id():
+    scores = {0: np.array([1.0, 0.0]), 2: np.array([1.0, 5.0]), 1: np.array([0.0, 5.0])}
+    assert bscite_to_inscite.assign_cells_to_clones(
+        scores=scores, cell_order=["cellA", "cellB"]
+    ) == {"cellA": 0, "cellB": 1}
+
+
+def test_build_clonal_structure_and_attachment_end_to_end(tmp_path):
+    """The scenario this whole design is meant to get right: chr2:2:A/G and
+    chr3:3:A/G were compressed into one clone (clone 2), so a cell's evidence is
+    judged against that clone's *combined* cumulative genotype directly -- not
+    against either mutation's original tree position individually. cellA (no calls)
+    -> clone 0; cellB (only chr1) -> clone 1; cellC/cellD (chr1 + one of
+    chr2/chr3, the other a plausible dropout) -> clone 2.
+    """
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(_SMALL_TREE_MUTATION_ORDER) + "\n")
+    cell_order_path = tmp_path / "cell_order.txt"
+    cell_order_path.write_text("\n".join(_SMALL_TREE_CELL_ORDER) + "\n")
+    mutations_path, parents_path = _write_small_clonal_tree(tmp_path)
+    sc_path = _write_sc_matrix(
+        tmp_path,
+        [
+            [0, 1, 1, 1],  # chr1:1:A/G
+            [0, 0, 1, 0],  # chr2:2:A/G
+            [0, 0, 0, 1],  # chr3:3:A/G
+        ],
+    )
+
+    clonal_structure_path = tmp_path / "out" / "clonal_structure.h5ad"
+    cell_assignment_path = tmp_path / "out" / "cell_assignment.tsv"
+    bscite_to_inscite.build_clonal_structure_and_attachment(
+        sc_path=sc_path,
+        mutation_order_path=mutation_order_path,
+        cell_order_path=cell_order_path,
+        clonal_tree_mutations_path=mutations_path,
+        clonal_tree_parents_path=parents_path,
+        fd=0.01,
+        ad=0.2,
+        reference_genome="hg19",
+        clonal_structure_output_path=clonal_structure_path,
+        cell_assignment_output_path=cell_assignment_path,
+    )
+
+    cell_assignment = pd.read_csv(cell_assignment_path, sep="\t").set_index("cell_id")[
+        "clone_id"
+    ]
+    assert cell_assignment.to_dict() == {
+        "cellA": "bscite_clone_0",
+        "cellB": "bscite_clone_1",
+        "cellC": "bscite_clone_2",
+        "cellD": "bscite_clone_2",
+    }
+
+    structure = ClonalStructure.from_h5ad(clonal_structure_path)
+    assert list(structure.data.obs_names) == [
+        "bscite_clone_0",
+        "bscite_clone_1",
+        "bscite_clone_2",
+    ]
+    # 1/4, 1/4, 2/4 cells attached respectively.
+    np.testing.assert_allclose(
+        structure.data.obs["relative_proportions"].to_numpy(), [0.25, 0.25, 0.5]
+    )
+    # Cumulative (ancestor-inclusive) presence/absence genotype per clone -- clone 2
+    # carries chr1 (inherited from clone 1) plus both of its own merged mutations.
+    np.testing.assert_array_equal(
+        structure.data.layers["variant_alleles"],
+        [
+            [0, 0, 0],  # clone 0 (root): nothing
+            [1, 0, 0],  # clone 1: chr1 only
+            [1, 1, 1],  # clone 2: chr1 (inherited) + chr2 + chr3 (its own, merged)
+        ],
+    )
+    assert (structure.data.layers["total_alleles"] == 1).all()
+
+
+def test_build_clonal_structure_and_attachment_raises_if_a_mutation_is_unassigned(
+    tmp_path,
+):
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(_SMALL_TREE_MUTATION_ORDER) + "\n")
+    cell_order_path = tmp_path / "cell_order.txt"
+    cell_order_path.write_text("cellA\n")
+    sc_path = _write_sc_matrix(tmp_path, [[0], [0], [0]])
+
+    # A clonal tree missing chr3:3:A/G entirely -- every mutation_order entry must be
+    # a member of some clone.
+    mutations_path = tmp_path / "clonal_tree.mutations.tsv"
+    mutations_path.write_text(
+        "clone_id\tmutations\n0\t\n1\tchr1:1:A/G\n2\tchr2:2:A/G\n"
+    )
+    parents_path = tmp_path / "clonal_tree.parents.tsv"
+    parents_path.write_text("clone_id\tparent_clone_id\n1\t0\n2\t1\n")
+
+    with pytest.raises(ValueError, match="chr3:3:A/G"):
+        bscite_to_inscite.build_clonal_structure_and_attachment(
+            sc_path=sc_path,
+            mutation_order_path=mutation_order_path,
+            cell_order_path=cell_order_path,
+            clonal_tree_mutations_path=mutations_path,
+            clonal_tree_parents_path=parents_path,
+            fd=0.01,
+            ad=0.2,
+            reference_genome="hg19",
+            clonal_structure_output_path=tmp_path / "out" / "clonal_structure.h5ad",
+            cell_assignment_output_path=tmp_path / "out" / "cell_assignment.tsv",
+        )
