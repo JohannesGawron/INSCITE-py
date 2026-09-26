@@ -37,7 +37,9 @@ CAPP-seq becomes `0` mutant / `0` reference reads for every bulk sample (the lat
 After reconciliation, `filter_by_bulk_support` drops variants CAPP-seq detected
 (mutant-read support > 0) in fewer than `MIN_BULK_SAMPLES_DETECTED` bulk samples — a
 variant seen in at most one sample is more likely panel noise than a real, trackable
-mutation. Also a pass-through with no CAPP-seq data.
+mutation. Also a pass-through with no CAPP-seq data, or with fewer bulk samples than
+`MIN_BULK_SAMPLES_DETECTED` to begin with (the filter isn't meaningful otherwise —
+see that function's own docstring); raises if every variant ends up filtered out.
 
 Kept free of `inscite_py` imports so it runs in the workflow's lightweight conda env;
 `tests/test_workflow.py` checks its output.
@@ -330,13 +332,24 @@ def filter_by_bulk_support(
     """Read `reconcile_single_cell`'s `.SC`/mutation-order files and drop any variant
     with mutant-read support (`variant_alleles > 0`) in fewer than
     `MIN_BULK_SAMPLES_DETECTED` of `bulk_paths` — including one detected in none of
-    them (e.g. a variant only scDNA-seq called; see `reconcile_single_cell`). With no
-    `bulk_paths`, this is a pass-through: there's no bulk data to filter against.
+    them (e.g. a variant only scDNA-seq called; see `reconcile_single_cell`).
+
+    A "seen in >= N samples" filter isn't meaningful with fewer than N samples to
+    check in the first place (with exactly one bulk table, every variant it detects
+    would trivially have "support in 1 of 1 samples" and the threshold could never be
+    met, dropping everything) — so this is a pass-through, same as with no
+    `bulk_paths` at all, whenever there are fewer than `MIN_BULK_SAMPLES_DETECTED`
+    bulk tables to begin with.
+
+    Raises:
+        ValueError: if every variant is filtered out (there were enough bulk samples
+            to apply the filter, but none passed it) — nothing meaningful would be
+            left to run B-SCITE on.
     """
     mutation_order = Path(mutation_order_path).read_text().splitlines()
     calls = read_sc_calls(sc_path, n_mutations=len(mutation_order))
 
-    if bulk_paths:
+    if len(bulk_paths) >= MIN_BULK_SAMPLES_DETECTED:
         tables = [
             read_cappseq_bulk_table(p).reindex(mutation_order, fill_value=0)
             for p in bulk_paths
@@ -347,6 +360,12 @@ def filter_by_bulk_support(
         keep = samples_detected >= MIN_BULK_SAMPLES_DETECTED
         mutation_order = [v for v, k in zip(mutation_order, keep) if k]
         calls = calls[keep]
+        if not mutation_order:
+            raise ValueError(
+                f"filter_by_bulk_support dropped every variant: none had mutant-read "
+                f"support in >= {MIN_BULK_SAMPLES_DETECTED} of {len(bulk_paths)} bulk "
+                "sample(s)."
+            )
 
     write_sc_file(calls.T, sc_output_path)
     write_mutation_order(mutation_order, mutation_order_output_path)

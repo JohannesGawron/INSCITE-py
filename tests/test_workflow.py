@@ -500,6 +500,75 @@ def test_filter_by_bulk_support_passes_through_without_cappseq_data(tmp_path):
     assert mutation_order_output_path.read_text() == mutation_order_path.read_text()
 
 
+def test_filter_by_bulk_support_passes_through_with_a_single_bulk_sample(tmp_path):
+    """Regression test: with exactly one bulk table, "support in >= 2 samples" can
+    never be true for any variant (there's only one sample to check) -- applying the
+    threshold anyway would silently drop every variant. A single sample is too few
+    to apply this filter meaningfully at all, so it's a pass-through instead, same as
+    zero samples."""
+    sc_path = tmp_path / "reconciled" / "input.SC"
+    mutation_order_path = tmp_path / "reconciled" / "mutation_order.txt"
+    bscite.write_sc_file(np.array([[0, 1], [1, 1]]), sc_path)
+    bscite.write_mutation_order(["chr1:1:A/G", "chr2:2:A/G"], mutation_order_path)
+
+    p1 = tmp_path / "P1.txt"
+    pd.DataFrame(
+        {
+            "chr": ["chr1", "chr2"],
+            "pos": [1, 2],
+            "ref": ["A", "A"],
+            "alt": ["G", "G"],
+            "depth": [10, 10],
+            "Supporting_reads": [5, 5],  # detected in this one sample
+        }
+    ).to_csv(p1, sep="\t", index=False)
+
+    sc_output_path = tmp_path / "bscite" / "input.SC"
+    mutation_order_output_path = tmp_path / "bscite" / "mutation_order.txt"
+    bscite.filter_by_bulk_support(
+        sc_path=sc_path,
+        mutation_order_path=mutation_order_path,
+        bulk_paths=[p1],
+        sc_output_path=sc_output_path,
+        mutation_order_output_path=mutation_order_output_path,
+    )
+
+    assert sc_output_path.read_text() == sc_path.read_text()
+    assert mutation_order_output_path.read_text() == mutation_order_path.read_text()
+
+
+def test_filter_by_bulk_support_raises_if_every_variant_is_filtered_out(tmp_path):
+    sc_path = tmp_path / "reconciled" / "input.SC"
+    mutation_order_path = tmp_path / "reconciled" / "mutation_order.txt"
+    bscite.write_sc_file(np.array([[0, 1]]), sc_path)
+    bscite.write_mutation_order(["chr1:1:A/G", "chr2:2:A/G"], mutation_order_path)
+
+    def write_table(path, supporting_reads):
+        pd.DataFrame(
+            {
+                "chr": ["chr1", "chr2"],
+                "pos": [1, 2],
+                "ref": ["A", "A"],
+                "alt": ["G", "G"],
+                "depth": [10, 10],
+                "Supporting_reads": supporting_reads,
+            }
+        ).to_csv(path, sep="\t", index=False)
+
+    p1, p2 = tmp_path / "P1.txt", tmp_path / "P2.txt"
+    write_table(p1, [0, 0])  # neither variant detected in either sample
+    write_table(p2, [0, 0])
+
+    with pytest.raises(ValueError, match="dropped every variant"):
+        bscite.filter_by_bulk_support(
+            sc_path=sc_path,
+            mutation_order_path=mutation_order_path,
+            bulk_paths=[p1, p2],
+            sc_output_path=tmp_path / "bscite" / "input.SC",
+            mutation_order_output_path=tmp_path / "bscite" / "mutation_order.txt",
+        )
+
+
 def test_write_bulk_file_matches_bscite_format(tmp_path):
     """Tab-separated, one header line, a non-empty INFO column — B-SCITE's own
     parser (readMutationsFromBulkFile) splits on tabs/spaces without producing an
