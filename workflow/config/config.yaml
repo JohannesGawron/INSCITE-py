@@ -20,6 +20,15 @@ bscite_params:
   r: 1 # number of independent MCMC repeats
   l: 20000 # number of MCMC loops per repeat
 
+# compress_bscite_tree's own parameters (not B-SCITE's own MCMC search above).
+# Uncomment max_clusters_per_chain to cap how many clusters VAFclusterEM's
+# bestAICsearch will try per chain (matching B-SCITE's own VAFclusterEMpackage
+# command-line example's third argument) -- left unset, bestAICsearch tries up to
+# one cluster per mutation in the chain, which on real, noisy bulk data tends to
+# barely compress at all (see compress_bscite_tree.py's module docstring for why).
+compress_bscite_params:
+  max_clusters_per_chain: 4
+
 # One entry per MONDRIAN library to convert. Libraries whose COMPASS run failed (the
 # cell-assignment file is only an error message) make the rule fail — leave them out.
 # `cappseq_patient` is optional — set it only once you know which CAPP-seq patient ID

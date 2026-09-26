@@ -7,9 +7,11 @@ Pipeline: mondrian_to_single_cell -> preprocess_bscite (scDNA-only) -> reconcile
 (merges in CAPP-seq variants, if configured) -> filter_bscite_variants (drops variants
 with weak CAPP-seq support, if configured) -> preprocess_bscite_bulk (CAPP-seq only, if
 configured) -> run_bscite (if configured) -> compress_bscite_tree (if configured;
-compresses B-SCITE's mutation tree into a clonal tree). reconcile_bscite is the one
-explicit step where the two datasets meet — preprocess_bscite's own output never
-depends on CAPP-seq config.
+compresses B-SCITE's mutation tree into a clonal tree) -> bscite_clonal_structure (if
+configured; converts the clonal tree into an INSCITE ClonalStructure + cell
+assignment) -> render_clonal_tree (if configured; renders the clonal tree to a PNG).
+reconcile_bscite is the one explicit step where the two datasets meet —
+preprocess_bscite's own output never depends on CAPP-seq config.
 
     pixi run -e workflow snakemake --cores 4
 """
@@ -102,6 +104,11 @@ rule all:
         ],
         [
             OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_structure.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_tree.png"
             for patient, sample, library in sorted(SAMPLES)
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
@@ -273,6 +280,11 @@ rule compress_bscite_tree:
     slow, so this benefits from actual parallelism, not just from `snakemake --cores`
     happening to be high. Override with `--set-threads compress_bscite_tree=N` if 8
     doesn't match what you requested via sbatch.
+
+    `compress_bscite_params.max_clusters_per_chain` (config, default unset = no cap)
+    caps how many clusters VAFclusterEM's `bestAICsearch` will try per chain — see
+    compress_bscite_tree.py's module docstring for why an uncapped search tends to
+    barely compress real, noisy bulk data at all.
     """
     input:
         matrices=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.matrices",
@@ -284,6 +296,9 @@ rule compress_bscite_tree:
         gv=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.gv",
     params:
         bscite_executable=config["bscite_executable"],
+        max_clusters_per_chain=config.get("compress_bscite_params", {}).get(
+            "max_clusters_per_chain"
+        ),
     threads: 8
     script:
         "scripts/compress_bscite_tree.py"
@@ -332,3 +347,16 @@ rule bscite_clonal_structure:
         ad=config.get("bscite_params", {}).get("ad", 0.2),
     script:
         "scripts/bscite_to_inscite.py"
+
+
+rule render_clonal_tree:
+    """Renders the compressed clonal tree (compress_bscite_tree's own `.gv`
+    convention) to a PNG via Graphviz's `dot`, for quick visual inspection without
+    needing a separate Graphviz install/viewer.
+    """
+    input:
+        gv=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.gv",
+    output:
+        png=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.png",
+    shell:
+        "dot -Tpng {input.gv} -o {output.png}"

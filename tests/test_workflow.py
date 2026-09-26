@@ -651,6 +651,168 @@ def test_compress_tree_splits_chain_with_differing_vaf(tmp_path):
 
 
 @_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_max_clusters_per_chain_forces_a_merge(tmp_path):
+    """Same tree and clearly-different-VAF data as
+    test_compress_tree_splits_chain_with_differing_vaf (which would otherwise split
+    chain [1, 5] into two clones) -- but with max_clusters_per_chain=1, bestAICsearch
+    is never even allowed to try k=2, so the chain must collapse into one clone
+    despite the data supporting a split."""
+    matrices_path = _write_matrices(tmp_path, _TREE_PARENT_VECTOR)
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(_TREE_MUTATION_ORDER) + "\n")
+    mutant = {
+        "chr1:1:A/G": [20, 20, 20],
+        "chr2:2:A/G": [50, 50, 50],  # ~0.5 VAF
+        "chr3:3:A/G": [20, 20, 20],
+        "chr4:4:A/G": [15, 15, 15],
+        "chr5:5:A/G": [15, 15, 15],
+        "chr6:6:A/G": [5, 5, 5],  # ~0.05 VAF
+    }
+    reference = {
+        "chr1:1:A/G": [80, 80, 80],
+        "chr2:2:A/G": [50, 50, 50],
+        "chr3:3:A/G": [80, 80, 80],
+        "chr4:4:A/G": [85, 85, 85],
+        "chr5:5:A/G": [85, 85, 85],
+        "chr6:6:A/G": [95, 95, 95],
+    }
+    bulk_path = _write_bulk_counts(tmp_path, _TREE_MUTATION_ORDER, mutant, reference)
+
+    mutations_output_path = tmp_path / "out" / "clonal_tree.mutations.tsv"
+    compress.compress_tree(
+        matrices_path=matrices_path,
+        mutation_order_path=mutation_order_path,
+        bulk_path=bulk_path,
+        cluster_vafs_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "cluster_vafs.R",
+        install_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "install_vafclusterem.R",
+        vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+        r_lib_dir=tmp_path / "r_libs",
+        mutations_output_path=mutations_output_path,
+        parents_output_path=tmp_path / "out" / "clonal_tree.parents.tsv",
+        gv_output_path=tmp_path / "out" / "clonal_tree.gv",
+        scratch_dir=tmp_path / "scratch",
+        max_clusters_per_chain=1,
+    )
+
+    clones = {
+        row["clone_id"]: (
+            row["mutations"].split(";") if isinstance(row["mutations"], str) else []
+        )
+        for row in pd.read_csv(mutations_output_path, sep="\t").to_dict("records")
+    }
+    assert ["chr2:2:A/G", "chr6:6:A/G"] in clones.values()
+
+
+def test_cluster_chain_rejects_non_positive_max_clusters_per_chain():
+    with pytest.raises(ValueError, match="max_clusters_per_chain"):
+        compress.cluster_chain(
+            chain_mutation_ids=["chr1:1:A/G", "chr2:2:A/G"],
+            mutant=np.zeros((2, 1)),
+            reference=np.ones((2, 1)),
+            cluster_vafs_script="unused",
+            vafclusterem_pkg_dir="unused",
+            r_lib_dir="unused",
+            scratch_dir="unused",
+            max_clusters_per_chain=0,
+        )
+
+
+@_SKIP_COMPRESS_INTEGRATION
+def test_compress_tree_merges_non_contiguous_same_cluster_mutations(tmp_path):
+    """Regression test for the bug reported after enabling max_clusters_per_chain:
+    a single 4-mutation chain (root -> 0 -> 1 -> 2 -> 3, no other branch points) with
+    VAFs that alternate between two clearly distinct levels (~0.5, ~0.1, ~0.5, ~0.1)
+    -- so the EM should assign the two high-VAF mutations (0, 2) one cluster and the
+    two low-VAF mutations (1, 3) the other, even though same-cluster mutations are
+    NOT tree-adjacent. Merging only tree-adjacent same-cluster runs (the old,
+    buggy behavior) would keep all 4 as separate clones; grouping by cluster id
+    regardless of position must collapse them into exactly 2 chain clones, the
+    higher-VAF one closer to the root.
+    """
+    parent_vector = [4, 0, 1, 2]
+    mutation_order = ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G", "chr4:4:A/G"]
+    matrices_path = _write_matrices(tmp_path, parent_vector)
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("\n".join(mutation_order) + "\n")
+    mutant = {
+        "chr1:1:A/G": [50, 50, 50],  # ~0.5 VAF
+        "chr2:2:A/G": [10, 10, 10],  # ~0.1 VAF
+        "chr3:3:A/G": [48, 48, 48],  # ~0.48 VAF -- clearly grouped with chr1, not chr2
+        "chr4:4:A/G": [11, 11, 11],  # ~0.11 VAF -- clearly grouped with chr2
+    }
+    reference = {
+        "chr1:1:A/G": [50, 50, 50],
+        "chr2:2:A/G": [90, 90, 90],
+        "chr3:3:A/G": [52, 52, 52],
+        "chr4:4:A/G": [89, 89, 89],
+    }
+    bulk_path = _write_bulk_counts(tmp_path, mutation_order, mutant, reference)
+
+    mutations_output_path = tmp_path / "out" / "clonal_tree.mutations.tsv"
+    parents_output_path = tmp_path / "out" / "clonal_tree.parents.tsv"
+    compress.compress_tree(
+        matrices_path=matrices_path,
+        mutation_order_path=mutation_order_path,
+        bulk_path=bulk_path,
+        cluster_vafs_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "cluster_vafs.R",
+        install_script=Path(__file__).parents[1]
+        / "workflow"
+        / "scripts"
+        / "install_vafclusterem.R",
+        vafclusterem_pkg_dir=_BSCITE_VAFCLUSTEREM_PKG_DIR,
+        r_lib_dir=tmp_path / "r_libs",
+        mutations_output_path=mutations_output_path,
+        parents_output_path=parents_output_path,
+        gv_output_path=tmp_path / "out" / "clonal_tree.gv",
+        scratch_dir=tmp_path / "scratch",
+    )
+
+    mutations_df = pd.read_csv(mutations_output_path, sep="\t", keep_default_na=False)
+    clone_mutations = {
+        int(row.clone_id): (row.mutations.split(";") if row.mutations else [])
+        for row in mutations_df.itertuples()
+    }
+    # Exactly 3 clones total: the root, plus one per real VAF cluster -- not 5 (root
+    # + one per mutation), which is what the old contiguous-only merge produced.
+    assert len(clone_mutations) == 3
+    non_root_groups = sorted(
+        (frozenset(mutations) for mutations in clone_mutations.values() if mutations),
+        key=len,
+    )
+    assert non_root_groups == [
+        frozenset({"chr1:1:A/G", "chr3:3:A/G"}),
+        frozenset({"chr2:2:A/G", "chr4:4:A/G"}),
+    ]
+
+    # The higher-VAF group (chr1/chr3) must be the parent of the lower-VAF one
+    # (chr2/chr4), not the other way around.
+    parents_df = pd.read_csv(parents_output_path, sep="\t")
+    clone_parent = {
+        int(row.clone_id): int(row.parent_clone_id) for row in parents_df.itertuples()
+    }
+    high_vaf_clone = next(
+        cid
+        for cid, muts in clone_mutations.items()
+        if set(muts) == {"chr1:1:A/G", "chr3:3:A/G"}
+    )
+    low_vaf_clone = next(
+        cid
+        for cid, muts in clone_mutations.items()
+        if set(muts) == {"chr2:2:A/G", "chr4:4:A/G"}
+    )
+    assert clone_parent[low_vaf_clone] == high_vaf_clone
+
+
+@_SKIP_COMPRESS_INTEGRATION
 def test_compress_tree_merges_chain_with_similar_vaf(tmp_path):
     """Same tree, but chain [1, 5]'s two mutations now have similar VAFs (~0.4 each)
     -> the EM clustering must merge them into one clone."""

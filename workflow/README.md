@@ -21,6 +21,7 @@ results/{patient}/{sample}/{library}/bscite/output.newick
 results/{patient}/{sample}/{library}/bscite/clonal_tree.mutations.tsv       # compressed clonal tree; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/clonal_tree.parents.tsv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
+results/{patient}/{sample}/{library}/bscite/clonal_tree.png                 # rendered clonal_tree.gv; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/clonal_structure.h5ad           # INSCITE ClonalStructure; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/cell_assignment.tsv            # cell -> clone, for SingleCellData.set_cell_assignment
 ```
@@ -29,9 +30,9 @@ Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `re
 (merges in CAPP-seq variants, if configured — the one explicit step where the two datasets
 meet) → `filter_bscite_variants` (drops variants with weak CAPP-seq support, if configured)
 → `preprocess_bscite_bulk` (CAPP-seq only, if configured) → `run_bscite` (if configured) →
-`compress_bscite_tree` (if configured) → `bscite_clonal_structure` (if configured).
-`preprocess_bscite`'s own output never depends on CAPP-seq config — see "Reconciliation"
-below.
+`compress_bscite_tree` (if configured) → `bscite_clonal_structure` (if configured) →
+`render_clonal_tree` (if configured). `preprocess_bscite`'s own output never depends on
+CAPP-seq config — see "Reconciliation" below.
 
 List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
 
@@ -147,6 +148,19 @@ ids; clone `0` is always the root, with no members), `clonal_tree.parents.tsv` (
 `parent_clone_id` — the root has no row), and `clonal_tree.gv` (Graphviz, for
 visualization, matching B-SCITE's own `.gv` convention).
 
+**Controlling how much a chain compresses:** left alone, `bestAICsearch` tries every
+cluster count up to a chain's own length and picks whichever minimizes its AIC — a
+weak, `+1`-per-cluster complexity penalty (not the standard `+2`) that, combined with
+realistically high per-chain read coverage, tends to bias the search toward maximal
+fragmentation on real, noisy bulk data (e.g. 255 mutations collapsing into 250
+clones — barely any compression at all). `compress_bscite_params.
+max_clusters_per_chain` (config, unset by default) caps `bestAICsearch`'s own search
+range per chain, matching B-SCITE's own `VAFclusterEMpackage/commandLineExample.txt`
+convention (`Rscript clusterVAFs.R example.input example.output 8` — the `8` is this
+same cap); a chain longer than the cap can still only merge down to the cap's cluster
+count, trading away some bulk-VAF-driven resolution for a smaller, more interpretable
+tree.
+
 **Performance:** chains are independent, so they're clustered concurrently, one
 `Rscript` subprocess per chain at a time, up to the rule's `threads` (8 by default —
 override with `--set-threads compress_bscite_tree=N`). This matters in practice: on
@@ -199,3 +213,10 @@ using `bscite/input.SC` and the same `fd`/`ad` error rates `run_bscite` itself w
 invoked with. A cell's clone is whichever scores highest; an exact tie (vanishingly
 unlikely with continuous log-scores) breaks toward the lowest clone id.
 `relative_proportions` is the fraction of cells assigned to each clone this way.
+
+## Rendering the clonal tree
+
+`render_clonal_tree` renders `clonal_tree.gv` to `clonal_tree.png` via Graphviz's
+`dot` (the `graphviz` pixi package, not a Python binding — just the CLI), for a quick
+visual check of tree size/shape without needing a separate Graphviz install or
+viewer.

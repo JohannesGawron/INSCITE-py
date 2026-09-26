@@ -12,8 +12,17 @@ each mutation's bulk VAF, via `cluster_vafs.R` — installed into a pipeline-loc
 library exactly as B-SCITE's own README prescribes, since `bestAICsearch`'s
 `VAFclusterEM::VAFclusterEM(...)` namespace-qualified call needs the package actually
 installed, not just its `.R` files sourced) decides, from the data, which of a chain's
-mutations actually belong to the same clone; consecutive mutations assigned the same
-cluster collapse into one clonal-tree node.
+mutations actually belong to the same clone; every mutation assigned the same cluster
+id collapses into one clonal-tree node, *regardless of its tree position within the
+chain* — VAF clustering has no notion of tree adjacency, so two mutations sharing a
+cluster id are often not tree-adjacent (confirmed by inspecting real cluster
+assignments: labels routinely interleave along a chain rather than forming
+contiguous runs). Requiring adjacency to merge (an earlier version of this module)
+silently defeated `max_clusters_per_chain` — a chain could still produce far more
+output clones than the cap, one for each maximal *contiguous* run of a label, even
+though only a few distinct labels were ever used. The resulting clones (at most
+`max_clusters_per_chain`, one per distinct cluster id) are chained in descending
+order of mean bulk VAF, highest first (`build_clonal_tree`).
 
 Chains are independent of each other, so they're clustered concurrently (bounded by
 `threads`, one `Rscript` subprocess per chain at a time) — on real, noisy bulk data
@@ -28,6 +37,17 @@ Inputs: B-SCITE's own `output.matrices` (for the best-scoring tree's parent vect
 see B-SCITE's README for the exact format), `mutation_order.txt` (row index -> variant
 id), and `input.bulk` (per-mutation, per-bulk-sample read counts — the same file
 bscite.exe itself was run on, so it's guaranteed variant-order-aligned).
+
+By default, `bestAICsearch` tries every cluster count up to a chain's own length
+(`cluster_chain`'s `max_clusters_per_chain=None`) and picks whichever minimizes its
+AIC (`(kclust-1) - 2*totalloglike` — a weak, `+1`-per-cluster complexity penalty, not
+the standard `+2`). Combined with realistically high per-chain read coverage (which
+makes the assumed per-cluster VAF noise small), this tends to bias the search toward
+maximal fragmentation on real, noisy bulk data — a 255-mutation tree can end up
+barely compressed at all (250 clones). `max_clusters_per_chain` caps `bestAICsearch`'s
+own search range per chain to trade away some of that data-driven resolution for a
+smaller, more interpretable clonal tree; it's exposed as `compress_bscite_params.
+max_clusters_per_chain` in the workflow config.
 
 Kept free of `inscite_py` imports so it runs in the workflow's lightweight conda env;
 `tests/test_workflow.py` checks its output.
@@ -147,6 +167,7 @@ def cluster_chain(
     vafclusterem_pkg_dir: str | Path,
     r_lib_dir: str | Path,
     scratch_dir: str | Path,
+    max_clusters_per_chain: int | None = None,
 ) -> list[int]:
     """Run VAFclusterEMpackage's EM clustering (via `cluster_vafs.R`) on one chain's
     mutations. A chain of a single mutation is trivially its own cluster — clustering
@@ -158,12 +179,39 @@ def cluster_chain(
         mutant: `MutantCount`, one row per `chain_mutation_ids` entry (same order),
             one column per bulk sample.
         reference: `ReferenceCount`, same shape.
+        max_clusters_per_chain: Upper bound on the number of clusters
+            `bestAICsearch` will try for this chain (its own `maxK`, matching
+            VAFclusterEMpackage/commandLineExample.txt's own CLI convention:
+            `Rscript clusterVAFs.R <input> <output> <maxK>`). `None` (the default)
+            leaves it uncapped, i.e. equal to the chain's own length — VAF-cluster
+            resolution is then limited only by the data (bestAICsearch's own
+            per-chain upper bound of "one cluster per mutation"), which on real,
+            noisy bulk data tends to barely compress at all (see module docstring's
+            AIC-penalty note). A real cap trades away some of that resolution for a
+            smaller, more interpretable clonal tree. A cap of `1` collapses the
+            whole chain into a single clone directly, without calling R at all —
+            `bestAICsearch` itself rejects `maxK` values below `2`
+            ("maxK has to be a positive whole number > 1", verified by real
+            execution), but a cap of 1 has only one possible partition anyway.
 
     Returns:
         One cluster id per `chain_mutation_ids` entry, same order (arbitrary ids —
         only equality between entries is meaningful).
+
+    Raises:
+        ValueError: if `max_clusters_per_chain` is given and less than 1.
     """
+    if max_clusters_per_chain is not None and max_clusters_per_chain < 1:
+        raise ValueError(
+            f"max_clusters_per_chain must be at least 1, got {max_clusters_per_chain}."
+        )
     if len(chain_mutation_ids) < 2:
+        return [1] * len(chain_mutation_ids)
+
+    max_k = len(chain_mutation_ids)
+    if max_clusters_per_chain is not None:
+        max_k = min(max_k, max_clusters_per_chain)
+    if max_k < 2:
         return [1] * len(chain_mutation_ids)
 
     depth = mutant + reference
@@ -198,7 +246,7 @@ def cluster_chain(
             str(r_lib_dir),
             str(input_path),
             str(output_path),
-            str(len(chain_mutation_ids)),
+            str(max_k),
             str(coverage),
         ],
         check=True,
@@ -219,11 +267,19 @@ def build_clonal_tree(
     r_lib_dir: str | Path,
     scratch_dir: str | Path,
     threads: int = 1,
+    max_clusters_per_chain: int | None = None,
 ) -> tuple[dict[int, list[str]], dict[int, int], int]:
     """Build the clonal tree: every branch-point mutation is its own clone (see
-    `find_chains`); every chain's mutations are grouped into one or more clones by
-    `cluster_chain`, merging maximal contiguous (tree-order) runs assigned the same
-    cluster id; the root is its own clone with no member mutations.
+    `find_chains`); every chain's mutations are grouped into one clone per distinct
+    `cluster_chain` cluster id (regardless of tree position — VAF clustering has no
+    notion of tree adjacency, so two mutations sharing a cluster id are not
+    necessarily tree-adjacent; requiring adjacency would silently fail to bound the
+    number of resulting clones by `max_clusters_per_chain`, since a single cluster
+    id can appear in several disjoint runs along a chain). The resulting clones
+    (at most `max_clusters_per_chain`, one per distinct cluster id) are chained in
+    descending order of their mean bulk VAF — highest VAF (more cells carry it,
+    so plausibly the earliest/founder group within the chain) closest to the
+    chain's root-ward end. The root is its own clone with no member mutations.
 
     Chains are clustered concurrently, up to `threads` at a time (via
     `ensure_vafclusterem_installed`'s caller having already installed the R package —
@@ -236,6 +292,8 @@ def build_clonal_tree(
         bulk_mutation_ids: `read_bulk_table`'s own row order — must match
             `mutation_order` exactly (both come from the same, already-aligned final
             pipeline stage).
+        max_clusters_per_chain: Passed straight through to `cluster_chain` for every
+            chain — see its docstring.
 
     Returns:
         `(clone_mutations, clone_parent, root_clone)`: `clone_mutations[clone_id]` is
@@ -283,39 +341,78 @@ def build_clonal_tree(
             new_clone([boundary])
 
     chains = find_chains(parent_vector)
+    # Populated directly for chain-derived clones (see below) — the generic
+    # parent_vector-based lookup below only applies to boundary/root clones, since
+    # a chain clone's members aren't tree-adjacent in general and so have no single
+    # meaningful `parent_vector[first_node]`.
+    clone_parent: dict[int, int] = {}
 
-    def run_chain(item: tuple[int, list[int]]) -> list[int]:
+    def run_chain(item: tuple[int, list[int]]) -> tuple[list[int], np.ndarray]:
         chain_index, chain = item
         chain_ids = [mutation_order[node] for node in chain]
         rows = [bulk_mutation_ids.index(mutation_id) for mutation_id in chain_ids]
-        return cluster_chain(
+        chain_mutant, chain_reference = mutant[rows], reference[rows]
+        clusters = cluster_chain(
             chain_mutation_ids=chain_ids,
-            mutant=mutant[rows],
-            reference=reference[rows],
+            mutant=chain_mutant,
+            reference=chain_reference,
             cluster_vafs_script=cluster_vafs_script,
             vafclusterem_pkg_dir=vafclusterem_pkg_dir,
             r_lib_dir=r_lib_dir,
             scratch_dir=Path(scratch_dir) / f"chain_{chain_index}",
+            max_clusters_per_chain=max_clusters_per_chain,
         )
+        # Per-mutation mean VAF (across bulk samples), for ordering clusters below —
+        # a plain VAF is fine here (unlike cluster_chain's own copy, this one only
+        # orders clones, it's never divided by again), so no epsilon nudge needed.
+        chain_depth = chain_mutant + chain_reference
+        chain_vaf = np.where(
+            chain_depth > 0, chain_mutant / np.maximum(chain_depth, 1), 0.0
+        ).mean(axis=1)
+        return clusters, chain_vaf
 
     # ThreadPoolExecutor, not a process pool: each cluster_chain call just launches
     # and waits on an Rscript subprocess, so the threads spend their time blocked on
     # I/O, not competing for the GIL. map() returns results in input order regardless
     # of completion order, keeping clone-id assignment below deterministic.
     with ThreadPoolExecutor(max_workers=max(threads, 1)) as executor:
-        for chain, clusters in zip(
+        for chain, (clusters, mean_vaf) in zip(
             chains, executor.map(run_chain, enumerate(chains)), strict=True
         ):
-            run_start = 0
-            for i in range(1, len(chain) + 1):
-                if i == len(chain) or clusters[i] != clusters[run_start]:
-                    new_clone(chain[run_start:i])
-                    run_start = i
+            groups: dict[int, list[int]] = {}
+            for position, label in enumerate(clusters):
+                groups.setdefault(label, []).append(position)
+            # Descending mean VAF; ties (e.g. singleton chains) broken by ascending
+            # tree position for determinism.
+            ordered_labels = sorted(
+                groups,
+                key=lambda label: (
+                    -float(mean_vaf[groups[label]].mean()),
+                    min(groups[label]),
+                ),
+            )
+            previous_clone_id = None
+            for label in ordered_labels:
+                positions = sorted(groups[label])
+                clone_id = new_clone([chain[p] for p in positions])
+                clone_parent[clone_id] = (
+                    node_to_clone[parent_vector[chain[0]]]
+                    if previous_clone_id is None
+                    else previous_clone_id
+                )
+                previous_clone_id = clone_id
+            # Whichever boundary follows this chain has parent_vector[boundary] ==
+            # chain[-1]; its own clone_parent (resolved generically below) must land
+            # on this chain's *last* clone in VAF order, which isn't necessarily the
+            # clone chain[-1]'s own mutation happens to belong to.
+            node_to_clone[chain[-1]] = previous_clone_id
 
-    clone_parent = {
-        clone_id: node_to_clone[parent_vector[first_node]]
-        for clone_id, first_node in clone_first_node.items()
-    }
+    # clone_first_node is set for every non-empty clone (chain clones included, via
+    # new_clone), but chain clones' parents were already resolved explicitly above —
+    # only fill in the ones that aren't (boundary clones; root has no entry in
+    # clone_first_node at all, having been created with an empty node list).
+    for clone_id, first_node in clone_first_node.items():
+        clone_parent.setdefault(clone_id, node_to_clone[parent_vector[first_node]])
     return clone_mutations, clone_parent, root_clone
 
 
@@ -376,6 +473,7 @@ def compress_tree(
     gv_output_path: str | Path,
     scratch_dir: str | Path,
     threads: int = 1,
+    max_clusters_per_chain: int | None = None,
 ) -> None:
     """Read B-SCITE's tree/bulk output and write the compressed clonal tree files."""
     parent_vector = parse_bscite_matrices(matrices_path)
@@ -403,6 +501,7 @@ def compress_tree(
         r_lib_dir=r_lib_dir,
         scratch_dir=scratch_dir,
         threads=threads,
+        max_clusters_per_chain=max_clusters_per_chain,
     )
     write_clonal_tree_files(
         clone_mutations=clone_mutations,
@@ -431,4 +530,5 @@ if "snakemake" in globals():  # run via Snakemake's `script:` directive
         gv_output_path=smk.output.gv,
         scratch_dir=output_dir / "clonal_tree_scratch",
         threads=smk.threads,
+        max_clusters_per_chain=smk.params.max_clusters_per_chain,
     )
