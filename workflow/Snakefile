@@ -251,24 +251,24 @@ rule run_bscite:
     own dimensions rather than kept in the config, so they can't drift out of sync
     with it.
 
-    `-names {input.mutation_order}` makes B-SCITE label tree nodes with real variant
-    ids (not bare indices) in output.gv/output.newick. Cell -> clone attachment is
-    *not* taken from B-SCITE's own `-a` output — that's scored against the original,
-    uncompressed mutation tree, at a finer granularity than the clonal tree
-    `compress_bscite_tree` actually delivers; `bscite_clonal_structure` instead
-    recomputes it directly against each compressed clone's own genotype, reusing
-    B-SCITE's exact log-likelihood formula (verified against
-    `src/output.cpp::attachmentPoints`/`src/scoreTree.cpp::getLogScores`) — see that
-    rule's docstring.
+    Only declares `output.matrices` — B-SCITE's own `.gv`/`.newick` tree-output code
+    (and the `-names`/`-a` flags feeding it) is dead in the version of B-SCITE this
+    workflow links: the writing loop in `src/findBestTrees.cpp::main` is wrapped in a
+    `/* ... */` block comment, and even enabled it names files `<prefix>_ml<i>.gv`/
+    `.newick`, not `<prefix>.gv`/`.newick` — declaring those as outputs would fail
+    Snakemake's missing-output check on every run (verified against B-SCITE's actual
+    current source, not just its README, and against this repo's own completed runs:
+    `output.matrices` exists on disk, `output.gv`/`output.newick` don't). Nothing
+    downstream needs them anyway: `compress_bscite_tree` reads only `output.matrices`,
+    and `bscite_clonal_structure` recomputes cell attachment itself rather than
+    relying on B-SCITE's own (also dead-code-gated) `-a` output — see that rule's
+    docstring.
     """
     input:
         sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.SC",
         bulk_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.bulk",
-        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
     output:
         matrices=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.matrices",
-        tree_gv=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.gv",
-        tree_newick=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.newick",
     params:
         executable=config["bscite_executable"],
         fd=config.get("bscite_params", {}).get("fd", 0.00001),
@@ -286,7 +286,6 @@ rule run_bscite:
             -n "$n" -m "$m" \
             -fd {params.fd} -ad {params.ad} \
             -r {params.r} -l {params.l} \
-            -names {input.mutation_order} \
             -o {params.prefix}
         """
 

@@ -16,8 +16,6 @@ results/{patient}/{sample}/{library}/bscite/input.SC                        # fi
 results/{patient}/{sample}/{library}/bscite/mutation_order.txt              # final
 results/{patient}/{sample}/{library}/bscite/input.bulk                      # only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/output.matrices                 # B-SCITE's output; only if cappseq_patient is set
-results/{patient}/{sample}/{library}/bscite/output.gv
-results/{patient}/{sample}/{library}/bscite/output.newick
 results/{patient}/{sample}/{library}/bscite/clonal_tree.mutations.tsv       # compressed clonal tree; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/clonal_tree.parents.tsv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
@@ -123,14 +121,18 @@ with it; `bscite_params` (`fd`/`ad`/`r`/`l` — false-discovery rate, allele-dro
 MCMC repeats, MCMC loops) are B-SCITE's own parameters, verified against its
 `testExample/run_B-SCITE.py` — `fd`/`ad` are the scDNA assay's real error rates, not
 universal constants, so tune them to the actual data rather than trusting the defaults
-(which just match B-SCITE's own example). Output: `output.matrices` (ancestry matrix),
-`output.gv` (Graphviz tree), `output.newick` (Newick tree) — see B-SCITE's own README for
-how to interpret them; `mutation_order.txt` maps a row/column index back to a variant.
+(which just match B-SCITE's own example). Output: only `output.matrices` (ancestry
+matrix — see B-SCITE's own README for how to interpret it); `mutation_order.txt` maps
+a row/column index back to a variant.
 
-`-names {input.mutation_order}` makes B-SCITE label tree nodes with real variant ids
-instead of bare indices in `output.gv`/`output.newick`. Cell -> clone attachment is
-*not* taken from B-SCITE's own `-a` flag — see "Converting to INSCITE's clonal
-structure and cell assignment" below for why, and how it's computed instead.
+B-SCITE's own `.gv`/`.newick` tree-output code (and the `-names`/`-a` flags feeding
+it) is dead in the version of B-SCITE this workflow links: the writing loop in
+`src/findBestTrees.cpp::main` is wrapped in a `/* ... */` block comment, and even
+enabled it names files `<prefix>_ml<i>.gv`/`.newick`, not `<prefix>.gv`/`.newick` —
+declaring those as rule outputs would fail Snakemake's missing-output check on every
+run, so this workflow doesn't. Nothing downstream needs them either: cell -> clone
+attachment is *not* taken from B-SCITE's own `-a` flag — see "Converting to INSCITE's
+clonal structure and cell assignment" below for how it's computed instead.
 
 ## Compressing into a clonal tree
 
