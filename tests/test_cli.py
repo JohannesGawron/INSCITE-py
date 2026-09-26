@@ -88,6 +88,51 @@ def test_fit_dependent_populates_relative_fitness_and_initial_condition():
     assert evolution.clonal_fractions is None  # irrelevant to dependent mode
 
 
+def test_fit_dependent_forwards_min_vaf_to_the_model():
+    """Inscite.fit must forward min_vaf/min_reads to CappseqModel.fit, not just
+    accept and drop them. Verified indirectly (fit() doesn't expose its internal
+    clone_first_appearance seed on the returned evolution): a scenario with a single
+    stray read at high depth, early in the series, must produce a measurably
+    different fit once that stray read is excluded via min_vaf.
+    """
+    capp_data = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [500, 500, 500],
+                VARIANTS[1]: [100, 100, 100],
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [1, 0, 50],
+                VARIANTS[1]: [0, 0, 0],
+            }
+        ),
+    )
+    structure_total, structure_variant = _structure_matrices()
+    model = Inscite(
+        capp_data=capp_data,
+        structure=ClonalStructure.from_matrices(
+            total_alleles=structure_total, variant_alleles=structure_variant
+        ),
+    )
+    default_results = model.fit(
+        mode="dependent", fix_initial_timepoint=True, n_restarts=3, random_seed=0
+    )
+    thresholded_results = model.fit(
+        mode="dependent",
+        fix_initial_timepoint=True,
+        n_restarts=3,
+        random_seed=0,
+        min_vaf=0.01,
+    )
+    assert not np.isclose(
+        default_results.neg_log_likelihood, thresholded_results.neg_log_likelihood
+    )
+
+
 def test_fit_independent_populates_clonal_fractions():
     model = _model()
     results = model.fit(

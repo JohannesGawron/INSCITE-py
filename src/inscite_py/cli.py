@@ -163,6 +163,8 @@ class Inscite:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
+        min_vaf: float = 0.0,
+        min_reads: int = 0,
     ) -> InsciteResults:
         """Fit clonal dynamics to `capp_data`'s observed reads, against `structure`
         (fixed). Delegates to `CappseqModel.fit` — see its docstring for `mode`/
@@ -173,6 +175,8 @@ class Inscite:
             fix_initial_timepoint: See `CappseqModel.fit`.
             n_restarts: Number of random restarts (see `CappseqModel.fit`).
             random_seed: Random seed for the restarts.
+            min_vaf: `mode="dependent"` only (see `CappseqModel.fit`).
+            min_reads: `mode="dependent"` only (see `CappseqModel.fit`).
 
         Returns:
             An immutable `InsciteResults` snapshot of this fit.
@@ -184,6 +188,8 @@ class Inscite:
             fix_initial_timepoint=fix_initial_timepoint,
             n_restarts=n_restarts,
             random_seed=random_seed,
+            min_vaf=min_vaf,
+            min_reads=min_reads,
         )
         return InsciteResults(
             model=self,

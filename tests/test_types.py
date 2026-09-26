@@ -255,6 +255,85 @@ def test_cappseq_data_requires_pseudotime_column():
         CappseqData(data)
 
 
+# ---------------------------------------------------------------------------
+# CappseqData.masked_vaf
+# ---------------------------------------------------------------------------
+
+
+def _stray_read_capp_data():
+    """A high-depth timepoint (t=0.0) with a single stray supporting read (VAF
+    1/500 = 0.002 -- background noise, not a real detection), a zero-read timepoint
+    (t=1.0), and a genuinely detected timepoint (t=2.0, VAF 50/500 = 0.1)."""
+    total_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0, 2.0], "chr1:100:C/T": [500, 500, 500]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0, 2.0], "chr1:100:C/T": [1, 0, 50]}
+    )
+    return CappseqData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+
+def test_masked_vaf_defaults_reproduce_bare_nonzero_read_check():
+    """min_vaf=0.0/min_reads=0 (the defaults) must reproduce the old, pre-masked_vaf
+    behavior exactly: any nonzero read count counts, including the stray one."""
+    data = _stray_read_capp_data()
+    masked = data.masked_vaf()
+    reads = np.asarray(data.data.layers["variant_alleles"])
+    assert np.array_equal(np.isnan(masked), reads == 0)
+    assert masked[0, 0] == pytest.approx(1 / 500)  # the stray read, kept by default
+    assert masked[2, 0] == pytest.approx(50 / 500)
+
+
+def test_masked_vaf_min_vaf_masks_a_stray_read_at_high_depth():
+    """Regression test for the reported bug: a single stray read at high depth must
+    not count as a detection once min_vaf excludes it, while a genuine detection
+    elsewhere is kept."""
+    data = _stray_read_capp_data()
+    masked = data.masked_vaf(min_vaf=0.01)
+    assert np.isnan(masked[0, 0])  # 1/500 = 0.002 -- below min_vaf, masked out
+    assert masked[2, 0] == pytest.approx(50 / 500)  # 0.1 -- above min_vaf, kept
+
+
+def test_masked_vaf_min_reads_masks_a_low_depth_high_vaf_entry():
+    """A low-depth entry can clear min_vaf on VAF alone while still being backed by
+    too few reads to trust -- min_reads must catch that case too."""
+    total_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], "chr1:100:C/T": [20, 20]}
+    )
+    variant_alleles = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], "chr1:100:C/T": [1, 2]}
+    )
+    data = CappseqData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    masked = data.masked_vaf(min_vaf=0.01, min_reads=2)
+    assert np.isnan(masked[0, 0])  # 1 read, VAF 0.05 > min_vaf but < min_reads
+    assert masked[1, 0] == pytest.approx(0.1)  # 2 reads, clears both thresholds
+
+
+def test_masked_vaf_keeps_zero_depth_as_nan():
+    total_alleles = pd.DataFrame({"pseudotime_points": [0.0], "chr1:100:C/T": [0]})
+    variant_alleles = pd.DataFrame({"pseudotime_points": [0.0], "chr1:100:C/T": [0]})
+    data = CappseqData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    assert np.isnan(data.masked_vaf()[0, 0])
+
+
+def test_masked_vaf_rejects_out_of_range_min_vaf():
+    data = _stray_read_capp_data()
+    with pytest.raises(ValueError, match="min_vaf"):
+        data.masked_vaf(min_vaf=1.5)
+
+
+def test_masked_vaf_rejects_negative_min_reads():
+    data = _stray_read_capp_data()
+    with pytest.raises(ValueError, match="min_reads"):
+        data.masked_vaf(min_reads=-1)
+
+
 def test_cappseq_data_sorts_out_of_order_pseudotimes(caplog):
     """Regression test: many downstream computations (CappseqModel's growth-model
     methods) assume capp_data's pseudotimes are ascending but nothing previously
