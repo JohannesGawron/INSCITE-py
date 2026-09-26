@@ -107,6 +107,74 @@ def _independent_evolution(clonal_fractions):
     return ClonalEvolution(clonal_fractions=jnp.array(clonal_fractions))
 
 
+def _model_with_stray_early_detection():
+    """clone1's distinguishing variant (VARIANTS[0]) shows a single stray read at
+    t=0.0 (VAF 1/500 = 0.002 -- background noise), no reads at t=1.0, and a genuine
+    detection only at t=2.0 (VAF 50/500 = 0.1). VARIANTS[1] (shared by no clone) is
+    kept at a flat, uninformative depth throughout."""
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [500, 500, 500],
+                VARIANTS[1]: [100, 100, 100],
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [1, 0, 50],
+                VARIANTS[1]: [0, 0, 0],
+            }
+        ),
+    )
+    return CappseqModel(capp_data=capp, structure=_structure(n_clones=2))
+
+
+# ---------------------------------------------------------------------------
+# _compute_clonal_first_appearance / min_vaf, min_reads (fit(mode="dependent"))
+# ---------------------------------------------------------------------------
+
+
+def test_compute_clonal_first_appearance_defaults_treat_a_stray_read_as_detected():
+    """Defaults (min_vaf=0.0, min_reads=0) reproduce the old, pre-masked_vaf
+    behavior: any nonzero read count counts, so the lone stray read at t=0.0 seeds
+    clone1's first appearance far too early."""
+    model = _model_with_stray_early_detection()
+    first_appearance = model._compute_clonal_first_appearance()
+    assert first_appearance[1] == pytest.approx(0.0)
+
+
+def test_compute_clonal_first_appearance_min_vaf_ignores_a_stray_read():
+    """Regression test for the reported bug: with min_vaf excluding the stray read,
+    clone1's first appearance must move to the genuinely detected timepoint."""
+    model = _model_with_stray_early_detection()
+    first_appearance = model._compute_clonal_first_appearance(min_vaf=0.01)
+    assert first_appearance[1] == pytest.approx(2.0)
+
+
+def test_fit_dependent_forwards_min_vaf_and_changes_the_fit():
+    """min_vaf/min_reads must actually reach fit(mode="dependent")'s internal
+    clone_first_appearance seed, not just exist as unused parameters. fit() doesn't
+    expose that internal seed on its returned ClonalEvolution (_fit_dependent's
+    `unpack` doesn't carry it through), so forwarding is verified indirectly: a
+    different seed constrains binomial_objective differently, so the two fits'
+    achieved negative log-likelihoods must differ.
+    """
+    model = _model_with_stray_early_detection()
+    _, result_default = model.fit(
+        mode="dependent", fix_initial_timepoint=True, n_restarts=3, random_seed=0
+    )
+    _, result_thresholded = model.fit(
+        mode="dependent",
+        fix_initial_timepoint=True,
+        n_restarts=3,
+        random_seed=0,
+        min_vaf=0.01,
+    )
+    assert not np.isclose(result_default.fun, result_thresholded.fun)
+
+
 # ---------------------------------------------------------------------------
 # Construction / __post_init__
 # ---------------------------------------------------------------------------
