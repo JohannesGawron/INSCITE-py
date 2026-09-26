@@ -1,6 +1,9 @@
 # pixi environments
 .pixi/*
 !.pixi/config.toml
+# pixi environments
+.pixi/*
+!.pixi/config.toml
 
 # =============================================================================
 # Python
@@ -170,6 +173,9 @@ data/*.hdf5
 *.log
 logs/
 
+# Prototyping
+sandbox
+
 # =============================================================================
 # Ruff
 # =============================================================================
@@ -180,8 +186,7 @@ logs/
 # =============================================================================
 
 # Hatch-vcs generated version file
-src/hive_protocol/_version_generated.py
-
 # Snakemake workflow
 workflow/.snakemake/
 workflow/results/
+src/inscite_py/_version_generated.py
