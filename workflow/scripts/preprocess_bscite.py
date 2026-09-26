@@ -45,12 +45,15 @@ Kept free of `inscite_py` imports so it runs in the workflow's lightweight conda
 `tests/test_workflow.py` checks its output.
 """
 
+import logging
 import re
 from pathlib import Path
 
 import anndata as ad
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 # Mirrors inscite_py.types constants.
 LAYER_GENOTYPE = "genotype"
@@ -337,9 +340,11 @@ def filter_by_bulk_support(
     A "seen in >= N samples" filter isn't meaningful with fewer than N samples to
     check in the first place (with exactly one bulk table, every variant it detects
     would trivially have "support in 1 of 1 samples" and the threshold could never be
-    met, dropping everything) — so this is a pass-through, same as with no
-    `bulk_paths` at all, whenever there are fewer than `MIN_BULK_SAMPLES_DETECTED`
-    bulk tables to begin with.
+    met, dropping everything) — so this is a pass-through whenever there are fewer
+    than `MIN_BULK_SAMPLES_DETECTED` bulk tables to begin with, logging a warning if
+    that's because some CAPP-seq data was actually given (just not enough of it) —
+    unlike the ordinary, silent pass-through with no `bulk_paths` at all (no CAPP-seq
+    data configured for this sample, nothing unusual about that).
 
     Raises:
         ValueError: if every variant is filtered out (there were enough bulk samples
@@ -366,6 +371,14 @@ def filter_by_bulk_support(
                 f"support in >= {MIN_BULK_SAMPLES_DETECTED} of {len(bulk_paths)} bulk "
                 "sample(s)."
             )
+    elif bulk_paths:
+        logger.warning(
+            "filter_by_bulk_support skipped: only %d bulk sample(s) given, fewer "
+            "than MIN_BULK_SAMPLES_DETECTED (%d) -- every variant passes through "
+            "unfiltered.",
+            len(bulk_paths),
+            MIN_BULK_SAMPLES_DETECTED,
+        )
 
     write_sc_file(calls.T, sc_output_path)
     write_mutation_order(mutation_order, mutation_order_output_path)
