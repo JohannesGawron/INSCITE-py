@@ -186,4 +186,7 @@ sandbox
 # =============================================================================
 
 # Hatch-vcs generated version file
+# Snakemake workflow
+workflow/.snakemake/
+workflow/results/
 src/inscite_py/_version_generated.py

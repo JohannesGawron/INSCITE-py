@@ -1,0 +1,384 @@
+"""Convert MONDRIAN (Tapestri scDNA) output into INSCITE `SingleCellData` h5ad files,
+one per `{patient}/{sample}/{library}` listed in the config, and prepare that scDNA-seq
+data — reconciled against matching CAPP-seq bulk data, for samples with a
+`cappseq_patient` configured — for B-SCITE (https://algo-cancer.github.io/projects/bsite.html).
+
+Pipeline: mondrian_to_single_cell -> preprocess_bscite (scDNA-only) -> reconcile_bscite
+(merges in CAPP-seq variants, if configured) -> filter_bscite_variants (drops variants
+with weak CAPP-seq support, if configured) -> preprocess_bscite_bulk (CAPP-seq only, if
+configured) -> run_bscite (if configured) -> compress_bscite_tree (if configured;
+compresses B-SCITE's mutation tree into a clonal tree) -> bscite_clonal_structure (if
+configured; converts the clonal tree into an INSCITE ClonalStructure + cell
+assignment) -> render_clonal_tree (if configured; renders the clonal tree to a PNG).
+reconcile_bscite is the one explicit step where the two datasets meet —
+preprocess_bscite's own output never depends on CAPP-seq config. Separately,
+preprocess_cappseq (if configured) builds an INSCITE CappseqData h5ad straight from
+the raw CAPP-seq bulk tables, independent of the B-SCITE side entirely.
+
+    pixi run -e workflow snakemake --cores 4
+"""
+
+import re
+from pathlib import Path
+
+
+configfile: "config/config.yaml"
+
+
+MONDRIAN_DIR = Path(config["mondrian_output_directory"]) / "patients"
+OUTPUT_DIR = Path(config["output_directory"])
+SAMPLE_CONFIG = {(s["patient"], s["sample"], s["library"]): s for s in config["samples"]}
+SAMPLES = set(SAMPLE_CONFIG)
+LIBRARY_DIR = "{patient}/{sample}/{library}"
+PREFIX = "{patient}.{sample}.{library}"
+
+# CAPP-seq bulk tables (inscite_py.data.cappseq's raw `<cappseq_patient>-P<n>...` format),
+# one per pseudotime, for samples that configure a `cappseq_patient` (not every sample
+# has matching CAPP-seq data). ".../analyses/cappseq"'s files all share this suffix.
+CAPPSEQ_DIR = Path(config.get("cappseq_directory", ""))
+CAPPSEQ_SUFFIX = (
+    ".sorted.dualindex-deduped.sorted.min2x.freq.paired.Q30.filtered.threshold-merged"
+    ".clean_GT.txt"
+)
+_CAPPSEQ_PSEUDOTIME_PATTERN = re.compile(r"-P(\d+)" + re.escape(CAPPSEQ_SUFFIX) + "$")
+
+
+def cappseq_bulk_tables(cappseq_patient: str) -> list[Path]:
+    """CAPP-seq bulk tables for one patient, ascending by pseudotime (`-P<n>`)."""
+    files = list(CAPPSEQ_DIR.glob(f"{cappseq_patient}-P*{CAPPSEQ_SUFFIX}"))
+    if not files:
+        raise ValueError(
+            f"No CAPP-seq bulk tables found for patient {cappseq_patient!r} in "
+            f"{CAPPSEQ_DIR}."
+        )
+
+    def pseudotime_number(path: Path) -> int:
+        match = _CAPPSEQ_PSEUDOTIME_PATTERN.search(path.name)
+        if match is None:
+            raise ValueError(
+                f"{path} doesn't match the expected "
+                f"'<cappseq_patient>-P<n>{CAPPSEQ_SUFFIX}' name."
+            )
+        return int(match.group(1))
+
+    return sorted(files, key=pseudotime_number)
+
+
+def sample_cappseq_bulk_tables(wc) -> list[Path]:
+    """`cappseq_bulk_tables` for one sample's wildcards, or `[]` if it has no
+    `cappseq_patient` configured — not every sample has matching CAPP-seq data."""
+    cappseq_patient = SAMPLE_CONFIG[wc.patient, wc.sample, wc.library].get(
+        "cappseq_patient"
+    )
+    return cappseq_bulk_tables(cappseq_patient) if cappseq_patient else []
+
+
+wildcard_constraints:
+    patient=r"[^/]+",
+    sample=r"[^/]+",
+    library=r"[^/]+",
+
+
+rule all:
+    input:
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/single_cell.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/input.SC"
+            for patient, sample, library in sorted(SAMPLES)
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/input.bulk"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/cappseq_data.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/output.matrices"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_tree.mutations.tsv"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_structure.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_tree.png"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+
+
+rule mondrian_to_single_cell:
+    input:
+        variants=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "dna"
+        / "variants"
+        / f"{PREFIX}.variants.COMPASS.filtered.csv",
+        cell_assignments=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "COMPASS"
+        / f"{PREFIX}.COMPASS_cellAssignments.tsv",
+        copy_numbers=MONDRIAN_DIR
+        / LIBRARY_DIR
+        / "dna"
+        / "read_depth"
+        / f"{PREFIX}.read_depths_COMPASS_clustering_denoised_pseudobulk.clonal_copy_numbers.csv",
+    output:
+        single_cell=OUTPUT_DIR / LIBRARY_DIR / "single_cell.h5ad",
+    params:
+        reference_genome=config.get("reference_genome", "hg19"),
+        provenance=lambda wc: {
+            "patient": wc.patient,
+            "sample": wc.sample,
+            "library": wc.library,
+        },
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/mondrian_to_single_cell.py"
+
+
+rule preprocess_bscite:
+    """scDNA-only: never depends on CAPP-seq config — see reconcile_bscite for that."""
+    input:
+        single_cell=OUTPUT_DIR / LIBRARY_DIR / "single_cell.h5ad",
+    output:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "scdna" / "input.SC",
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "scdna" / "mutation_order.txt",
+        cell_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "scdna" / "cell_order.txt",
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/preprocess_bscite.py"
+
+
+rule reconcile_bscite:
+    """The explicit scDNA/CAPP-seq merge point: always runs (every sample needs the
+    reconciled files filter_bscite_variants below builds on), but only actually
+    reconciles against CAPP-seq data for samples with a `cappseq_patient` configured —
+    otherwise a pass-through of preprocess_bscite's scDNA-only output.
+    """
+    input:
+        scdna_sc=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "scdna" / "input.SC",
+        scdna_mutation_order=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "scdna"
+        / "mutation_order.txt",
+        bulk_tables=sample_cappseq_bulk_tables,
+    output:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "reconciled" / "input.SC",
+        mutation_order=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "reconciled"
+        / "mutation_order.txt",
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/preprocess_bscite.py"
+
+
+rule filter_bscite_variants:
+    """Drops variants CAPP-seq detected (mutant-read support > 0) in fewer than
+    MIN_BULK_SAMPLES_DETECTED bulk samples — including one detected in none of them
+    (e.g. a variant only scDNA-seq called). Always runs (every sample needs a final
+    bscite/input.SC), but a pass-through with no CAPP-seq data configured.
+    """
+    input:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "reconciled" / "input.SC",
+        mutation_order=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "reconciled"
+        / "mutation_order.txt",
+        bulk_tables=sample_cappseq_bulk_tables,
+    output:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.SC",
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/preprocess_bscite.py"
+
+
+rule preprocess_bscite_bulk:
+    input:
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
+        bulk_tables=sample_cappseq_bulk_tables,
+    output:
+        bulk_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.bulk",
+    conda:
+        "envs/anndata.yaml"
+    script:
+        "scripts/preprocess_bscite.py"
+
+
+rule preprocess_cappseq:
+    """Builds an INSCITE `CappseqData` h5ad directly from raw CAPP-seq bulk tables —
+    always CAPP-seq-only, independent of any scDNA-seq/B-SCITE reconciliation (see
+    scripts/preprocess_cappseq.py's module docstring). Only for samples with a
+    `cappseq_patient` configured.
+    """
+    input:
+        bulk_tables=sample_cappseq_bulk_tables,
+    output:
+        cappseq_data=OUTPUT_DIR / LIBRARY_DIR / "cappseq_data.h5ad",
+    params:
+        reference_genome=config.get("reference_genome", "hg19"),
+    script:
+        "scripts/preprocess_cappseq.py"
+
+
+rule run_bscite:
+    """Runs a pre-built B-SCITE executable (see `bscite_executable` in the config) —
+    this workflow doesn't build B-SCITE itself, since it needs CPLEX (a licensed
+    solver) to compile. `-n`/`-m` (mutation/cell counts) are derived from input.SC's
+    own dimensions rather than kept in the config, so they can't drift out of sync
+    with it.
+
+    Only declares `output.matrices` — B-SCITE's own `.gv`/`.newick` tree-output code
+    (and the `-names`/`-a` flags feeding it) is dead in the version of B-SCITE this
+    workflow links: the writing loop in `src/findBestTrees.cpp::main` is wrapped in a
+    `/* ... */` block comment, and even enabled it names files `<prefix>_ml<i>.gv`/
+    `.newick`, not `<prefix>.gv`/`.newick` — declaring those as outputs would fail
+    Snakemake's missing-output check on every run (verified against B-SCITE's actual
+    current source, not just its README, and against this repo's own completed runs:
+    `output.matrices` exists on disk, `output.gv`/`output.newick` don't). Nothing
+    downstream needs them anyway: `compress_bscite_tree` reads only `output.matrices`,
+    and `bscite_clonal_structure` recomputes cell attachment itself rather than
+    relying on B-SCITE's own (also dead-code-gated) `-a` output — see that rule's
+    docstring.
+    """
+    input:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.SC",
+        bulk_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.bulk",
+    output:
+        matrices=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.matrices",
+    params:
+        executable=config["bscite_executable"],
+        fd=config.get("bscite_params", {}).get("fd", 0.00001),
+        ad=config.get("bscite_params", {}).get("ad", 0.2),
+        r=config.get("bscite_params", {}).get("r", 1),
+        l=config.get("bscite_params", {}).get("l", 2000),
+        prefix=lambda wc, output: str(output.matrices)[: -len(".matrices")],
+    shell:
+        r"""
+        n=$(wc -l < {input.sc_file})
+        m=$(awk 'NR==1 {{print NF; exit}}' {input.sc_file})
+        {params.executable} \
+            -i {input.sc_file} \
+            -bulkFileLocation {input.bulk_file} \
+            -n "$n" -m "$m" \
+            -fd {params.fd} -ad {params.ad} \
+            -r {params.r} -l {params.l} \
+            -o {params.prefix}
+        """
+
+
+rule compress_bscite_tree:
+    """Compresses B-SCITE's mutation tree into a clonal tree, per B-SCITE's own
+    README ("Compression of mutation trees into clonal trees") — see
+    compress_bscite_tree.py's module docstring for the full algorithm. Uses B-SCITE's
+    own VAFclusterEMpackage R code, expected alongside `bscite_executable`
+    (`<bscite repo root>/VAFclusterEMpackage/VAFclusterEM`).
+
+    threads: chains are clustered concurrently (one Rscript subprocess per chain at a
+    time, up to this many) — real, noisy bulk data can make each chain's clustering
+    slow, so this benefits from actual parallelism, not just from `snakemake --cores`
+    happening to be high. Override with `--set-threads compress_bscite_tree=N` if 8
+    doesn't match what you requested via sbatch.
+
+    `compress_bscite_params.max_clusters_per_chain` (config, default unset = no cap)
+    caps how many clusters VAFclusterEM's `bestAICsearch` will try per chain — see
+    compress_bscite_tree.py's module docstring for why an uncapped search tends to
+    barely compress real, noisy bulk data at all.
+    """
+    input:
+        matrices=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "output.matrices",
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
+        bulk_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.bulk",
+    output:
+        mutations=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.mutations.tsv",
+        parents=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.parents.tsv",
+        gv=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.gv",
+    params:
+        bscite_executable=config["bscite_executable"],
+        max_clusters_per_chain=config.get("compress_bscite_params", {}).get(
+            "max_clusters_per_chain"
+        ),
+    threads: 8
+    script:
+        "scripts/compress_bscite_tree.py"
+
+
+rule bscite_clonal_structure:
+    """Turns the compressed clonal tree into an INSCITE `ClonalStructure` h5ad, and a
+    per-cell clone assignment into `cell_assignment.tsv` INSCITE's
+    `SingleCellData.set_cell_assignment` can consume directly.
+
+    Cell -> clone attachment is scored directly against each *compressed* clone's own
+    cumulative genotype, not taken from B-SCITE's own per-mutation-node attachment
+    (which scores the original, uncompressed tree — a finer granularity than the
+    clonal tree actually delivered here, so a cell's best original-tree node can sit
+    partway through a chain that `compress_bscite_tree` then merges into a larger
+    clone, silently overstating that cell's mutation burden). Reuses B-SCITE's own
+    log-likelihood formula (`fd`/`ad` — the same error rates `run_bscite` uses,
+    verified against `src/output.cpp::attachmentPoints`/
+    `src/scoreTree.cpp::getLogScores`) applied to each clone's mutation set instead —
+    see bscite_to_inscite.py's module docstring for the full algorithm.
+
+    Since B-SCITE's clones don't necessarily correspond to any real, independently
+    known copy-number state (they're derived from the mutation tree, not from
+    MONDRIAN/COMPASS), each clone's genotype is a simple presence/absence call per
+    variant (`total_alleles=1`, `variant_alleles=1` if the clone or an ancestor clone
+    carries the variant, 0 otherwise) rather than a real copy number.
+    """
+    input:
+        sc_file=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "input.SC",
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
+        cell_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "scdna" / "cell_order.txt",
+        clonal_tree_mutations=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_tree.mutations.tsv",
+        clonal_tree_parents=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_tree.parents.tsv",
+    output:
+        clonal_structure=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_structure.h5ad",
+        cell_assignment=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "cell_assignment.tsv",
+    params:
+        reference_genome=config.get("reference_genome", "hg19"),
+        fd=config.get("bscite_params", {}).get("fd", 0.00001),
+        ad=config.get("bscite_params", {}).get("ad", 0.2),
+    script:
+        "scripts/bscite_to_inscite.py"
+
+
+rule render_clonal_tree:
+    """Renders the compressed clonal tree (compress_bscite_tree's own `.gv`
+    convention) to a PNG via Graphviz's `dot`, for quick visual inspection without
+    needing a separate Graphviz install/viewer.
+    """
+    input:
+        gv=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.gv",
+    output:
+        png=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.png",
+    shell:
+        "dot -Tpng {input.gv} -o {output.png}"

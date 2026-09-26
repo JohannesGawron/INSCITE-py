@@ -89,10 +89,17 @@ pyyaml = ">=6.0"       # Required by Quarto's jupyter integration
 matplotlib = ">=3.7"
 seaborn = ">=0.12"
 
-[tool.pixi.feature.workflow.tasks]
+[tool.pixi.feature.workflow]
+channels = ["conda-forge", "bioconda"]
 
-[tools.pixi.feature.workflow.dependencies]
+[tool.pixi.feature.workflow.dependencies]
 snakemake = ">=8.0"
+# For compress_bscite_tree.py's cluster_vafs.R -- B-SCITE's own VAFclusterEMpackage
+# (github.com/smalikic/B-SCITE), installed at runtime into a pipeline-local library;
+# no CRAN packages needed beyond base R.
+r-base = ">=4.3"
+# For render_clonal_tree's `dot` invocation (renders clonal_tree.gv to PNG).
+graphviz = ">=9.0"
 snakemake-executor-plugin-slurm = ">=2.0"
 # Pinned below 0.6.1: that release strips SLURM_MEM_* env vars before the
 # nested srun call (meant to fix a GPU-only conflict), which silently drops
