@@ -557,6 +557,43 @@ class CappseqData(VariantData):
             column_axis_label="Pseudotime",
         )
 
+    def masked_vaf(self, *, min_vaf: float = 0.0, min_reads: int = 0) -> np.ndarray:
+        """This instance's VAF matrix (`self.data.X`, already NaN at zero depth), with
+        any additional entry below `min_vaf` or backed by fewer than `min_reads`
+        supporting reads also replaced by NaN.
+
+        Defaults (`min_vaf=0.0`, `min_reads=0`) accept any non-negative read count as
+        a genuine detection -- i.e. reproduce the old, pre-`masked_vaf` behavior of a
+        bare `variant_alleles > 0` check exactly (`vaf > 0.0` is true iff `reads > 0`,
+        given `vaf = reads / total_alleles`). Raise `min_vaf`/`min_reads` above their
+        defaults to instead require the caller's own notion of a confident detection.
+
+        A single stray supporting read at high depth can imply a deceptively nonzero
+        VAF without being a real detection (sequencing error, index hopping, low-level
+        contamination) -- a caller that needs to distinguish a genuine detection from
+        background noise (e.g. `CappseqModel._compute_clonal_first_appearance`) should
+        read off this instead of `self.data.X`/`self.data.layers[_LAYER_VARIANT_ALLELES]`
+        directly.
+
+        Purely derived -- does not mutate `self.data`. In particular, this is not meant
+        to feed into `CappseqModel._neg_log_likelihood`'s actual binomial likelihood,
+        which needs the real, unmasked read counts (that model already accounts for
+        read-count noise probabilistically; masking there would double-count it and
+        silently discard real information).
+
+        Args:
+            min_vaf: A variant/timepoint entry needs a VAF strictly above this to count
+                as a real detection.
+            min_reads: ...and at least this many supporting reads -- guards against a
+                low-depth timepoint where one read alone implies a deceptively high VAF.
+
+        Returns:
+            Shape (n_timepoints, n_variants), matching `self.data.X`.
+        """
+        vaf = np.asarray(self.data.X)
+        reads = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
+        return np.where((vaf > min_vaf) & (reads >= min_reads), vaf, np.nan)
+
 
 @dataclass(frozen=True)
 class SingleCellData(VariantData):

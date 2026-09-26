@@ -257,10 +257,12 @@ class CappseqModel:
 
     # -- Public API: same two objective modes plot_fish.setup_ctDNA_model offers. --
 
-    def _compute_clonal_first_appearance(self) -> jnp.ndarray:
+    def _compute_clonal_first_appearance(
+        self, *, min_vaf: float = 0.0, min_reads: int = 0
+    ) -> jnp.ndarray:
         """A lightweight function that computes when a clone appears for the first time, by looking at the variants that
         exist in that clone (as defined in clonal structure) and taking the earliest time point at which one of these variants
-        has non-zero VAF.
+        is genuinely detected (see `min_vaf`/`min_reads`).
 
         Not an optimization/fit — a direct heuristic read off the observed data, meant to
         seed (or stand in for) `clone_first_appearance` without any nested search.
@@ -270,6 +272,12 @@ class CappseqModel:
         in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
         (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
         used throughout this class.
+
+        Args:
+            min_vaf: Passed straight through to `capp_data.masked_vaf` — see there for
+                what counts as a genuine detection versus background noise (e.g. a
+                single stray supporting read at high depth).
+            min_reads: Passed straight through to `capp_data.masked_vaf`, same as `min_vaf`.
 
         Returns:
             `clone_first_appearance`, shape (n_clones,) — one of `capp_data`'s observed
@@ -288,9 +296,8 @@ class CappseqModel:
         clone_variant_mask = (
             np.asarray(self.structure.data.layers[_LAYER_VARIANT_ALLELES]) > 0
         )  # (n_clones, n_variants)
-        detected = (
-            np.asarray(self.capp_data.data.layers[_LAYER_VARIANT_ALLELES]) > 0
-        )  # (n_timepoints, n_variants)
+        masked_vaf = self.capp_data.masked_vaf(min_vaf=min_vaf, min_reads=min_reads)
+        detected = ~np.isnan(masked_vaf)  # (n_timepoints, n_variants)
 
         # clone_detected[c, t] = True iff clone c has >=1 variant detected at timepoint t.
         clone_detected = (
@@ -407,6 +414,8 @@ class CappseqModel:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
+        min_vaf: float = 0.0,
+        min_reads: int = 0,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.
 
@@ -421,6 +430,13 @@ class CappseqModel:
                 proportions) rather than optimized. If False, they're free parameters too.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
+            min_vaf: `mode="dependent"` only — passed to `_compute_clonal_first_appearance`
+                (see there, and `CappseqData.masked_vaf`) when seeding
+                `clone_first_appearance`. Ignored for `mode="independent"`. Defaults
+                (`min_vaf=0.0`, `min_reads=0`) reproduce the old, pre-`masked_vaf`
+                behavior of treating any nonzero read count as a detection; raise them
+                to require a more confident detection instead.
+            min_reads: `mode="dependent"` only — same as `min_vaf`.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -439,7 +455,9 @@ class CappseqModel:
                 random_seed=random_seed,
             )
         if mode == "dependent":
-            clone_first_appearance = self._compute_clonal_first_appearance()
+            clone_first_appearance = self._compute_clonal_first_appearance(
+                min_vaf=min_vaf, min_reads=min_reads
+            )
             return self._fit_dependent(
                 fix_initial_timepoint=fix_initial_timepoint,
                 clone_first_appearance=clone_first_appearance,
