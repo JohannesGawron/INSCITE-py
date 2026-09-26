@@ -5,6 +5,7 @@ The script is loaded by path — it lives in the Snakemake workflow, not the pac
 """
 
 import importlib.util
+import os
 import shutil
 from pathlib import Path
 
@@ -33,18 +34,29 @@ cappseq = _load_script("preprocess_cappseq")
 # The full compress_bscite_tree pipeline needs R + B-SCITE's own VAFclusterEMpackage
 # source (not vendored into this repo) -- skip rather than fail where either is
 # unavailable (e.g. the `test` pixi env, which has no R; CI; a fresh clone).
-_BSCITE_VAFCLUSTEREM_PKG_DIR = (
-    Path.home()
-    / "Desktop"
-    / "Euler"
-    / "INTeRCePT"
-    / "B-SCITE"
-    / "VAFclusterEMpackage"
-    / "VAFclusterEM"
+# BSCITE_VAFCLUSTEREM_PKG_DIR overrides the default (this developer's own local
+# B-SCITE checkout) for anyone else who wants to opt into these integration tests --
+# without it, they (and CI) just skip, which is fine: test_build_clonal_tree_groups_
+# by_stubbed_cluster_labels below exercises build_clonal_tree's own grouping/parent-
+# mapping logic deterministically, without R, on every run.
+_BSCITE_VAFCLUSTEREM_PKG_DIR = Path(
+    os.environ.get(
+        "BSCITE_VAFCLUSTEREM_PKG_DIR",
+        str(
+            Path.home()
+            / "Desktop"
+            / "Euler"
+            / "INTeRCePT"
+            / "B-SCITE"
+            / "VAFclusterEMpackage"
+            / "VAFclusterEM"
+        ),
+    )
 )
 _SKIP_COMPRESS_INTEGRATION = pytest.mark.skipif(
     shutil.which("Rscript") is None or not _BSCITE_VAFCLUSTEREM_PKG_DIR.is_dir(),
-    reason="needs R and a local B-SCITE clone's VAFclusterEMpackage source",
+    reason="needs R and a local B-SCITE clone's VAFclusterEMpackage source "
+    "(set BSCITE_VAFCLUSTEREM_PKG_DIR to opt in)",
 )
 
 CELLS = ["AAAC-1", "AAAG-1", "CCCT-1"]
@@ -624,6 +636,74 @@ def test_build_clonal_tree_rejects_bulk_mutation_order_mismatch():
             r_lib_dir="unused",
             scratch_dir="unused",
         )
+
+
+def test_build_clonal_tree_groups_by_stubbed_cluster_labels(monkeypatch):
+    """Deterministic, R-free coverage of build_clonal_tree's own grouping/clone-id/
+    parent-mapping logic: the R-based integration tests below are skipped whenever
+    Rscript or a local B-SCITE checkout aren't available (true for CI and most other
+    machines), so without this, that logic is never actually exercised outside one
+    specific workstation. Stubs cluster_chain itself (the R subprocess contract) --
+    that contract is exercised separately, for real, by the integration tests below
+    wherever they do run.
+
+    _TREE_PARENT_VECTOR's tree (see its comment above) has one non-trivial chain,
+    [1, 5]; the stub assigns its two mutations different cluster labels (kept split)
+    while every trivial (length 1) chain collapses on its own regardless of the
+    stub, exercising both branches of the grouping logic and the full clone-id/
+    parent-chain assignment across boundary nodes, chains, and root.
+    """
+
+    def fake_cluster_chain(*, chain_mutation_ids, **kwargs):
+        if len(chain_mutation_ids) < 2:
+            return [1] * len(chain_mutation_ids)
+        return [1, 2]
+
+    monkeypatch.setattr(compress, "cluster_chain", fake_cluster_chain)
+
+    n_mutations = len(_TREE_MUTATION_ORDER)
+    clone_mutations, clone_parent, root_clone = compress.build_clonal_tree(
+        parent_vector=_TREE_PARENT_VECTOR,
+        mutation_order=_TREE_MUTATION_ORDER,
+        bulk_mutation_ids=_TREE_MUTATION_ORDER,
+        mutant=np.zeros((n_mutations, 1)),
+        reference=np.ones((n_mutations, 1)),
+        cluster_vafs_script="unused",
+        vafclusterem_pkg_dir="unused",
+        r_lib_dir="unused",
+        scratch_dir="unused",
+    )
+
+    assert root_clone == 0
+    clones_by_mutations = {
+        frozenset(muts): cid for cid, muts in clone_mutations.items()
+    }
+    assert set(clones_by_mutations) == {
+        frozenset(),  # root
+        frozenset({"chr3:3:A/G"}),  # boundary node 2
+        frozenset({"chr4:4:A/G"}),  # chain [3]
+        frozenset({"chr5:5:A/G"}),  # chain [4]
+        frozenset({"chr1:1:A/G"}),  # chain [0]
+        frozenset({"chr2:2:A/G"}),  # chain [1, 5], cluster label 1
+        frozenset({"chr6:6:A/G"}),  # chain [1, 5], cluster label 2 -- kept split
+    }
+
+    node2_clone = clones_by_mutations[frozenset({"chr3:3:A/G"})]
+    node0_clone = clones_by_mutations[frozenset({"chr1:1:A/G"})]
+    node1_chain_first_clone = clones_by_mutations[frozenset({"chr2:2:A/G"})]
+    node1_chain_second_clone = clones_by_mutations[frozenset({"chr6:6:A/G"})]
+
+    # node 2's real tree-parent is node 0 -- its clone's parent must be node 0's,
+    # not merely "some boundary/root clone".
+    assert clone_parent[node2_clone] == node0_clone
+    # chain [3]/[4] both hang off boundary node 2.
+    assert clone_parent[clones_by_mutations[frozenset({"chr4:4:A/G"})]] == node2_clone
+    assert clone_parent[clones_by_mutations[frozenset({"chr5:5:A/G"})]] == node2_clone
+    # node 0 and node 1 (chain [1, 5]'s first clone) both hang directly off the root.
+    assert clone_parent[node0_clone] == root_clone
+    assert clone_parent[node1_chain_first_clone] == root_clone
+    # the chain's second cluster chains onto its first, not back to the root.
+    assert clone_parent[node1_chain_second_clone] == node1_chain_first_clone
 
 
 @_SKIP_COMPRESS_INTEGRATION
