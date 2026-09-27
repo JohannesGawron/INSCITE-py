@@ -319,9 +319,9 @@ def test_clonal_structure_plot_matches_cappseq_layout_with_clones_as_columns():
     ax = _structure().plot()
 
     assert [t.get_text() for t in ax.get_xticklabels()] == [
+        "clone_2",
         "clone_0",
         "clone_1",
-        "clone_2",
     ]
     assert ax.get_xlabel() == "Clone"
     assert ax.get_ylabel() == "Variant"
