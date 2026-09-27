@@ -13,7 +13,10 @@ assignment) -> render_clonal_tree (if configured; renders the clonal tree to a P
 reconcile_bscite is the one explicit step where the two datasets meet —
 preprocess_bscite's own output never depends on CAPP-seq config. Separately,
 preprocess_cappseq (if configured) builds an INSCITE CappseqData h5ad straight from
-the raw CAPP-seq bulk tables, independent of the B-SCITE side entirely.
+the raw CAPP-seq bulk tables, independent of the B-SCITE side entirely. run_inscite
+(if configured) is where the two finally meet again: it reconciles
+bscite_clonal_structure's and preprocess_cappseq's independently-built h5ads onto a
+shared variant panel, fits INSCITE in both modes, and plots the results.
 
     pixi run -e workflow snakemake --cores 4
 """
@@ -116,6 +119,11 @@ rule all:
         ],
         [
             OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_tree.png"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/inscite/fish_dependent_projected.png"
             for patient, sample, library in sorted(SAMPLES)
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
@@ -382,3 +390,40 @@ rule render_clonal_tree:
         png=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.png",
     shell:
         "dot -Tpng {input.gv} -o {output.png}"
+
+
+rule run_inscite:
+    """Fits INSCITE against the B-SCITE-derived clonal structure and the CAPP-seq
+    longitudinal data, plots both raw inputs, and plots the fitted dynamics from
+    both modes — the growth-rate ("dependent") mode's plot also projects
+    `inscite_fit_params.prediction_horizon` pseudotime units into the future (the
+    independent mode has no dynamics model to extrapolate with, so its plot is
+    observed-only). See scripts/run_inscite.py's module docstring for how the two
+    h5ads (built independently, and not guaranteed to share the same variant panel)
+    get reconciled first.
+    """
+    input:
+        clonal_structure=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_structure.h5ad",
+        cappseq_data=OUTPUT_DIR / LIBRARY_DIR / "cappseq_data.h5ad",
+    output:
+        structure_plot=OUTPUT_DIR / LIBRARY_DIR / "inscite" / "clonal_structure.png",
+        cappseq_plot=OUTPUT_DIR / LIBRARY_DIR / "inscite" / "cappseq_data.png",
+        independent_fish_plot=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "inscite"
+        / "fish_independent.png",
+        dependent_fish_plot=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "inscite"
+        / "fish_dependent_projected.png",
+    params:
+        fix_initial_timepoint=config.get("inscite_fit_params", {}).get(
+            "fix_initial_timepoint", True
+        ),
+        n_restarts=config.get("inscite_fit_params", {}).get("n_restarts", 10),
+        random_seed=config.get("inscite_fit_params", {}).get("random_seed", 0),
+        prediction_horizon=config.get("inscite_fit_params", {}).get(
+            "prediction_horizon", 2.0
+        ),
+    script:
+        "scripts/run_inscite.py"

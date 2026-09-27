@@ -198,6 +198,41 @@ class VariantData:
     def _verify_subclass_specific(self) -> None:
         """Hook for subclasses to enforce additional integrity checks on `self.data`."""
 
+    @staticmethod
+    def _hierarchical_order(vafs: np.ndarray) -> np.ndarray:
+        """Average-linkage hierarchical clustering (Euclidean distance) leaf order
+        over `vafs`'s rows — NaN imputed to 0 just for this distance computation, so
+        an undetected row doesn't break clustering. Shared by `_plot_vaf_heatmap`'s
+        default row ordering and `variant_order`, so both compute the exact same
+        thing.
+
+        Returns:
+            An index array into `vafs`'s rows, shape (n_rows,).
+        """
+        # Deferred: scipy is only needed for plotting/ordering, not for constructing or
+        # validating any VariantData.
+        from scipy.cluster.hierarchy import leaves_list, linkage
+        from scipy.spatial.distance import pdist
+
+        if vafs.shape[0] <= 1:
+            return np.arange(vafs.shape[0])
+        vafs_for_clustering = np.nan_to_num(vafs, nan=0.0)
+        return leaves_list(linkage(pdist(vafs_for_clustering), method="average"))
+
+    def variant_order(self) -> list[str]:
+        """This instance's `variant_names`, reordered by the same hierarchical
+        clustering `plot()` uses by default (average-linkage, Euclidean distance, on
+        `self.data.X`) — without needing to render a plot.
+
+        Pass this to another `VariantData`'s `plot(row_order=...)` to make its
+        variants line up with this one's, e.g.
+        `capp_data.plot(row_order=structure.variant_order())` orders `capp_data`'s
+        heatmap by `structure`'s own clustering instead of computing `capp_data`'s own.
+        """
+        vafs = np.asarray(self.data.X).T  # (n_variants, n_rows)
+        order = self._hierarchical_order(vafs)
+        return list(np.asarray(self.variant_names)[order])
+
     def _plot_vaf_heatmap(
         self,
         vafs: np.ndarray,
@@ -210,6 +245,8 @@ class VariantData:
         title: str,
         row_axis_label: str,
         column_axis_label: str,
+        row_order: Sequence[str] | None = None,
+        cluster_columns: bool = False,
     ) -> "Axes":
         """Shared rendering for `CappseqData.plot`/`ClonalStructure.plot` (and any
         future `plot` on a `VariantData` subclass, e.g. `SingleCellData` — override
@@ -235,27 +272,54 @@ class VariantData:
             title: Plot title.
             row_axis_label: Y-axis label.
             column_axis_label: X-axis label.
+            row_order: If given, use this row order instead of computing hierarchical
+                clustering — must contain exactly `row_labels`' own values, just
+                reordered (e.g. from another `VariantData`'s `variant_order()`).
+                `None` (the default) computes hierarchical clustering as before.
+            cluster_columns: If True, also reorder columns by the same hierarchical
+                clustering (on `vafs.T`, i.e. each column's VAF profile across rows).
+                Default False, since a caller whose columns have an inherent order
+                that shouldn't be scrambled (e.g. `CappseqData.plot`'s pseudotimes)
+                must never set this.
 
         Returns:
             The matplotlib `Axes` the heatmap was drawn on.
+
+        Raises:
+            ValueError: if `row_order` is given but doesn't contain exactly
+                `row_labels`' own values.
         """
-        # Deferred: matplotlib/scipy are only needed for plotting, not for constructing
-        # or validating any VariantData — don't force every import of this module to
-        # pay their import cost (or require them installed at all) just to use the data.
+        # Deferred: matplotlib is only needed for plotting, not for constructing or
+        # validating any VariantData — don't force every import of this module to pay
+        # its import cost (or require it installed at all) just to use the data.
         from matplotlib import pyplot as plt
-        from scipy.cluster.hierarchy import leaves_list, linkage
-        from scipy.spatial.distance import pdist
 
         row_label_array = np.asarray(row_labels)
+        column_label_array = np.asarray(column_labels)
 
-        if vafs.shape[0] > 1:
-            vafs_for_clustering = np.nan_to_num(vafs, nan=0.0)
-            order = leaves_list(linkage(pdist(vafs_for_clustering), method="average"))
+        if row_order is not None:
+            row_order = list(row_order)
+            if set(row_order) != set(row_label_array.tolist()):
+                raise ValueError(
+                    "row_order must contain exactly row_labels' own values, just "
+                    "reordered — missing: "
+                    f"{sorted(set(row_label_array.tolist()) - set(row_order))[:5]}, "
+                    f"extra: {sorted(set(row_order) - set(row_label_array.tolist()))[:5]}."
+                )
+            position = {label: i for i, label in enumerate(row_label_array)}
+            order = np.array([position[label] for label in row_order])
         else:
-            order = np.arange(vafs.shape[0])
+            order = self._hierarchical_order(vafs)
 
-        ordered_vafs = vafs[order]
+        column_order = (
+            self._hierarchical_order(vafs.T)
+            if cluster_columns
+            else np.arange(vafs.shape[1])
+        )
+
+        ordered_vafs = vafs[np.ix_(order, column_order)]
         ordered_row_labels = row_label_array[order]
+        ordered_column_labels = column_label_array[column_order]
 
         if ax is None:
             fig, ax = plt.subplots(figsize=(14, 7), facecolor="white")
@@ -278,8 +342,8 @@ class VariantData:
             vmax=1,
         )
 
-        ax.set_xticks(range(len(column_labels)))
-        ax.set_xticklabels(column_labels)
+        ax.set_xticks(range(len(ordered_column_labels)))
+        ax.set_xticklabels(ordered_column_labels)
         ax.set_yticks(range(len(ordered_row_labels)))
         ax.set_yticklabels(ordered_row_labels)
 
@@ -517,20 +581,21 @@ class CappseqData(VariantData):
         ax: "Axes | None" = None,
         cmap: str = "viridis",
         title: str | None = None,
+        row_order: Sequence[str] | None = None,
     ) -> "Axes":
         """Heatmap of variant allele frequencies (VAF) over time: rows are variants
-        (reordered by hierarchical clustering on their VAF time series), columns are
-        `_OBS_PSEUDOTIME_COL`'s observed pseudotimes, color encodes VAF. Layout matches
-        `ClonalStructure.plot`/`ClonalEvolution.plot_fish` — both plot methods share
-        `_plot_vaf_heatmap` and differ only in what the columns represent (pseudotime
-        here, clone there) and the resulting labels/title.
+        (by default, reordered by hierarchical clustering on their VAF time series),
+        columns are `_OBS_PSEUDOTIME_COL`'s observed pseudotimes, color encodes VAF.
+        Layout matches `ClonalStructure.plot`/`ClonalEvolution.plot_fish` — both plot
+        methods share `_plot_vaf_heatmap` and differ only in what the columns
+        represent (pseudotime here, clone there) and the resulting labels/title.
 
-        Clustering uses Euclidean distance + average linkage on the VAF matrix (NaN —
-        zero read depth at that variant/timepoint, see `_compute_vafs` — imputed to 0
-        for this distance computation only, so an undetected timepoint doesn't break
-        clustering). The heatmap itself renders NaN as a distinct grey rather than
-        silently treating it as 0, so missing coverage stays visually distinguishable
-        from an actually-zero VAF.
+        Clustering (when `row_order` isn't given) uses Euclidean distance + average
+        linkage on the VAF matrix (NaN — zero read depth at that variant/timepoint,
+        see `_compute_vafs` — imputed to 0 for this distance computation only, so an
+        undetected timepoint doesn't break clustering). The heatmap itself renders NaN
+        as a distinct grey rather than silently treating it as 0, so missing coverage
+        stays visually distinguishable from an actually-zero VAF.
 
         Args:
             path: If given, save the figure here via `savefig` (300 DPI, matching
@@ -539,6 +604,10 @@ class CappseqData(VariantData):
             ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
             cmap: Matplotlib colormap name for VAF values (0 to 1).
             title: Plot title. Defaults to a generic title.
+            row_order: If given, order variants this way instead of computing
+                hierarchical clustering — e.g. `structure.variant_order()`, to match
+                a `ClonalStructure.plot()`'s ordering. Must contain exactly this
+                instance's `variant_names`, just reordered.
 
         Returns:
             The matplotlib `Axes` the heatmap was drawn on.
@@ -555,6 +624,7 @@ class CappseqData(VariantData):
             title=title or "CAPP-seq Variant Allele Frequencies Over Time",
             row_axis_label="Variant",
             column_axis_label="Pseudotime",
+            row_order=row_order,
         )
 
     def masked_vaf(self, *, min_vaf: float = 0.0, min_reads: int = 0) -> np.ndarray:
@@ -777,18 +847,28 @@ class ClonalStructure(VariantData):
         ax: "Axes | None" = None,
         cmap: str = "viridis",
         title: str | None = None,
+        row_order: Sequence[str] | None = None,
+        cluster_columns: bool = True,
     ) -> "Axes":
         """Heatmap of variant allele frequencies (VAF) by clone: rows are variants
-        (reordered by hierarchical clustering on their VAF profile across clones),
-        columns are clones, color encodes VAF. Layout matches
-        `CappseqData.plot`/`ClonalEvolution.plot_fish` — both plot methods share
-        `_plot_vaf_heatmap` and differ only in what the columns represent (clone here,
-        pseudotime there) and the resulting labels/title.
+        (by default, reordered by hierarchical clustering on their VAF profile across
+        clones), columns are clones (by default, also reordered by hierarchical
+        clustering, on each clone's VAF profile across variants), color encodes VAF.
+        Layout matches `CappseqData.plot`/`ClonalEvolution.plot_fish` — both plot
+        methods share `_plot_vaf_heatmap` and differ only in what the columns
+        represent (clone here, pseudotime there) and the resulting labels/title;
+        unlike here, `CappseqData.plot` never clusters its columns, since pseudotime
+        order is meaningful and must stay chronological — clone order carries no such
+        constraint, so clustering it by default surfaces similar clones next to each
+        other instead of leaving them in whatever order `structure` happened to list
+        them.
 
-        Clustering uses Euclidean distance + average linkage on the variant-by-clone VAF
-        matrix. Unlike `CappseqData.plot`, `self.data.X` here is never NaN (this class's
-        `_compute_vafs` maps zero depth to 0, not NaN — see its docstring), but NaN is
-        still rendered as a distinct grey defensively, for consistency with `CappseqData.plot`.
+        Clustering (when `row_order` isn't given, and for columns when
+        `cluster_columns` is true) uses Euclidean distance + average linkage on the
+        variant-by-clone VAF matrix. Unlike `CappseqData.plot`, `self.data.X` here is
+        never NaN (this class's `_compute_vafs` maps zero depth to 0, not NaN — see
+        its docstring), but NaN is still rendered as a distinct grey defensively, for
+        consistency with `CappseqData.plot`.
 
         Args:
             path: If given, save the figure here via `savefig` (300 DPI, matching
@@ -797,6 +877,13 @@ class ClonalStructure(VariantData):
             ax: Existing matplotlib axes to draw on. A new figure/axes is created if `None`.
             cmap: Matplotlib colormap name for VAF values (0 to 1).
             title: Plot title. Defaults to a generic title.
+            row_order: If given, order variants this way instead of computing
+                hierarchical clustering — e.g. another `VariantData`'s
+                `variant_order()`. Must contain exactly this instance's
+                `variant_names`, just reordered.
+            cluster_columns: If True (the default), also reorder clones by
+                hierarchical clustering. Set False to keep `structure`'s own clone
+                order (`self.data.obs_names`'s order) instead.
 
         Returns:
             The matplotlib `Axes` the heatmap was drawn on.
@@ -812,6 +899,8 @@ class ClonalStructure(VariantData):
             title=title or "Clonal Structure Variant Allele Frequencies",
             row_axis_label="Variant",
             column_axis_label="Clone",
+            row_order=row_order,
+            cluster_columns=cluster_columns,
         )
 
     @classmethod

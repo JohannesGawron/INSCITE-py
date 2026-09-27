@@ -27,7 +27,23 @@ bscite_params:
 # one cluster per mutation in the chain, which on real, noisy bulk data tends to
 # barely compress at all (see compress_bscite_tree.py's module docstring for why).
 compress_bscite_params:
-  max_clusters_per_chain: 4
+  max_clusters_per_chain: 2
+
+# run_inscite's own fitting/plotting parameters.
+inscite_fit_params:
+  # If true, the first CAPP-seq timepoint's clone fractions/initial_condition are
+  # held fixed at the clonal structure's own relative_proportions (its
+  # B-SCITE-attachment-derived clone fractions) rather than fit freely -- assumes
+  # that timepoint is close enough to the structure's own reference point to trust
+  # directly. Set to false to fit it freely instead.
+  fix_initial_timepoint: true
+  n_restarts: 10 # random restarts per fit() call (see CappseqModel.fit)
+  random_seed: 0 # fixed by default so the pipeline's own plots are reproducible
+  # Pseudotime units (same scale as CAPP-seq's own 0-indexed -P<n> pseudotimes)
+  # the growth-rate ("dependent") mode's fish plot projects past the last observed
+  # timepoint. Not used by the independent mode's plot (no dynamics model to
+  # extrapolate with).
+  prediction_horizon: 2.0
 
 # One entry per MONDRIAN library to convert. Libraries whose COMPASS run failed (the
 # cell-assignment file is only an error message) make the rule fail — leave them out.
@@ -39,4 +55,4 @@ samples:
     sample: G2022_498
     library: GFB-14191
     # Set this only to a biologically matching CAPP-seq patient ID.
-    # cappseq_patient: <matching CAPP-seq patient ID>
+    cappseq_patient: LYM004 
