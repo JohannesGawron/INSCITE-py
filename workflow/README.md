@@ -22,7 +22,17 @@ results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.png                 # rendered clonal_tree.gv; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/clonal_structure.h5ad           # INSCITE ClonalStructure; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/cell_assignment.tsv            # cell -> clone, for SingleCellData.set_cell_assignment
+results/{patient}/{sample}/{library}/bscite/clonal_structure.simplified.h5ad  # clustered clones; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/cell_assignment.simplified.tsv
 results/{patient}/{sample}/{library}/cappseq_data.h5ad                     # INSCITE CappseqData; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/inscite/clonal_structure.png          # only if cappseq_patient is set
+results/{patient}/{sample}/{library}/inscite/cappseq_data.png
+results/{patient}/{sample}/{library}/inscite/fish_independent.png
+results/{patient}/{sample}/{library}/inscite/fish_dependent_projected.png
+results/{patient}/{sample}/{library}/inscite_simplified/clonal_structure.png  # same, against the simplified structure
+results/{patient}/{sample}/{library}/inscite_simplified/cappseq_data.png
+results/{patient}/{sample}/{library}/inscite_simplified/fish_independent.png
+results/{patient}/{sample}/{library}/inscite_simplified/fish_dependent_projected.png
 ```
 
 Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `reconcile_bscite`
@@ -30,10 +40,14 @@ Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `re
 meet) → `filter_bscite_variants` (drops variants with weak CAPP-seq support, if configured)
 → `preprocess_bscite_bulk` (CAPP-seq only, if configured) → `run_bscite` (if configured) →
 `compress_bscite_tree` (if configured) → `bscite_clonal_structure` (if configured) →
-`render_clonal_tree` (if configured). `preprocess_bscite`'s own output never depends on
+`simplify_clonal_structure` (if configured; clusters clones that are hard to tell
+apart) → `render_clonal_tree` (if configured). `preprocess_bscite`'s own output never depends on
 CAPP-seq config — see "Reconciliation" below. Separately, `preprocess_cappseq` (if
 configured) builds `cappseq_data.h5ad` straight from the raw CAPP-seq bulk tables,
-independent of the B-SCITE side entirely — see "CappseqData" below.
+independent of the B-SCITE side entirely — see "CappseqData" below. `run_inscite` (if
+configured) is where the two meet again — see "Fitting INSCITE" below.
+`run_inscite_simplified` is exactly `run_inscite`, but against
+`simplify_clonal_structure`'s simplified clonal structure instead.
 
 List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
 
@@ -197,10 +211,12 @@ A clone's genotype is the union of its own member mutations and every ancestor
 clone's (the standard infinite-sites convention — a clone carries every mutation its
 lineage acquired, not just the ones assigned to its own clonal-tree node). Since
 B-SCITE's clones don't correspond to any independently known copy-number state
-(they're derived from the mutation tree alone, not from MONDRIAN/COMPASS), each
-variant's allele counts in `clonal_structure.h5ad` are a simple presence/absence call
-(`total_alleles=1`, `variant_alleles=1` if the clone's genotype carries the variant,
-else `0`) — a deliberate simplification, not an attempt at quantitative copy number.
+(they're derived from the mutation tree alone, not from MONDRIAN/COMPASS),
+`clonal_structure.h5ad` assumes diploidy throughout (`total_alleles=2` everywhere)
+rather than a real, measured copy number — `variant_alleles=1` if the clone's
+genotype carries the variant, else `0`, so a present variant reads as a
+heterozygous VAF of 0.5 (not a homozygous 1.0) and an absent one as 0.0. A deliberate
+simplification, not an attempt at quantitative copy number.
 
 **Cell attachment is scored directly against each compressed clone, not taken from
 B-SCITE's own `-a` flag.** B-SCITE's `-a` output scores every cell against the
@@ -219,6 +235,43 @@ invoked with. A cell's clone is whichever scores highest; an exact tie (vanishin
 unlikely with continuous log-scores) breaks toward the lowest clone id.
 `relative_proportions` is the fraction of cells assigned to each clone this way.
 
+## Simplifying the clonal structure
+
+`simplify_clonal_structure` (`scripts/simplify_clonal_structure.py`) addresses a
+practical problem: `bscite_clonal_structure` can produce a clonal structure with as
+many clones as the compressed clonal tree has nodes, many of which differ from each
+other by only one or two variants and aren't really distinguishable in practice. It
+clusters clones via average-linkage hierarchical clustering on Hamming distance
+between clones' binary `variant_alleles` genotypes — the natural distance metric for
+binary presence/absence vectors — but doesn't cut that clustering at a fixed clone
+count. Instead, the final clone count is chosen automatically, by minimizing
+
+    -2 * cluster_log_likelihood(k) + prior_strength * (k - k_prior)**2
+
+over candidate cluster counts `k`. The first term is a real fit measure (a Bernoulli
+log-likelihood of each clone's genotype against its cluster's own empirical
+per-variant presence proportion, mirroring `compress_bscite_tree`'s own AIC-style
+search); the second is a Gaussian-prior-style penalty centered at
+`simplify_clonal_structure_params.k_prior` (your preferred/expected clone count) —
+`prior_strength` is that prior's precision: `0` disables it entirely (pure fit, which
+trivially prefers one cluster per original clone), and a very large value effectively
+forces exactly `k_prior` regardless of what the data alone would suggest.
+
+A cluster's consensus genotype, per variant, is a plain majority vote across its
+member clones (at least half carry it → present, an exact tie rounds toward
+presence) — deliberately *not* the infinite-sites cumulative union
+`bscite_clonal_structure` itself uses to build each original clone's genotype: a
+simplified clone here is a practical, one-off summary of several already-built
+clones, not a phylogenetically principled genotype in its own right. As in
+`clonal_structure.h5ad`, diploidy is assumed throughout, so a present consensus
+variant reads as a heterozygous VAF of 0.5, not a homozygous 1.0.
+`relative_proportions` is the sum of a cluster's member clones' own (merging clones
+doesn't change any cell's attachment, only which broader group its clone now belongs
+to); `cell_assignment.tsv` is rewritten to map every cell straight to its new,
+merged clone id (`simplified_clone_<n>` — distinct from `bscite_clonal_structure`'s
+own `bscite_clone_<n>` labels, since this is a separate, coarser clone set), so it
+stays a valid `SingleCellData.set_cell_assignment` input.
+
 ## Rendering the clonal tree
 
 `render_clonal_tree` renders `clonal_tree.gv` to `clonal_tree.png` via Graphviz's
@@ -234,8 +287,11 @@ directly from the raw CAPP-seq bulk tables, loadable via
 (no `mutation_order.txt`/reconciliation involved at all): `CappseqData` is
 "longitudinal read counts, independent of any clonal structure" (see
 `inscite_py.types`'s module docstring), so whoever later pairs it with a
-`ClonalStructure` (e.g. `CappseqModel`, or `inscite_py.types.reconcile_variants`)
-reconciles the two variant panels themselves.
+`ClonalStructure` (e.g. `run_inscite`, below) reconciles the two variant panels
+themselves — `inscite_py.types.reconcile_variants` looks like the built-in tool for
+that, but is currently commented out there as dead draft code (written against a
+pre-AnnData-backed API from an earlier version of these classes), so `run_inscite`
+reimplements the same restrict-to-shared-variants logic itself.
 
 One row per pseudotime (one per CAPP-seq bulk table for that sample's
 `cappseq_patient`); `pseudotime_points` is the 0-indexed pseudotime number from each
@@ -245,3 +301,33 @@ convention (`inscite_py.data.cappseq.load_data`'s own
 (rare — CAPP-seq panels are normally fixed across timepoints) gets `0` mutant / `0`
 reference reads for that timepoint, not dropped — same padding convention as
 `preprocess_bscite.py`'s `build_bulk_table`.
+
+## Fitting INSCITE
+
+`run_inscite` (`scripts/run_inscite.py`) is where the B-SCITE-derived clonal
+structure and the CAPP-seq longitudinal data finally meet: it loads both h5ads,
+restricts them to their shared variants (`bscite_clonal_structure`'s and
+`preprocess_cappseq`'s outputs are built independently and aren't guaranteed to
+cover the same variant panel), plots each on its own, fits INSCITE in both modes
+(`Inscite.fit`), and plots the fitted dynamics.
+
+The two modes' plots differ in an important way: `"dependent"` (growth-rate) mode
+has a parametric model of clonal dynamics, so its plot also projects
+`inscite_fit_params.prediction_horizon` pseudotime units past the last observed
+timepoint — rendered fading out via `plot_fish`'s own `most_recent_time_point`, so
+the projected region is visually distinct from what was actually observed.
+`"independent"` mode fits free, per-timepoint clone fractions with no dynamics
+model at all, so there is nothing principled to extrapolate with — its plot covers
+only the observed timepoints.
+
+`inscite_fit_params` (config) also sets `fix_initial_timepoint` (whether the first
+CAPP-seq timepoint's clone fractions are held fixed at the clonal structure's own
+`relative_proportions`, or fit freely too) and `n_restarts`/`random_seed` (passed to
+`Inscite.fit` as-is — `random_seed` defaults to a fixed value, not `None`, so the
+pipeline's own plots are reproducible across runs).
+
+`run_inscite_simplified` runs the exact same script against
+`simplify_clonal_structure`'s simplified clonal structure instead of
+`bscite_clonal_structure`'s original one (output under `inscite_simplified/` rather
+than `inscite/`) — same `inscite_fit_params`, same algorithm, just fewer, coarser
+clones to fit against.

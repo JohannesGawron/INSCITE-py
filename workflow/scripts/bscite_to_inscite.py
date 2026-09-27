@@ -31,10 +31,19 @@ acquired).
 
 Since B-SCITE's clones don't correspond to any independently known copy-number state
 (they're derived from the mutation tree alone, not from MONDRIAN/COMPASS), each
-variant's allele counts in the resulting `ClonalStructure` are a simple
-presence/absence call (`total_alleles=1`, `variant_alleles=1` if the clone's genotype
-carries the variant, else `0`) rather than a real copy number -- a deliberate
-simplification, not an attempt at quantitative copy number.
+variant's allele counts in the resulting `ClonalStructure` assume diploidy throughout
+(`total_alleles=2` everywhere) rather than a real, measured copy number --
+`variant_alleles` is `1` if the clone's genotype carries the variant, else `0`, so a
+present variant reads as a heterozygous VAF of 0.5 (one mutant copy out of two) and
+an absent one as 0.0 -- not an attempt at quantitative copy number, just a fixed,
+disclosed assumption in place of one.
+
+The clonal tree's root (the clone with a completely empty cumulative genotype -- see
+`cumulative_clone_mutations`) is always placed at row/position 0, regardless of its
+own numeric B-SCITE clone id: INSCITE's fitting treats clone 0 as the fixed wild-type
+reference (`relative_fitness` is defined relative to it -- see `growth.py`'s
+`predict_clonal_fractions`), so that position must actually be unmutated for the
+fitted fitnesses to mean what they're supposed to.
 
 Needs `inscite_py` installed (unlike `preprocess_bscite.py`/`compress_bscite_tree.py`,
 which avoid it to stay usable in the workflow's lightweight conda env) — this script
@@ -235,6 +244,15 @@ def build_clonal_structure(
 
     cumulative = cumulative_clone_mutations(clone_mutations, clone_parent, root_clone)
     clone_ids = sorted(clone_mutations)
+    # INSCITE's fitting treats clone 0 (position 0, not any particular label) as the
+    # fixed wild-type reference -- relative_fitness is defined relative to it (see
+    # growth.py's predict_clonal_fractions). root_clone is always the one clone with
+    # a completely empty cumulative genotype (cumulative_clone_mutations: every other
+    # clone's own mutation list is non-empty by construction, so its cumulative
+    # genotype can never be empty either), so move it to position 0 regardless of its
+    # own numeric B-SCITE clone id.
+    clone_ids.remove(root_clone)
+    clone_ids.insert(0, root_clone)
     clone_labels = [_CLONE_LABEL.format(clone_id) for clone_id in clone_ids]
 
     n_cells_per_clone = Counter(cell_to_clone.values())
@@ -249,7 +267,10 @@ def build_clonal_structure(
             for clone_id in clone_ids
         ]
     )
-    total_alleles = np.ones_like(variant_alleles)
+    # Assumed diploid throughout (2 allele copies per variant, everywhere) -- not a
+    # real, measured copy number (see module docstring), just what makes a present
+    # variant read as a heterozygous VAF of 0.5 rather than a homozygous 1.0.
+    total_alleles = np.full_like(variant_alleles, 2)
 
     def with_obs_columns(matrix: np.ndarray) -> pd.DataFrame:
         df = pd.DataFrame(matrix, columns=mutation_order)
