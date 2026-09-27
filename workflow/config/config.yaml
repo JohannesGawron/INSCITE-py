@@ -29,6 +29,18 @@ bscite_params:
 compress_bscite_params:
   max_clusters_per_chain: 2
 
+# simplify_clonal_structure's own parameters. The final clone count isn't set
+# directly -- it's chosen automatically by minimizing a fit term (how well each
+# cluster's consensus genotype actually explains its member clones) plus a
+# Gaussian-prior-style penalty centered at k_prior, weighted by prior_strength.
+simplify_clonal_structure_params:
+  k_prior: 6 # preferred/expected clone count after clustering
+  # How strongly to prefer k_prior over whatever the fit term alone would choose --
+  # 0 disables the prior (pure fit-driven, which trivially prefers one clone per
+  # original clone); very large values effectively force exactly k_prior. Tune to
+  # how much you trust k_prior over letting the data decide.
+  prior_strength: 0.1
+
 # run_inscite's own fitting/plotting parameters.
 inscite_fit_params:
   # If true, the first CAPP-seq timepoint's clone fractions/initial_condition are

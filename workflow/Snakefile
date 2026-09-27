@@ -9,7 +9,9 @@ with weak CAPP-seq support, if configured) -> preprocess_bscite_bulk (CAPP-seq o
 configured) -> run_bscite (if configured) -> compress_bscite_tree (if configured;
 compresses B-SCITE's mutation tree into a clonal tree) -> bscite_clonal_structure (if
 configured; converts the clonal tree into an INSCITE ClonalStructure + cell
-assignment) -> render_clonal_tree (if configured; renders the clonal tree to a PNG).
+assignment) -> simplify_clonal_structure (if configured; clusters clones that are
+hard to tell apart into a coarser, consensus-genotype clonal structure) ->
+render_clonal_tree (if configured; renders the clonal tree to a PNG).
 reconcile_bscite is the one explicit step where the two datasets meet —
 preprocess_bscite's own output never depends on CAPP-seq config. Separately,
 preprocess_cappseq (if configured) builds an INSCITE CappseqData h5ad straight from
@@ -17,6 +19,8 @@ the raw CAPP-seq bulk tables, independent of the B-SCITE side entirely. run_insc
 (if configured) is where the two finally meet again: it reconciles
 bscite_clonal_structure's and preprocess_cappseq's independently-built h5ads onto a
 shared variant panel, fits INSCITE in both modes, and plots the results.
+run_inscite_simplified (if configured) is exactly run_inscite, but against
+simplify_clonal_structure's simplified clonal structure instead.
 
     pixi run -e workflow snakemake --cores 4
 """
@@ -123,7 +127,17 @@ rule all:
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
         [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_structure.simplified.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
             OUTPUT_DIR / f"{patient}/{sample}/{library}/inscite/fish_dependent_projected.png"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/inscite_simplified/fish_dependent_projected.png"
             for patient, sample, library in sorted(SAMPLES)
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
@@ -379,6 +393,41 @@ rule bscite_clonal_structure:
         "scripts/bscite_to_inscite.py"
 
 
+rule simplify_clonal_structure:
+    """Simplifies bscite_clonal_structure's clonal structure by clustering clones
+    that are hard to tell apart (average-linkage hierarchical clustering on Hamming
+    distance between clones' binary genotypes). The number of clusters is chosen
+    automatically — not fixed — by minimizing a fit term (a Bernoulli log-likelihood
+    of each clone's genotype against its cluster's consensus) plus a Gaussian-prior-
+    style penalty centered at `simplify_clonal_structure_params.k_prior`, weighted by
+    `prior_strength` (higher = more strongly pulled toward `k_prior` regardless of
+    what the fit term alone prefers). A merged clone's genotype, per variant, is a
+    majority vote across its member clones — not the infinite-sites cumulative union
+    bscite_clonal_structure itself uses — since this is a coarser, practical summary
+    rather than a phylogenetically principled clone. See
+    scripts/simplify_clonal_structure.py's module docstring for the full algorithm.
+    """
+    input:
+        clonal_structure=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_structure.h5ad",
+        cell_assignment=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "cell_assignment.tsv",
+    output:
+        clonal_structure=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_structure.simplified.h5ad",
+        cell_assignment=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "cell_assignment.simplified.tsv",
+    params:
+        k_prior=config.get("simplify_clonal_structure_params", {}).get("k_prior", 10),
+        prior_strength=config.get("simplify_clonal_structure_params", {}).get(
+            "prior_strength", 0.1
+        ),
+    script:
+        "scripts/simplify_clonal_structure.py"
+
+
 rule render_clonal_tree:
     """Renders the compressed clonal tree (compress_bscite_tree's own `.gv`
     convention) to a PNG via Graphviz's `dot`, for quick visual inspection without
@@ -415,6 +464,44 @@ rule run_inscite:
         dependent_fish_plot=OUTPUT_DIR
         / LIBRARY_DIR
         / "inscite"
+        / "fish_dependent_projected.png",
+    params:
+        fix_initial_timepoint=config.get("inscite_fit_params", {}).get(
+            "fix_initial_timepoint", True
+        ),
+        n_restarts=config.get("inscite_fit_params", {}).get("n_restarts", 10),
+        random_seed=config.get("inscite_fit_params", {}).get("random_seed", 0),
+        prediction_horizon=config.get("inscite_fit_params", {}).get(
+            "prediction_horizon", 2.0
+        ),
+    script:
+        "scripts/run_inscite.py"
+
+
+rule run_inscite_simplified:
+    """Exactly `run_inscite`, but against simplify_clonal_structure's simplified
+    clonal structure instead of bscite_clonal_structure's original, full one — see
+    that rule's and scripts/run_inscite.py's docstrings for what this actually does.
+    """
+    input:
+        clonal_structure=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_structure.simplified.h5ad",
+        cappseq_data=OUTPUT_DIR / LIBRARY_DIR / "cappseq_data.h5ad",
+    output:
+        structure_plot=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "inscite_simplified"
+        / "clonal_structure.png",
+        cappseq_plot=OUTPUT_DIR / LIBRARY_DIR / "inscite_simplified" / "cappseq_data.png",
+        independent_fish_plot=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "inscite_simplified"
+        / "fish_independent.png",
+        dependent_fish_plot=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "inscite_simplified"
         / "fish_dependent_projected.png",
     params:
         fix_initial_timepoint=config.get("inscite_fit_params", {}).get(
