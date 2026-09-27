@@ -299,7 +299,11 @@ class VariantData:
 
         if row_order is not None:
             row_order = list(row_order)
-            if set(row_order) != set(row_label_array.tolist()):
+            if (
+                len(row_order) != len(row_label_array)
+                or len(set(row_order)) != len(row_order)
+                or set(row_order) != set(row_label_array.tolist())
+            ):
                 raise ValueError(
                     "row_order must contain exactly row_labels' own values, just "
                     "reordered — missing: "
