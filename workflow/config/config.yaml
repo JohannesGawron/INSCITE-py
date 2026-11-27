@@ -27,7 +27,7 @@ bscite_params:
 # one cluster per mutation in the chain, which on real, noisy bulk data tends to
 # barely compress at all (see compress_bscite_tree.py's module docstring for why).
 compress_bscite_params:
-  max_clusters_per_chain: 2
+  max_clusters_per_chain: 8
 
 # simplify_clonal_structure's own parameters. The final clone count isn't set
 # directly -- it's chosen automatically by minimizing a fit term (how well each
@@ -48,7 +48,7 @@ inscite_fit_params:
   # B-SCITE-attachment-derived clone fractions) rather than fit freely -- assumes
   # that timepoint is close enough to the structure's own reference point to trust
   # directly. Set to false to fit it freely instead.
-  fix_initial_timepoint: true
+  fix_initial_timepoint: false
   n_restarts: 10 # random restarts per fit() call (see CappseqModel.fit)
   random_seed: 0 # fixed by default so the pipeline's own plots are reproducible
   # Pseudotime units (months -- pseudotime_points is each CAPP-seq sample's real

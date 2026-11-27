@@ -366,7 +366,7 @@ rule compress_bscite_tree:
         max_clusters_per_chain=config.get("compress_bscite_params", {}).get(
             "max_clusters_per_chain"
         ),
-    threads: 8
+    threads: 40
     script:
         "scripts/compress_bscite_tree.py"
 
