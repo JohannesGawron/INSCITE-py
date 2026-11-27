@@ -11,7 +11,13 @@ compresses B-SCITE's mutation tree into a clonal tree) -> bscite_clonal_structur
 configured; converts the clonal tree into an INSCITE ClonalStructure + cell
 assignment) -> simplify_clonal_structure (if configured; clusters clones that are
 hard to tell apart into a coarser, consensus-genotype clonal structure) ->
-render_clonal_tree (if configured; renders the clonal tree to a PNG).
+render_clonal_tree (if configured; renders the clonal tree to a PNG) ->
+annotate_variant_pathogenicity (if configured; flags each clone's own newly-acquired
+mutations that are known DLBCL driver genes) ->
+annotate_variant_pathogenicity_simplified (if configured; same driver-gene reference,
+against simplify_clonal_structure's flat-clustered structure instead, cumulative
+since its reference clone rather than "new since direct ancestor" -- see
+scripts/annotate_pathogenicity.py's module docstring).
 reconcile_bscite is the one explicit step where the two datasets meet —
 preprocess_bscite's own output never depends on CAPP-seq config. Separately,
 preprocess_cappseq (if configured) builds an INSCITE CappseqData h5ad straight from
@@ -127,7 +133,18 @@ rule all:
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
         [
+            OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_tree.driver_mutations.tsv"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
             OUTPUT_DIR / f"{patient}/{sample}/{library}/bscite/clonal_structure.simplified.h5ad"
+            for patient, sample, library in sorted(SAMPLES)
+            if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
+        ],
+        [
+            OUTPUT_DIR
+            / f"{patient}/{sample}/{library}/bscite/clonal_structure.simplified.driver_mutations.tsv"
             for patient, sample, library in sorted(SAMPLES)
             if SAMPLE_CONFIG[patient, sample, library].get("cappseq_patient")
         ],
@@ -445,6 +462,58 @@ rule render_clonal_tree:
         png=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "clonal_tree.png",
     shell:
         "dot -Tpng {input.gv} -o {output.png}"
+
+
+rule annotate_variant_pathogenicity:
+    """Annotates the compressed clonal tree's variants for pathogenicity in DLBCL
+    (see scripts/annotate_pathogenicity.py's module docstring for the driver-gene
+    reference and its literature provenance), and reports, per clone, which of its
+    own newly-acquired mutations (relative to its direct ancestor clone) are among
+    them.
+    """
+    input:
+        single_cell=OUTPUT_DIR / LIBRARY_DIR / "single_cell.h5ad",
+        mutation_order=OUTPUT_DIR / LIBRARY_DIR / "bscite" / "mutation_order.txt",
+        clonal_tree_mutations=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_tree.mutations.tsv",
+        driver_genes=Path("data") / "dlbcl_driver_genes.csv",
+    output:
+        variant_pathogenicity=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "variant_pathogenicity.tsv",
+        clone_driver_mutations=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_tree.driver_mutations.tsv",
+    script:
+        "scripts/annotate_pathogenicity.py"
+
+
+rule annotate_variant_pathogenicity_simplified:
+    """Same driver-gene reference as annotate_variant_pathogenicity, but against
+    simplify_clonal_structure's simplified (flat-clustered) structure instead of the
+    original clonal tree. That structure has no direct-ancestor relationships to
+    define "new since parent" with, so each simplified clone's summary here is
+    cumulative since the wild-type reference clone instead — see
+    scripts/annotate_pathogenicity.py's module docstring for why.
+    """
+    input:
+        single_cell=OUTPUT_DIR / LIBRARY_DIR / "single_cell.h5ad",
+        clonal_structure=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_structure.simplified.h5ad",
+        driver_genes=Path("data") / "dlbcl_driver_genes.csv",
+    output:
+        clone_driver_mutations=OUTPUT_DIR
+        / LIBRARY_DIR
+        / "bscite"
+        / "clonal_structure.simplified.driver_mutations.tsv",
+    script:
+        "scripts/annotate_pathogenicity.py"
 
 
 rule run_inscite:
