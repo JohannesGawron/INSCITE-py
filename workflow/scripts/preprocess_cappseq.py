@@ -9,12 +9,14 @@ anything about scDNA-seq/B-SCITE at all, mirroring `preprocess_bscite.py`'s own
 scDNA-only `convert_single_cell` (see its module docstring for the same reasoning
 from the other side).
 
-One row per pseudotime (one per input CAPP-seq bulk table, already given in
-ascending pseudotime order by the Snakefile's `cappseq_bulk_tables`, but sorted
-again here for a self-contained guarantee). `pseudotime_points` is the 0-indexed
-pseudotime number extracted from each table's own `-P<n>` filename suffix (`n - 1`),
-matching this lab's established convention
-(`inscite_py.data.cappseq.load_data`'s own `extract_patient_number(...) - 1`).
+One row per pseudotime (one per input CAPP-seq bulk table, sorted here into
+ascending pseudotime order). `pseudotime_points` is each table's real elapsed time
+in months since the patient's first CAPP-seq draw, looked up from `metadata.csv`'s
+own `CAPP-ID`/`months` columns — not an arbitrary per-pseudotime ordinal — so
+`run_inscite.py`/`run_inscite_purity_corrected.py` (which both read
+`pseudotime_points` straight off this h5ad, nothing else in the pipeline derives it
+independently) fit against the actual sampling times.
+
 Variants not present in every pseudotime's table (rare — CAPP-seq panels are
 normally fixed across timepoints) get `0` mutant / `0` reference reads for that
 timepoint, not dropped — same padding convention as `preprocess_bscite.py`'s
@@ -27,26 +29,34 @@ validation, so it runs in the ambient `workflow` pixi env (no `conda:` on its ru
 matching `run_bscite`/`compress_bscite_tree`/`bscite_to_inscite.py`).
 """
 
-import re
 from pathlib import Path
 
 import pandas as pd
 
-_PSEUDOTIME_PATTERN = re.compile(r"-P(\d+)")
+
+def cappseq_id(path: str | Path) -> str:
+    """The CAPP-seq sample id (e.g. `LYM004-P1`) a bulk table's filename starts with,
+    up to its first `.` — matches `metadata.csv`'s own `CAPP-ID` column exactly
+    (verified against real bulk table filenames, e.g.
+    `LYM004-P1.sorted.dualindex-deduped...clean_GT.txt`, and real `metadata.csv` rows;
+    the id itself never contains a `.`, so splitting on the first one is safe)."""
+    return Path(path).name.split(".")[0]
 
 
-def extract_pseudotime(path: str | Path) -> int:
-    """The 0-indexed pseudotime number from a CAPP-seq bulk table's own `-P<n>`
-    filename suffix (`n - 1`) — matches `inscite_py.data.cappseq.load_data`'s own
-    `extract_patient_number(...) - 1` convention.
+def read_pseudotime_months(metadata_path: str | Path) -> pd.Series:
+    """`metadata.csv`'s own `CAPP-ID` -> `months` columns, as a Series indexed by
+    CAPP-ID — the real elapsed time (in months) since a patient's first CAPP-seq
+    draw, used as `pseudotime_points` instead of an arbitrary per-pseudotime ordinal.
 
     Raises:
-        ValueError: if the filename has no `-P<n>` suffix.
+        ValueError: if `metadata_path` has more than one row for the same CAPP-ID.
     """
-    match = _PSEUDOTIME_PATTERN.search(Path(path).name)
-    if match is None:
-        raise ValueError(f"{path} has no '-P<n>' pseudotime suffix in its filename.")
-    return int(match.group(1)) - 1
+    # utf-8-sig: metadata.csv's own header starts with a byte-order mark.
+    metadata = pd.read_csv(metadata_path, encoding="utf-8-sig")
+    duplicates = sorted(set(metadata["CAPP-ID"][metadata["CAPP-ID"].duplicated()]))
+    if duplicates:
+        raise ValueError(f"{metadata_path} has duplicate CAPP-ID(s): {duplicates}")
+    return metadata.set_index("CAPP-ID")["months"]
 
 
 def read_cappseq_bulk_table(path: str | Path) -> pd.DataFrame:
@@ -84,9 +94,15 @@ def read_cappseq_bulk_table(path: str | Path) -> pd.DataFrame:
     )
 
 
-def build_cappseq_data(bulk_paths: list[str | Path], *, reference_genome: str):
+def build_cappseq_data(
+    bulk_paths: list[str | Path], *, metadata_path: str | Path, reference_genome: str
+):
     """Read one or more per-pseudotime CAPP-seq bulk tables into an INSCITE
     `CappseqData` — see module docstring for the pseudotime/padding conventions.
+
+    Raises:
+        ValueError: if `metadata_path` has no `months` entry for one of `bulk_paths`'
+            own CAPP-seq sample ids.
     """
     # Deferred: this is the one function in this script that needs inscite_py itself
     # (see module docstring for why the rest doesn't).
@@ -95,8 +111,15 @@ def build_cappseq_data(bulk_paths: list[str | Path], *, reference_genome: str):
     tables = {p: read_cappseq_bulk_table(p) for p in bulk_paths}
     variant_order = sorted({v for t in tables.values() for v in t.index})
 
-    ordered_paths = sorted(bulk_paths, key=extract_pseudotime)
-    pseudotimes = [extract_pseudotime(p) for p in ordered_paths]
+    months_by_id = read_pseudotime_months(metadata_path)
+    ids = {p: cappseq_id(p) for p in bulk_paths}
+    if missing := set(ids.values()) - set(months_by_id.index):
+        raise ValueError(
+            f"{metadata_path} has no 'months' entry for CAPP-ID(s): {sorted(missing)}"
+        )
+
+    ordered_paths = sorted(bulk_paths, key=lambda p: months_by_id[ids[p]])
+    pseudotimes = [float(months_by_id[ids[p]]) for p in ordered_paths]
     aligned = [tables[p].reindex(variant_order, fill_value=0) for p in ordered_paths]
 
     def with_obs_column(column: str) -> pd.DataFrame:
@@ -116,11 +139,14 @@ def build_cappseq_data(bulk_paths: list[str | Path], *, reference_genome: str):
 def convert(
     *,
     bulk_paths: list[str | Path],
+    metadata_path: str | Path,
     reference_genome: str,
     output_path: str | Path,
 ) -> None:
     """Build the `CappseqData` and write it to `output_path`."""
-    cappseq_data = build_cappseq_data(bulk_paths, reference_genome=reference_genome)
+    cappseq_data = build_cappseq_data(
+        bulk_paths, metadata_path=metadata_path, reference_genome=reference_genome
+    )
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     cappseq_data.data.write_h5ad(output_path)
@@ -130,6 +156,7 @@ if "snakemake" in globals():  # run via Snakemake's `script:` directive
     smk = globals()["snakemake"]
     convert(
         bulk_paths=list(smk.input.bulk_tables),
+        metadata_path=smk.input.metadata,
         reference_genome=smk.params.reference_genome,
         output_path=smk.output.cappseq_data,
     )

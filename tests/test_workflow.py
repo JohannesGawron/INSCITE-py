@@ -1487,24 +1487,53 @@ def test_build_clonal_structure_and_attachment_raises_if_a_mutation_is_unassigne
 # ---------------------------------------------------------------------------
 
 
-def test_extract_pseudotime_reads_the_dash_p_suffix():
-    assert cappseq.extract_pseudotime(Path("LYM004-P1.clean_GT.txt")) == 0
-    assert cappseq.extract_pseudotime(Path("LYM004-P12.clean_GT.txt")) == 11
+def _write_metadata_csv(tmp_path: Path, months_by_id: dict[str, float]) -> Path:
+    """A minimal `metadata.csv` (the real file has more columns; read_pseudotime_months
+    only ever looks at CAPP-ID/months) -- with a leading byte-order mark, matching the
+    real file's own encoding."""
+    path = tmp_path / "metadata.csv"
+    pd.DataFrame(
+        {"CAPP-ID": list(months_by_id), "months": list(months_by_id.values())}
+    ).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
 
 
-def test_extract_pseudotime_raises_without_a_suffix():
-    with pytest.raises(ValueError, match="pseudotime suffix"):
-        cappseq.extract_pseudotime(Path("no_pseudotime_here.txt"))
+def test_cappseq_id_reads_the_filename_up_to_the_first_dot():
+    assert (
+        cappseq.cappseq_id(Path("LYM004-P1.sorted.dualindex.clean_GT.txt"))
+        == "LYM004-P1"
+    )
+    assert cappseq.cappseq_id(Path("LYM004-P12.clean_GT.txt")) == "LYM004-P12"
+
+
+def test_read_pseudotime_months_maps_capp_id_to_months(tmp_path):
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0, "LYM004-P2": 1})
+
+    months = cappseq.read_pseudotime_months(metadata_path)
+
+    assert months.loc["LYM004-P1"] == 0
+    assert months.loc["LYM004-P2"] == 1
+
+
+def test_read_pseudotime_months_rejects_duplicate_capp_ids(tmp_path):
+    path = tmp_path / "metadata.csv"
+    pd.DataFrame({"CAPP-ID": ["LYM004-P1", "LYM004-P1"], "months": [0, 1]}).to_csv(
+        path, index=False, encoding="utf-8-sig"
+    )
+
+    with pytest.raises(ValueError, match="duplicate CAPP-ID"):
+        cappseq.read_pseudotime_months(path)
 
 
 def test_build_cappseq_data_end_to_end(tmp_path):
     """Two pseudotime tables, given out of order and with one variant missing from
-    the second -- output must be sorted by pseudotime ascending (0, 1, not 1, 0) and
-    the missing variant padded with 0/0 for that timepoint, not dropped."""
-    p1 = tmp_path / "LYM004-P2.clean_GT.txt"  # pseudotime 1 -- deliberately written
-    p2 = tmp_path / "LYM004-P1.clean_GT.txt"  # pseudotime 0 -- before p1's file
+    the second -- output must be sorted by real pseudotime (months, from
+    metadata.csv) ascending, and the missing variant padded with 0/0 for that
+    timepoint, not dropped."""
+    p1 = tmp_path / "LYM004-P2.clean_GT.txt"  # months=1 -- deliberately written first
+    p2 = tmp_path / "LYM004-P1.clean_GT.txt"  # months=0 -- before p1's file
     _write_cappseq_table(p1, depth=[150, 250], supporting_reads=[15, 5])
-    # p2 (pseudotime 0) is missing chr3:187463011:T/AT entirely.
+    # p2 (months=0) is missing chr3:187463011:T/AT entirely.
     pd.DataFrame(
         {
             "chr": ["chr1"],
@@ -1515,8 +1544,11 @@ def test_build_cappseq_data_end_to_end(tmp_path):
             "Supporting_reads": [10],
         }
     ).to_csv(p2, sep="\t", index=False)
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0, "LYM004-P2": 1})
 
-    cappseq_data = cappseq.build_cappseq_data([p1, p2], reference_genome="hg19")
+    cappseq_data = cappseq.build_cappseq_data(
+        [p1, p2], metadata_path=metadata_path, reference_genome="hg19"
+    )
 
     assert list(cappseq_data.variant_names) == MUTATION_ORDER
     assert cappseq_data.data.obs["pseudotime_points"].tolist() == [0, 1]
@@ -1529,12 +1561,49 @@ def test_build_cappseq_data_end_to_end(tmp_path):
     )
 
 
+def test_build_cappseq_data_uses_real_months_not_filename_order(tmp_path):
+    """Regression test: pseudotime_points must be the real elapsed months from
+    metadata.csv, not an ordinal derived from the -P<n> filename suffix -- here P1's
+    real month (7) is later than P2's (2), the reverse of filename order, matching
+    real cases in metadata.csv (e.g. LYM020's P9/P1 pair)."""
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    p2 = tmp_path / "LYM004-P2.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    _write_cappseq_table(p2, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 7, "LYM004-P2": 2})
+
+    cappseq_data = cappseq.build_cappseq_data(
+        [p1, p2], metadata_path=metadata_path, reference_genome="hg19"
+    )
+
+    assert cappseq_data.data.obs["pseudotime_points"].tolist() == [2, 7]
+
+
+def test_build_cappseq_data_raises_if_metadata_has_no_entry_for_a_bulk_table(
+    tmp_path,
+):
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P2": 1})  # no P1 entry
+
+    with pytest.raises(ValueError, match="LYM004-P1"):
+        cappseq.build_cappseq_data(
+            [p1], metadata_path=metadata_path, reference_genome="hg19"
+        )
+
+
 def test_convert_writes_loadable_cappseq_data(tmp_path):
     p1 = tmp_path / "LYM004-P1.clean_GT.txt"
     _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0})
 
     output_path = tmp_path / "out" / "cappseq_data.h5ad"
-    cappseq.convert(bulk_paths=[p1], reference_genome="hg19", output_path=output_path)
+    cappseq.convert(
+        bulk_paths=[p1],
+        metadata_path=metadata_path,
+        reference_genome="hg19",
+        output_path=output_path,
+    )
 
     loaded = CappseqData.from_h5ad(output_path)
     assert list(loaded.variant_names) == MUTATION_ORDER
