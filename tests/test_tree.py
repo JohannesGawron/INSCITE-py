@@ -1,5 +1,6 @@
 """Tests for `inscite_py.tree.Tree`: the dataclass, its validation, its
-constructors, its cached derived quantities, and its Graphviz export.
+constructors, its cached derived quantities, its edit primitives, and its Graphviz
+export.
 
 Representation under test (COMPASS-style node tree):
 - `parent[v]` is the parent node of node `v`. The root is node 0, with
@@ -578,3 +579,200 @@ def test_as_key_differs_when_the_tree_differs(parent, mutation_node):
     )
 
     assert other.as_key() != _branching_tree().as_key()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for counting a move's choices
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [(0, [1, 2, 3, 4]), (1, [3, 4]), (3, [])],
+)
+def test_descendants_are_strict_and_ascending(node, expected):
+    """The node itself is not its own descendant."""
+    assert _branching_tree().descendants(node).tolist() == expected
+
+
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [(0, []), (1, [0, 2]), (3, [0, 1, 2, 4])],
+)
+def test_non_descendants_exclude_the_node_and_its_subtree(node, expected):
+    """These are exactly the nodes `node` can be reattached to (its current
+    parent included)."""
+    assert _branching_tree().non_descendants(node).tolist() == expected
+
+
+def test_non_root_nodes():
+    assert _branching_tree().non_root_nodes.tolist() == [1, 2, 3, 4]
+
+
+def test_non_root_nodes_of_a_root_only_tree_is_empty():
+    tree = Tree(parent=[-1], mutation_node=[0], variant_names=["chr1:100:C/T"])
+
+    assert tree.non_root_nodes.tolist() == []
+
+
+# ---------------------------------------------------------------------------
+# Edit primitives
+#
+# Deterministic: each returns a new Tree and leaves the original unchanged. No
+# randomness and no probabilities; those belong to the moves. A primitive raises
+# instead of returning an invalid tree or a no-op, so a buggy move fails loudly.
+# ---------------------------------------------------------------------------
+
+
+def test_reattach_moves_a_subtree_under_a_new_parent():
+    tree = _branching_tree()
+
+    new = tree.reattach(1, 2)
+
+    assert new.parent.tolist() == [-1, 2, 0, 1, 1]
+    np.testing.assert_array_equal(new.mutation_node, tree.mutation_node)
+
+
+def test_reattach_moves_a_leaf():
+    new = _branching_tree().reattach(3, 2)
+
+    assert new.parent.tolist() == [-1, 0, 0, 2, 1]
+
+
+def test_reattach_updates_derived_genotypes():
+    """Node 3 now sits below node 2 (m1) instead of node 1 (m0)."""
+    new = _branching_tree().reattach(3, 2)
+
+    #                                      m0 m1 m2 m3 m4 m5
+    assert new.genotype_alt[3].tolist() == [0, 1, 1, 0, 1, 0]
+
+
+@pytest.mark.parametrize(
+    ("node", "new_parent", "match"),
+    [
+        (0, 1, "root"),  # the root can't be reattached
+        (1, 3, "subtree"),  # into its own subtree: would create a cycle
+        (1, 1, "subtree"),  # under itself
+        (3, 1, "already"),  # its current parent: a no-op
+        (1, 5, "node"),  # new parent out of range
+        (5, 0, "node"),  # node out of range
+    ],
+)
+def test_reattach_rejects_invalid_requests(node, new_parent, match):
+    with pytest.raises(ValueError, match=match):
+        _branching_tree().reattach(node, new_parent)
+
+
+def test_swap_mutation_sets_exchanges_two_nodes_mutations():
+    new = _branching_tree().swap_mutation_sets(1, 2)
+
+    assert new.mutation_node.tolist() == [2, 1, 3, 4, 0, -1]
+    assert new.parent.tolist() == [-1, 0, 0, 1, 1]
+
+
+def test_swap_mutation_sets_with_a_mutated_root():
+    """The root's m4 goes to node 3 and node 3's m2 to the root."""
+    new = _branching_tree().swap_mutation_sets(0, 3)
+
+    assert new.mutation_node.tolist() == [1, 2, 0, 4, 3, -1]
+
+
+def test_swap_mutation_sets_moves_whole_sets_of_different_sizes():
+    """Chain tree: node 1 has {m0}, node 2 has {m1, m2}."""
+    new = _chain_tree().swap_mutation_sets(1, 2)
+
+    assert new.mutation_node.tolist() == [2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "match"),
+    [
+        (0, 1, "empty"),  # the chain tree's root is unmutated: node 1 would be empty
+        (1, 1, "same"),  # a no-op
+        (1, 3, "node"),  # out of range
+    ],
+)
+def test_swap_mutation_sets_rejects_invalid_requests(a, b, match):
+    with pytest.raises(ValueError, match=match):
+        _chain_tree().swap_mutation_sets(a, b)
+
+
+def test_move_mutation_to_another_node():
+    """Chain tree: m1 leaves node 2 (which keeps m2) for node 1."""
+    new = _chain_tree().move_mutation(1, 1)
+
+    assert new.mutation_node.tolist() == [1, 1, 2]
+    assert new.parent.tolist() == [-1, 0, 1]
+
+
+def test_move_mutation_to_the_root():
+    new = _chain_tree().move_mutation(2, 0)
+
+    assert new.mutation_node.tolist() == [1, 2, 0]
+
+
+def test_move_mutation_off_the_root_may_leave_the_root_empty():
+    new = _branching_tree().move_mutation(4, 2)
+
+    assert new.mutation_node.tolist() == [1, 2, 3, 4, 2, -1]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "node", "match"),
+    [
+        (0, 2, "empty"),  # m0 is alone on node 1
+        (1, 2, "already"),  # m1 is already on node 2: a no-op
+        (5, 1, "excluded"),  # including an excluded mutation is not an edit here
+        (0, -1, "node"),  # excluding a mutation is not an edit here either
+        (0, 5, "node"),  # node out of range
+        (6, 1, "mutation"),  # mutation out of range
+    ],
+)
+def test_move_mutation_rejects_invalid_requests(mutation, node, match):
+    with pytest.raises(ValueError, match=match):
+        _branching_tree().move_mutation(mutation, node)
+
+
+EDITS = [
+    pytest.param(lambda t: t.reattach(1, 2), id="reattach"),
+    pytest.param(lambda t: t.swap_mutation_sets(0, 3), id="swap_mutation_sets"),
+    pytest.param(lambda t: t.move_mutation(4, 2), id="move_mutation"),
+]
+
+
+@pytest.mark.parametrize("edit", EDITS)
+def test_edits_leave_the_original_tree_unchanged(edit):
+    tree = _branching_tree()
+    before = tree.as_key()
+    genotype_before = tree.genotype_alt.copy()
+
+    edit(tree)
+
+    assert tree.as_key() == before
+    np.testing.assert_array_equal(tree.genotype_alt, genotype_before)
+
+
+@pytest.mark.parametrize("edit", EDITS)
+def test_edits_return_trees_that_pass_full_validation(edit):
+    """Primitives skip the O(n) validation for speed; their output must still
+    be a valid tree."""
+    new = edit(_branching_tree())
+
+    Tree(
+        parent=new.parent,
+        mutation_node=new.mutation_node,
+        variant_names=new.variant_names,
+    )
+
+
+@pytest.mark.parametrize("edit", EDITS)
+def test_edits_return_read_only_arrays_and_share_variant_names(edit):
+    tree = _branching_tree()
+
+    new = edit(tree)
+
+    assert new.variant_names is tree.variant_names
+    with pytest.raises(ValueError):
+        new.parent[1] = 0
+    with pytest.raises(ValueError):
+        new.mutation_node[0] = 1

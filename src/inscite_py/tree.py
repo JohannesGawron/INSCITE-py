@@ -206,6 +206,139 @@ class Tree:
         return (self.parent.tobytes(), self.mutation_node.tobytes())
 
     # ------------------------------------------------------------------
+    # Helpers for counting a move's choices
+    # ------------------------------------------------------------------
+
+    @cached_property
+    def non_root_nodes(self) -> np.ndarray:
+        """``(n_nodes - 1,)`` all nodes except the root, ascending. Read-only."""
+        nodes = np.arange(1, self.n_nodes, dtype=np.int64)
+        nodes.setflags(write=False)
+        return nodes
+
+    def descendants(self, node: int) -> np.ndarray:
+        """Strict descendants of ``node`` (not the node itself), ascending."""
+        self._check_node(node, "node")
+        below = self.node_ancestor_matrix[node].copy()
+        below[node] = False
+        return np.flatnonzero(below)
+
+    def non_descendants(self, node: int) -> np.ndarray:
+        """Nodes outside ``node``'s subtree (the node itself excluded), ascending.
+
+        These are exactly the nodes ``node`` can be reattached to, its current
+        parent included.
+        """
+        self._check_node(node, "node")
+        return np.flatnonzero(~self.node_ancestor_matrix[node])
+
+    # ------------------------------------------------------------------
+    # Edit primitives
+    #
+    # Deterministic: each returns a new Tree and leaves this one unchanged. They
+    # raise instead of returning an invalid tree or a no-op, so a buggy move fails
+    # loudly. Results are built with `_trusted`, which skips the O(n) validation;
+    # the checks here are the O(1)/O(n_mutations) ones each edit needs.
+    # ------------------------------------------------------------------
+
+    def reattach(self, node: int, new_parent: int) -> "Tree":
+        """Move the subtree rooted at ``node`` under ``new_parent``.
+
+        Raises:
+            ValueError: if either is not a node, ``node`` is the root,
+                ``new_parent`` is in ``node``'s subtree (including ``node``
+                itself), or ``new_parent`` is already ``node``'s parent.
+        """
+        self._check_node(node, "node")
+        self._check_node(new_parent, "new_parent")
+        if node == _ROOT:
+            raise ValueError("The root can't be reattached.")
+        if self.is_ancestor(node, new_parent):
+            raise ValueError(
+                f"new_parent {new_parent} is in the subtree of node {node}; "
+                "reattaching would create a cycle."
+            )
+        if self.parent[node] == new_parent:
+            raise ValueError(f"Node {new_parent} is already the parent of {node}.")
+        parent = self.parent.copy()
+        parent[node] = new_parent
+        return self._trusted(parent, self.mutation_node, self.variant_names)
+
+    def swap_mutation_sets(self, a: int, b: int) -> "Tree":
+        """Exchange the mutation sets of nodes ``a`` and ``b``; topology unchanged.
+
+        Raises:
+            ValueError: if either is not a node, ``a == b``, or the swap would
+                leave a non-root node empty (swapping with an unmutated root).
+        """
+        self._check_node(a, "a")
+        self._check_node(b, "b")
+        if a == b:
+            raise ValueError(f"Can't swap node {a}'s mutations with the same node.")
+        on_a = self.mutation_node == a
+        on_b = self.mutation_node == b
+        for node, receives in ((a, on_b), (b, on_a)):
+            if node != _ROOT and not receives.any():
+                raise ValueError(f"Swapping would leave node {node} empty.")
+        mutation_node = self.mutation_node.copy()
+        mutation_node[on_a] = b
+        mutation_node[on_b] = a
+        return self._trusted(self.parent, mutation_node, self.variant_names)
+
+    def move_mutation(self, mutation: int, node: int) -> "Tree":
+        """Place ``mutation`` on ``node`` (the root allowed); topology unchanged.
+
+        Raises:
+            ValueError: if ``mutation`` or ``node`` is out of range (``-1``
+                included: excluding is not an edit here), ``mutation`` is
+                excluded, already on ``node``, or alone on a non-root node that
+                the move would leave empty.
+        """
+        if not 0 <= mutation < self.n_mutations:
+            raise ValueError(f"mutation {mutation} is not in [0, {self.n_mutations}).")
+        self._check_node(node, "node")
+        source = int(self.mutation_node[mutation])
+        if source == _EXCLUDED:
+            raise ValueError(
+                f"mutation {mutation} is excluded; including it is not an edit here."
+            )
+        if source == node:
+            raise ValueError(f"mutation {mutation} is already on node {node}.")
+        if source != _ROOT and (self.mutation_node == source).sum() == 1:
+            raise ValueError(
+                f"Moving mutation {mutation} would leave node {source} empty."
+            )
+        mutation_node = self.mutation_node.copy()
+        mutation_node[mutation] = node
+        return self._trusted(self.parent, mutation_node, self.variant_names)
+
+    @classmethod
+    def _trusted(
+        cls,
+        parent: np.ndarray,
+        mutation_node: np.ndarray,
+        variant_names: tuple[str, ...],
+    ) -> Self:
+        """Build a tree from arrays already known to be valid, skipping
+        ``__post_init__``.
+
+        Arrays are stored as given (made read-only, not copied), so callers pass
+        fresh copies for the arrays they changed and may share the rest.
+        """
+        tree = cls.__new__(cls)
+        for array in (parent, mutation_node):
+            array.setflags(write=False)
+        object.__setattr__(tree, "parent", parent)
+        object.__setattr__(tree, "mutation_node", mutation_node)
+        object.__setattr__(tree, "variant_names", variant_names)
+        return tree
+
+    def _check_node(self, value: int, name: str) -> None:
+        """Raise ``ValueError`` if ``value`` is not a node index."""
+        if not 0 <= value < self.n_nodes:
+            raise ValueError(f"{name} {value} is not a node in [0, {self.n_nodes}).")
+
+    # ------------------------------------------------------------------
     # Export
     # ------------------------------------------------------------------
 
