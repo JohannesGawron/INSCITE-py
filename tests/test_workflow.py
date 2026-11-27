@@ -183,6 +183,58 @@ def test_failed_compass_run_raises(tmp_path):
         m2sc.convert(**paths, output_path=tmp_path / "single_cell.h5ad")
 
 
+def _minimal_variants(regions: list[str]) -> pd.DataFrame:
+    """A variant per `regions` entry, one cell, matching build_single_cell_anndata's
+    expected columns (just enough to exercise the amplicon-filtering logic, not a
+    full realistic table)."""
+    return pd.DataFrame(
+        {
+            "CHR": ["1"] * len(regions),
+            "POS": list(range(1, len(regions) + 1)),
+            "REF": ["A"] * len(regions),
+            "ALT": ["G"] * len(regions),
+            "REGION": regions,
+            "NAME": [f"chr1.{i + 1}.A_G" for i in range(len(regions))],
+            "AAAA-1": ["10:5:1"] * len(regions),
+        }
+    )
+
+
+_MINIMAL_CELL_ASSIGNMENTS = pd.Series(
+    ["Clone_0"], index=pd.Index(["AAAA-1"]), name="cell_assignment"
+)
+
+
+def test_build_single_cell_anndata_drops_variants_at_missing_amplicons(caplog):
+    """Regression test: a variant at an amplicon the copy-number table has no row for
+    used to fail the whole conversion; it should instead be dropped, with a warning,
+    leaving the rest of the table intact."""
+    variants = _minimal_variants(["AMPL1", "AMPL_MISSING"])
+    copy_numbers = pd.DataFrame(
+        {"Clone_0": [2]}, index=pd.Index(["AMPL1"], name="Amplicon")
+    )
+
+    with caplog.at_level("WARNING"):
+        adata = m2sc.build_single_cell_anndata(
+            variants, _MINIMAL_CELL_ASSIGNMENTS, copy_numbers
+        )
+
+    assert list(adata.var_names) == ["chr1:1:A/G"]
+    assert "AMPL_MISSING" in caplog.text
+
+
+def test_build_single_cell_anndata_raises_if_every_variant_at_a_missing_amplicon():
+    variants = _minimal_variants(["AMPL_MISSING"])
+    copy_numbers = pd.DataFrame(
+        {"Clone_0": [2]}, index=pd.Index(["AMPL1"], name="Amplicon")
+    )
+
+    with pytest.raises(ValueError, match="nothing left to convert"):
+        m2sc.build_single_cell_anndata(
+            variants, _MINIMAL_CELL_ASSIGNMENTS, copy_numbers
+        )
+
+
 def test_unassigned_cell_raises(tmp_path):
     paths = _write_mondrian_files(tmp_path)
     assignments = pd.read_csv(paths["cell_assignments_path"], sep="\t")

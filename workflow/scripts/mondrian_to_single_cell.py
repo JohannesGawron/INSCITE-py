@@ -36,12 +36,15 @@ key names below mirror `inscite_py.types`' constants, and `tests/test_workflow.p
 the output loads as `SingleCellData`.
 """
 
+import logging
 import re
 from pathlib import Path
 
 import anndata as ad
 import numpy as np
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 # Mirrors inscite_py.types constants.
 LAYER_TOTAL_ALLELES = "total_alleles"
@@ -161,9 +164,17 @@ def build_single_cell_anndata(
     """Assemble the `SingleCellData`-compatible AnnData described in the module docstring
     from the three already-read MONDRIAN tables.
 
+    A variant at an amplicon the copy-number table has no row for can't get a
+    `clonal_copy_numbers`/`clonal_variant_copies` entry at all — rather than failing
+    the whole conversion over what's usually a handful of such amplicons, those
+    variants are dropped (with a warning naming them), same as MONDRIAN's own
+    variant-filtering columns are already carried through unapplied for the caller to
+    act on.
+
     Raises:
-        ValueError: on malformed variant names, cells without a clone assignment, or
-            clones/amplicons missing from the copy-number table.
+        ValueError: on malformed variant names, cells without a clone assignment,
+            clones missing from the copy-number table, or every variant ending up
+            dropped for a missing amplicon.
     """
     cell_columns = [c for c in variants.columns if _CELL_BARCODE_PATTERN.match(c)]
     if not cell_columns:
@@ -175,6 +186,22 @@ def build_single_cell_anndata(
             f"{len(unassigned)} cell(s) have counts but no clone assignment: "
             f"{sorted(unassigned)[:5]}"
         )
+
+    if missing_amplicons := set(variants["REGION"]) - set(copy_numbers.index):
+        dropped = variants["REGION"].isin(missing_amplicons)
+        logger.warning(
+            "Clonal copy numbers missing %d amplicon(s), dropping %d variant(s) at "
+            "them: %s",
+            len(missing_amplicons),
+            int(dropped.sum()),
+            sorted(missing_amplicons),
+        )
+        variants = variants.loc[~dropped].reset_index(drop=True)
+        if variants.empty:
+            raise ValueError(
+                "Every variant was at an amplicon missing from the clonal copy "
+                "numbers — nothing left to convert."
+            )
 
     names_and_genes = [convert_variant_name(n) for n in variants["NAME"]]
     var_names = [name for name, _ in names_and_genes]
@@ -195,8 +222,6 @@ def build_single_cell_anndata(
     )
     if missing := set(clones) - set(copy_numbers.columns):
         raise ValueError(f"Clonal copy numbers missing clone(s): {sorted(missing)}")
-    if missing := set(variants["REGION"]) - set(copy_numbers.index):
-        raise ValueError(f"Clonal copy numbers missing amplicon(s): {sorted(missing)}")
 
     clonal_copy_numbers = copy_numbers.loc[variants["REGION"], clones]
     clonal_copy_numbers.index = pd.Index(var_names)
