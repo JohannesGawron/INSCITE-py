@@ -189,4 +189,6 @@ sandbox
 # Snakemake workflow
 workflow/.snakemake/
 workflow/results/
+workflow/slurm-*.out
 src/inscite_py/_version_generated.py
+workflow/config/config_PID*.yaml
