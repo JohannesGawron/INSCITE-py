@@ -1,5 +1,5 @@
-"""Tests for `inscite_py.tree.Tree`: the dataclass, its validation, and its
-constructors.
+"""Tests for `inscite_py.tree.Tree`: the dataclass, its validation, its
+constructors, its cached derived quantities, and its Graphviz export.
 
 Representation under test (COMPASS-style node tree):
 - `parent[v]` is the parent node of node `v`. The root is node 0, with
@@ -33,6 +33,33 @@ def _chain_tree() -> Tree:
         parent=np.array([-1, 0, 1]),
         mutation_node=np.array([1, 2, 2]),
         variant_names=VARIANT_NAMES,
+    )
+
+
+BRANCHING_NAMES = (
+    "chr1:100:C/T",
+    "chr1:200:A/G",
+    "chr1:300:G/A",
+    "chr1:400:T/C",
+    "chr1:500:C/A",
+    "chr1:600:G/T",
+)
+
+
+def _branching_tree() -> Tree:
+    """A branching tree with a mutated root and an excluded mutation:
+
+        root(0) [m4]
+        ├── 1 [m0]
+        │   ├── 3 [m2]
+        │   └── 4 [m3]
+        └── 2 [m1]
+
+    m5 is excluded (-1)."""
+    return Tree(
+        parent=[-1, 0, 0, 1, 1],
+        mutation_node=[1, 2, 3, 4, 0, -1],
+        variant_names=BRANCHING_NAMES,
     )
 
 
@@ -400,3 +427,154 @@ def test_plot_tree_with_cells_is_not_implemented(tmp_path):
     with pytest.raises(NotImplementedError):
         _chain_tree().plot_tree(path, with_cells=True)
     assert not path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Cached derived quantities
+# ---------------------------------------------------------------------------
+
+
+def test_children_lists_each_nodes_children_in_ascending_order():
+    tree = _branching_tree()
+
+    assert tree.children == ((1, 2), (3, 4), (), (), ())
+
+
+def test_children_of_a_root_only_tree():
+    tree = Tree(parent=[-1], mutation_node=[0], variant_names=["chr1:100:C/T"])
+
+    assert tree.children == ((),)
+
+
+def test_dft_order_is_preorder_visiting_children_in_ascending_order():
+    order = _branching_tree().dft_order
+
+    assert list(order) == [0, 1, 3, 4, 2]
+
+
+def test_dft_order_puts_parents_before_children_regardless_of_node_index():
+    """Node 2 is the parent of node 1, so it must come first even though its
+    index is larger."""
+    tree = Tree(
+        parent=[-1, 2, 0],
+        mutation_node=[1, 2],
+        variant_names=["chr1:100:C/T", "chr1:200:A/G"],
+    )
+
+    assert list(tree.dft_order) == [0, 2, 1]
+
+
+def test_node_ancestor_matrix_is_ancestor_or_self():
+    """Entry [a, d] is True when a is d or an ancestor of d."""
+    matrix = _branching_tree().node_ancestor_matrix
+
+    assert matrix.dtype == bool
+    np.testing.assert_array_equal(
+        matrix,
+        [
+            [1, 1, 1, 1, 1],
+            [0, 1, 0, 1, 1],
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 1],
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("ancestor", "descendant", "expected"),
+    [
+        (0, 3, True),  # root is everyone's ancestor
+        (1, 4, True),
+        (1, 1, True),  # a node counts as its own ancestor
+        (3, 1, False),  # a descendant isn't an ancestor
+        (2, 3, False),  # different branches
+    ],
+)
+def test_is_ancestor(ancestor, descendant, expected):
+    assert _branching_tree().is_ancestor(ancestor, descendant) is expected
+
+
+def test_genotype_alt_inherits_mutations_down_the_tree():
+    """A node carries every mutation placed on itself or an ancestor, including
+    the root's. Excluded mutations (m5) are wild type in every node."""
+    genotype = _branching_tree().genotype_alt
+
+    assert np.issubdtype(genotype.dtype, np.integer)
+    np.testing.assert_array_equal(
+        genotype,
+        #  m0 m1 m2 m3 m4 m5
+        [
+            [0, 0, 0, 0, 1, 0],  # root
+            [1, 0, 0, 0, 1, 0],  # node 1
+            [0, 1, 0, 0, 1, 0],  # node 2
+            [1, 0, 1, 0, 1, 0],  # node 3
+            [1, 0, 0, 1, 1, 0],  # node 4
+        ],
+    )
+
+
+def test_genotype_alt_of_a_chain_with_several_mutations_per_node():
+    np.testing.assert_array_equal(
+        _chain_tree().genotype_alt,
+        [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 1],
+        ],
+    )
+
+
+def test_genotype_total_is_two_copies_everywhere():
+    """Diploid for now: same shape as genotype_alt, so copy-number states can
+    change it later without changing its consumers."""
+    tree = _branching_tree()
+
+    assert tree.genotype_total.shape == tree.genotype_alt.shape
+    assert np.issubdtype(tree.genotype_total.dtype, np.integer)
+    assert (tree.genotype_total == 2).all()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["dft_order", "node_ancestor_matrix", "genotype_alt", "genotype_total"],
+)
+def test_cached_arrays_are_read_only(name):
+    array = getattr(_branching_tree(), name)
+
+    with pytest.raises(ValueError):
+        array[0] = array[0]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["children", "dft_order", "node_ancestor_matrix", "genotype_alt", "genotype_total"],
+)
+def test_derived_quantities_are_computed_once_and_cached(name):
+    tree = _branching_tree()
+
+    assert getattr(tree, name) is getattr(tree, name)
+
+
+def test_as_key_is_equal_for_trees_built_from_identical_arrays():
+    a, b = _branching_tree(), _branching_tree()
+
+    assert a.as_key() == b.as_key()
+    assert hash(a.as_key()) == hash(b.as_key())
+    assert len({a.as_key(), b.as_key()}) == 1
+
+
+@pytest.mark.parametrize(
+    ("parent", "mutation_node"),
+    [
+        ([-1, 0, 0, 0, 1], [1, 2, 3, 4, 0, -1]),  # node 3 moved under the root
+        ([-1, 0, 0, 1, 1], [1, 2, 3, 4, 0, 1]),  # m5 included on node 1
+        ([-1, 0, 0, 1, 1], [2, 1, 3, 4, 0, -1]),  # m0 and m1 swapped
+    ],
+)
+def test_as_key_differs_when_the_tree_differs(parent, mutation_node):
+    other = Tree(
+        parent=parent, mutation_node=mutation_node, variant_names=BRANCHING_NAMES
+    )
+
+    assert other.as_key() != _branching_tree().as_key()

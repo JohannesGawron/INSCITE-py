@@ -19,6 +19,7 @@ can never be supported by data. The root is exempt.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Self
 
@@ -114,6 +115,95 @@ class Tree:
     def n_mutations(self) -> int:
         """Number of mutations, including excluded ones."""
         return len(self.mutation_node)
+
+    # ------------------------------------------------------------------
+    # Cached derived quantities
+    #
+    # Computed on first access and kept on the instance. This is safe because a
+    # Tree never changes; a modified tree is a new instance with an empty cache.
+    # ------------------------------------------------------------------
+
+    @cached_property
+    def children(self) -> tuple[tuple[int, ...], ...]:
+        """Children of each node, in ascending order."""
+        children: list[list[int]] = [[] for _ in range(self.n_nodes)]
+        for child in range(1, self.n_nodes):
+            children[int(self.parent[child])].append(child)
+        return tuple(tuple(c) for c in children)
+
+    @cached_property
+    def dft_order(self) -> np.ndarray:
+        """``(n_nodes,)`` nodes in depth-first preorder from the root.
+
+        Every parent comes before its children, and siblings are visited in
+        ascending order. Read-only.
+        """
+        order = np.empty(self.n_nodes, dtype=np.int64)
+        stack = [_ROOT]
+        i = 0
+        while stack:
+            node = stack.pop()
+            order[i] = node
+            i += 1
+            stack.extend(reversed(self.children[node]))
+        order.setflags(write=False)
+        return order
+
+    @cached_property
+    def node_ancestor_matrix(self) -> np.ndarray:
+        """``(n_nodes, n_nodes)`` bool; ``[a, d]`` is True if ``a`` is ``d`` or an
+        ancestor of ``d``. Read-only."""
+        matrix = np.zeros((self.n_nodes, self.n_nodes), dtype=bool)
+        matrix[_ROOT, _ROOT] = True
+        for node in self.dft_order[1:]:
+            matrix[:, node] = matrix[:, self.parent[node]]
+            matrix[node, node] = True
+        matrix.setflags(write=False)
+        return matrix
+
+    def is_ancestor(self, ancestor: int, descendant: int) -> bool:
+        """Whether ``ancestor`` is ``descendant`` or one of its ancestors."""
+        return bool(self.node_ancestor_matrix[ancestor, descendant])
+
+    @cached_property
+    def genotype_alt(self) -> np.ndarray:
+        """``(n_nodes, n_mutations)`` int; alt-allele copies of each mutation in
+        each node.
+
+        A node carries a mutation (1 copy) if the mutation is placed on the node
+        itself or on one of its ancestors, the root included. Excluded mutations
+        are 0 in every node. Read-only.
+        """
+        genotype = np.zeros((self.n_nodes, self.n_mutations), dtype=np.int64)
+        included = self.mutation_node != _EXCLUDED
+        genotype[:, included] = self.node_ancestor_matrix[
+            self.mutation_node[included]
+        ].T
+        genotype.setflags(write=False)
+        return genotype
+
+    @cached_property
+    def genotype_total(self) -> np.ndarray:
+        """``(n_nodes, n_mutations)`` int; total allele copies at each mutation's
+        locus in each node.
+
+        Diploid (2) everywhere for now. It has the same shape as ``genotype_alt``
+        so that copy-number states can change it later without changing its
+        consumers. Read-only.
+        """
+        total = np.full((self.n_nodes, self.n_mutations), 2, dtype=np.int64)
+        total.setflags(write=False)
+        return total
+
+    def as_key(self) -> tuple[bytes, bytes]:
+        """A hashable key identifying the tree, for score caches and visit counts.
+
+        Two trees over the same mutations have equal keys exactly when their
+        ``parent`` and ``mutation_node`` arrays are equal. ``variant_names`` is
+        not part of the key, so don't mix trees over different mutations in one
+        cache.
+        """
+        return (self.parent.tobytes(), self.mutation_node.tobytes())
 
     # ------------------------------------------------------------------
     # Export
@@ -340,7 +430,7 @@ def _validate_parent(parent: np.ndarray) -> None:
     reaches_root = np.zeros(n_nodes, dtype=bool)
     reaches_root[_ROOT] = True
     for start in range(1, n_nodes):
-        path = []
+        path: list[int] = []
         node = start
         while not reaches_root[node]:
             if len(path) >= n_nodes:
