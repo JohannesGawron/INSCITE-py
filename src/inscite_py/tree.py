@@ -312,6 +312,57 @@ class Tree:
         mutation_node[mutation] = node
         return self._trusted(self.parent, mutation_node, self.variant_names)
 
+    def swap_subtrees(self, a: int, b: int, attach_to: int | None = None) -> "Tree":
+        """Swap the subtrees of two non-root nodes (SCITE's swap-subtrees edit).
+
+        The order of ``a`` and ``b`` doesn't matter.
+
+        - Unrelated nodes (neither is an ancestor of the other) exchange parents;
+          each keeps its own subtree. ``attach_to`` must be None.
+        - Related nodes: the descendant (``lower``) moves with its subtree to the
+          ancestor's (``upper``'s) old parent, and ``upper`` (with the rest of its
+          subtree) is attached to ``attach_to``, which must lie in ``lower``'s
+          subtree (``lower`` included).
+
+        Raises:
+            ValueError: if either is not a node, ``a == b``, either is the root,
+                the nodes are siblings (a no-op), or ``attach_to`` is given for
+                unrelated nodes, missing for related ones, or outside ``lower``'s
+                subtree.
+        """
+        self._check_node(a, "a")
+        self._check_node(b, "b")
+        if a == b:
+            raise ValueError(f"Can't swap node {a}'s subtree with the same node.")
+        if _ROOT in (a, b):
+            raise ValueError("The root's subtree can't be swapped.")
+
+        parent = self.parent.copy()
+        if self.is_ancestor(a, b) or self.is_ancestor(b, a):
+            upper, lower = (a, b) if self.is_ancestor(a, b) else (b, a)
+            if attach_to is None:
+                raise ValueError(
+                    f"Nodes {upper} and {lower} are related: attach_to is required."
+                )
+            self._check_node(attach_to, "attach_to")
+            if not self.is_ancestor(lower, attach_to):
+                raise ValueError(
+                    f"attach_to {attach_to} is not in the subtree of node {lower}."
+                )
+            parent[lower] = self.parent[upper]
+            parent[upper] = attach_to
+        else:
+            if attach_to is not None:
+                raise ValueError(
+                    f"Nodes {a} and {b} are unrelated: attach_to must be None."
+                )
+            if self.parent[a] == self.parent[b]:
+                raise ValueError(
+                    f"Nodes {a} and {b} are siblings: swapping them is a no-op."
+                )
+            parent[a], parent[b] = self.parent[b], self.parent[a]
+        return self._trusted(parent, self.mutation_node, self.variant_names)
+
     @classmethod
     def _trusted(
         cls,

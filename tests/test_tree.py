@@ -733,10 +733,74 @@ def test_move_mutation_rejects_invalid_requests(mutation, node, match):
         _branching_tree().move_mutation(mutation, node)
 
 
+def _four_node_chain() -> Tree:
+    """root(0) -> 1 [m0] -> 2 [m1] -> 3 [m2]."""
+    return Tree(
+        parent=[-1, 0, 1, 2], mutation_node=[1, 2, 3], variant_names=VARIANT_NAMES
+    )
+
+
+def test_swap_subtrees_of_unrelated_nodes_exchanges_their_parents():
+    """Branching tree: node 3 (under 1) and node 2 (under the root) trade places,
+    each taking its own subtree along."""
+    new = _branching_tree().swap_subtrees(3, 2)
+
+    assert new.parent.tolist() == [-1, 0, 1, 0, 1]
+    np.testing.assert_array_equal(new.mutation_node, _branching_tree().mutation_node)
+
+
+def test_swap_subtrees_of_related_nodes_reverses_their_order():
+    """Branching tree, upper node 1 and lower node 3: node 3 moves to 1's old
+    parent (the root), and node 1 is attached inside 3's subtree (here: to 3).
+    Node 4 stays under node 1."""
+    new = _branching_tree().swap_subtrees(1, 3, attach_to=3)
+
+    assert new.parent.tolist() == [-1, 3, 0, 0, 1]
+
+
+def test_swap_subtrees_attaches_the_upper_node_anywhere_in_the_lower_subtree():
+    """Chain root -> 1 -> 2 -> 3, upper 1, lower 2: node 2 (with 3) moves under
+    the root, and node 1 is attached to node 3, a descendant of the lower node."""
+    new = _four_node_chain().swap_subtrees(1, 2, attach_to=3)
+
+    assert new.parent.tolist() == [-1, 3, 0, 2]
+
+
+def test_swap_subtrees_does_not_depend_on_argument_order():
+    tree = _branching_tree()
+
+    assert tree.swap_subtrees(3, 1, attach_to=3).as_key() == (
+        tree.swap_subtrees(1, 3, attach_to=3).as_key()
+    )
+    assert tree.swap_subtrees(2, 3).as_key() == tree.swap_subtrees(3, 2).as_key()
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "attach_to", "match"),
+    [
+        (0, 1, None, "root"),  # the root is never swapped
+        (1, 1, None, "same"),  # a no-op
+        (1, 5, None, "node"),  # out of range
+        (3, 4, None, "sibling"),  # siblings: exchanging equal parents is a no-op
+        (3, 2, 1, "attach_to"),  # unrelated nodes take no attachment point
+        (1, 3, None, "attach_to"),  # related nodes need one
+        (1, 3, 4, "attach_to"),  # it must lie in the lower node's subtree
+        (1, 3, 1, "attach_to"),  # the upper node can't attach to itself
+    ],
+)
+def test_swap_subtrees_rejects_invalid_requests(a, b, attach_to, match):
+    with pytest.raises(ValueError, match=match):
+        _branching_tree().swap_subtrees(a, b, attach_to=attach_to)
+
+
 EDITS = [
     pytest.param(lambda t: t.reattach(1, 2), id="reattach"),
     pytest.param(lambda t: t.swap_mutation_sets(0, 3), id="swap_mutation_sets"),
     pytest.param(lambda t: t.move_mutation(4, 2), id="move_mutation"),
+    pytest.param(lambda t: t.swap_subtrees(3, 2), id="swap_subtrees-unrelated"),
+    pytest.param(
+        lambda t: t.swap_subtrees(1, 3, attach_to=3), id="swap_subtrees-related"
+    ),
 ]
 
 

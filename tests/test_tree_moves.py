@@ -34,18 +34,46 @@ no no-ops) is the job of `MoveSet`'s debug mode and is tested there.
 - `debug=True` checks every proposal; `debug=False` (default) checks nothing.
 
 The scripted moves defined here are only inputs: each assertion checks what
-`MoveSet` does with them. `MoveSet.default()` holds the real moves and is tested
-with them (bullet point 4).
+`MoveSet` does with them.
+
+The real moves (`PruneReattach`, `SwapNodeLabels`, `SwapSubtrees`,
+`MoveMutation`) and
+`MoveSet.default()` are tested against an oracle that needs no knowledge of how a
+move draws its choices: the set of trees the `Tree` edit primitive can produce.
+Each move must
+- be applicable exactly when that set is non-empty;
+- propose exactly the trees in that set;
+- report as `log_q_forward` the exact probability of proposing each tree;
+- report as `log_q_reverse` the reverse move's exact probability of going back;
+- report as `changed_nodes` exactly the nodes whose genotype changed.
+
+These checks are exact, not statistical. The current moves draw their random
+choices only through discrete draws (`rng.integers`, `rng.choice`), so
+`_EnumeratingRng` can run a move once along every possible sequence of choices
+and add up the exact probability of each proposed tree. (The `TreeMove`
+contract allows any draws; a future move with continuous draws would need
+other tests.) The detailed-balance test builds the exact
+Metropolis-Hastings transition matrix over all trees with a fixed number of
+nodes and checks detailed balance and connectivity directly.
 """
 
 import dataclasses
+import itertools
 import math
 
 import numpy as np
 import pytest
 
 from inscite_py.tree import Tree
-from inscite_py.tree_moves import MoveSet, Proposal, TreeMove
+from inscite_py.tree_moves import (
+    MoveMutation,
+    MoveSet,
+    Proposal,
+    PruneReattach,
+    SwapNodeLabels,
+    SwapSubtrees,
+    TreeMove,
+)
 
 # ---------------------------------------------------------------------------
 # Small factories
@@ -381,26 +409,47 @@ def test_log_selection_prob_rejects_unknown_move_names():
 # ---------------------------------------------------------------------------
 
 
+class _UniformGridRng:
+    """Stands in for the generator in `MoveSet.propose`, which draws exactly one
+    `rng.random()` per proposal to select a move. Over `k` proposals it returns
+    the midpoints of `k` equal bins of [0, 1), so every part of [0, 1) is used
+    once: the share of proposals per move is then exact, not sampled."""
+
+    def __init__(self, k: int):
+        self._values = iter((np.arange(k) + 0.5) / k)
+
+    def random(self) -> float:
+        return float(next(self._values))
+
+
 def test_propose_picks_moves_in_proportion_to_their_weights():
     moves = MoveSet(moves=[_ScriptedMove("a"), _ScriptedMove("b")], weights=[1, 3])
-    tree, rng = _mutated_root_tree(), np.random.default_rng(1)
+    tree, rng = _mutated_root_tree(), _UniformGridRng(1000)
 
-    names = [moves.propose(tree, rng).move_name for _ in range(4000)]
+    names = [moves.propose(tree, rng).move_name for _ in range(1000)]
 
-    # Expected 0.75; the standard error is ~0.007.
-    assert names.count("b") / len(names) == pytest.approx(0.75, abs=0.03)
+    assert names.count("a") == 250
+    assert names.count("b") == 750
 
 
 def test_propose_never_picks_an_inapplicable_move():
+    """An inapplicable move in the middle of the set gets no share at all; the
+    others split [0, 1) by their weights."""
     moves = MoveSet(
-        moves=[_ScriptedMove("a"), _ScriptedMove("never", applicable=lambda t: False)],
-        weights=[1, 100],
+        moves=[
+            _ScriptedMove("a"),
+            _ScriptedMove("never", applicable=lambda t: False),
+            _ScriptedMove("b"),
+        ],
+        weights=[1, 100, 3],
     )
-    tree, rng = _mutated_root_tree(), np.random.default_rng(2)
+    tree, rng = _mutated_root_tree(), _UniformGridRng(1000)
 
-    names = {moves.propose(tree, rng).move_name for _ in range(200)}
+    names = [moves.propose(tree, rng).move_name for _ in range(1000)]
 
-    assert names == {"a"}
+    assert names.count("never") == 0
+    assert names.count("a") == 250
+    assert names.count("b") == 750
 
 
 def test_propose_raises_when_no_move_applies():
@@ -566,3 +615,401 @@ def test_debug_mode_accepts_a_valid_proposal():
     proposal = moves.propose(_mutated_root_tree(), np.random.default_rng(0))
 
     assert proposal.move_name == "a"
+
+
+# ---------------------------------------------------------------------------
+# Real moves: oracles and trees
+# ---------------------------------------------------------------------------
+
+NAMES = tuple(f"chr1:{100 * (i + 1)}:C/T" for i in range(6))
+
+
+def _valid_key(tree: Tree, parent, mutation_node):
+    """The key of the tree with these arrays if it is valid and differs from
+    `tree`, else None. Validity is decided by the public constructor alone."""
+    try:
+        candidate = Tree(
+            parent=parent, mutation_node=mutation_node, variant_names=tree.variant_names
+        )
+    except ValueError:
+        return None
+    return None if candidate.as_key() == tree.as_key() else candidate.as_key()
+
+
+def _outcomes(tree: Tree, candidates) -> set:
+    keys = {
+        _valid_key(tree, parent, mutation_node) for parent, mutation_node in candidates
+    }
+    keys.discard(None)
+    return keys
+
+
+# The references for prune-reattach, swap node labels and move mutation are
+# structural: they rewrite the arrays directly and keep the valid, different
+# results, so they depend only on the constructor's validation, not on any edit
+# primitive. Swap subtrees has no simple structural definition, so its reference
+# uses the `Tree.swap_subtrees` primitive (tested on its own in test_tree.py);
+# the detailed-balance test covers it independently.
+
+
+def _prune_outcomes(tree: Tree) -> set:
+    """Valid trees with the same `mutation_node` whose `parent` differs in
+    exactly one entry."""
+    candidates = []
+    for node, new_parent in itertools.product(
+        range(1, tree.n_nodes), range(tree.n_nodes)
+    ):
+        parent = tree.parent.copy()
+        parent[node] = new_parent
+        candidates.append((parent, tree.mutation_node))
+    return _outcomes(tree, candidates)
+
+
+def _swap_outcomes(tree: Tree) -> set:
+    """Valid trees with the same `parent` in which the mutation sets of exactly
+    two nodes are exchanged."""
+    candidates = []
+    mutation_node = tree.mutation_node
+    for a, b in itertools.combinations(range(tree.n_nodes), 2):
+        swapped = np.where(
+            mutation_node == a, b, np.where(mutation_node == b, a, mutation_node)
+        )
+        candidates.append((tree.parent, swapped))
+    return _outcomes(tree, candidates)
+
+
+def _swap_subtrees_outcomes(tree: Tree) -> set:
+    """Every tree `Tree.swap_subtrees` can produce from `tree`."""
+    outcomes = set()
+    attach_options = [None, *range(tree.n_nodes)]
+    for a, b in itertools.combinations(range(tree.n_nodes), 2):
+        for attach_to in attach_options:
+            try:
+                outcomes.add(tree.swap_subtrees(a, b, attach_to=attach_to).as_key())
+            except ValueError:
+                pass
+    return outcomes
+
+
+def _move_mutation_outcomes(tree: Tree) -> set:
+    """Valid trees with the same `parent` whose `mutation_node` differs in
+    exactly one entry, for an included mutation that stays included (including
+    or excluding mutations is not this move's job)."""
+    candidates = []
+    for mutation in np.flatnonzero(tree.mutation_node != -1):
+        for node in range(tree.n_nodes):
+            mutation_node = tree.mutation_node.copy()
+            mutation_node[mutation] = node
+            candidates.append((tree.parent, mutation_node))
+    return _outcomes(tree, candidates)
+
+
+ORACLES = {
+    "prune_reattach": _prune_outcomes,
+    "swap_node_labels": _swap_outcomes,
+    "swap_subtrees": _swap_subtrees_outcomes,
+    "move_mutation": _move_mutation_outcomes,
+}
+
+
+def _all_trees(n_nodes: int, n_mutations: int = 3, *, exclusion: bool = False):
+    """Every valid tree with `n_nodes` nodes over the first `n_mutations` names,
+    found by brute force through the validating constructor."""
+    names = NAMES[:n_mutations]
+    placements = range(-1 if exclusion else 0, n_nodes)
+    trees = {}
+    for parents in itertools.product(range(n_nodes), repeat=n_nodes - 1):
+        for mutation_node in itertools.product(placements, repeat=n_mutations):
+            try:
+                tree = Tree(
+                    parent=[-1, *parents],
+                    mutation_node=mutation_node,
+                    variant_names=names,
+                )
+            except ValueError:
+                continue
+            trees[tree.as_key()] = tree
+    return list(trees.values())
+
+
+def _chain() -> Tree:
+    """root -> 1 -> 2 -> 3, one mutation per node (the SCITE case)."""
+    return Tree(parent=[-1, 0, 1, 2], mutation_node=[1, 2, 3], variant_names=NAMES[:3])
+
+
+def _branching() -> Tree:
+    """root [m4] with children 1 [m0] and 2 [m1]; 3 [m2] and 4 [m3] under 1;
+    m5 excluded."""
+    return Tree(
+        parent=[-1, 0, 0, 1, 1], mutation_node=[1, 2, 3, 4, 0, -1], variant_names=NAMES
+    )
+
+
+def _two_per_node() -> Tree:
+    """Unmutated root with children 1 [m0, m1] and 2 [m2, m3]."""
+    return Tree(parent=[-1, 0, 0], mutation_node=[1, 1, 2, 2], variant_names=NAMES[:4])
+
+
+def _two_nodes() -> Tree:
+    """root [m0] -> 1 [m1]."""
+    return Tree(parent=[-1, 0], mutation_node=[0, 1], variant_names=NAMES[:2])
+
+
+MOVES = {
+    "prune_reattach": PruneReattach(),
+    "swap_node_labels": SwapNodeLabels(),
+    "swap_subtrees": SwapSubtrees(),
+    "move_mutation": MoveMutation(),
+}
+
+# (move, tree) pairs where the move applies; see the applicability test for why.
+CASES = [
+    pytest.param("prune_reattach", _chain, id="prune-chain"),
+    pytest.param("prune_reattach", _branching, id="prune-branching"),
+    pytest.param("prune_reattach", _two_per_node, id="prune-two_per_node"),
+    pytest.param("swap_node_labels", _chain, id="swap-chain"),
+    pytest.param("swap_node_labels", _branching, id="swap-branching"),
+    pytest.param("swap_node_labels", _two_per_node, id="swap-two_per_node"),
+    pytest.param("swap_node_labels", _two_nodes, id="swap-two_nodes"),
+    pytest.param("swap_subtrees", _chain, id="swap_subtrees-chain"),
+    pytest.param("swap_subtrees", _branching, id="swap_subtrees-branching"),
+    pytest.param("move_mutation", _branching, id="move_mutation-branching"),
+    pytest.param("move_mutation", _two_per_node, id="move_mutation-two_per_node"),
+    pytest.param("move_mutation", _two_nodes, id="move_mutation-two_nodes"),
+]
+
+
+class _EnumeratingRng:
+    """A stand-in generator that replays a fixed sequence of choices.
+
+    Each discrete draw takes the next choice from `prefix`; past the prefix it
+    takes the first option. Every draw is recorded with its number of options and
+    the probability of the option taken, so `_enumerate` can explore every
+    sequence of choices. Continuous draws are refused: they can't be enumerated.
+    """
+
+    def __init__(self, prefix: list[int]):
+        self._prefix = prefix
+        self.trace: list[tuple[int, int, float]] = []  # (choice, options, prob)
+
+    def _draw(self, probabilities: list[float]) -> int:
+        depth = len(self.trace)
+        choice = self._prefix[depth] if depth < len(self._prefix) else 0
+        self.trace.append((choice, len(probabilities), probabilities[choice]))
+        return choice
+
+    def integers(self, low, high=None):
+        if high is None:
+            low, high = 0, low
+        low, high = int(low), int(high)
+        n = high - low
+        assert n > 0, "integers() over an empty range"
+        return low + self._draw([1.0 / n] * n)
+
+    def choice(self, a, p=None):
+        options = list(range(a)) if isinstance(a, int | np.integer) else list(a)
+        probabilities = [1.0 / len(options)] * len(options) if p is None else list(p)
+        return options[self._draw(probabilities)]
+
+    def __getattr__(self, name):
+        raise AssertionError(
+            f"{name}() can't be enumerated; these exact tests only cover moves "
+            "that draw via integers() or choice()"
+        )
+
+
+def _walk(move: TreeMove, tree: Tree):
+    """Run `move.propose(tree, ...)` once along every possible sequence of
+    choices (depth-first), yielding each proposal with that sequence's
+    probability."""
+    stack: list[list[int]] = [[]]
+    while stack:
+        prefix = stack.pop()
+        rng = _EnumeratingRng(prefix)
+        proposal = move.propose(tree, rng)
+        for depth in range(len(prefix), len(rng.trace)):
+            for alternative in range(1, rng.trace[depth][1]):
+                stack.append([c for c, _, _ in rng.trace[:depth]] + [alternative])
+        yield proposal, math.prod(prob for _, _, prob in rng.trace)
+
+
+def _enumerate(move: TreeMove, tree: Tree) -> dict:
+    """The exact distribution of `move.propose(tree, ...)`: proposed tree key ->
+    (total probability, one of its proposals)."""
+    distribution: dict = {}
+    for proposal, probability in _walk(move, tree):
+        key = proposal.tree.as_key()
+        previous, _ = distribution.get(key, (0.0, proposal))
+        distribution[key] = (previous + probability, proposal)
+    return distribution
+
+
+def _all_proposals(move: TreeMove, tree: Tree) -> list[Proposal]:
+    """Every proposal along every sequence of choices (a tree reached along
+    several sequences appears several times)."""
+    return [proposal for proposal, _ in _walk(move, tree)]
+
+
+# ---------------------------------------------------------------------------
+# Real moves: identity and applicability
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", list(MOVES))
+def test_real_moves_are_symmetric_tree_moves(name):
+    move = MOVES[name]
+
+    assert isinstance(move, TreeMove)
+    assert move.name == name
+    assert move.reverse_name == name
+
+
+@pytest.mark.parametrize("name", list(MOVES))
+@pytest.mark.parametrize("n_nodes", [1, 2, 3, 4])
+def test_is_applicable_exactly_when_the_primitive_can_change_the_tree(name, n_nodes):
+    """Checked on every tree with `n_nodes` nodes and 3 mutations, including
+    mutated roots and excluded mutations."""
+    move, oracle = MOVES[name], ORACLES[name]
+
+    for tree in _all_trees(n_nodes, exclusion=True):
+        assert move.is_applicable(tree) == bool(oracle(tree)), (
+            tree.parent.tolist(),
+            tree.mutation_node.tolist(),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Real moves: proposals and their probabilities
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_move_proposes_exactly_the_trees_its_primitive_can_produce(name, make_tree):
+    tree = make_tree()
+
+    distribution = _enumerate(MOVES[name], tree)
+
+    assert set(distribution) == ORACLES[name](tree)
+    assert sum(prob for prob, _ in distribution.values()) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_log_q_forward_is_the_exact_proposal_probability(name, make_tree):
+    """Every proposal of a tree reports log of the total probability of all
+    sequences of choices leading to that tree."""
+    move, tree = MOVES[name], make_tree()
+    distribution = _enumerate(move, tree)
+
+    for proposal in _all_proposals(move, tree):
+        probability, _ = distribution[proposal.tree.as_key()]
+        assert proposal.log_q_forward == pytest.approx(math.log(probability))
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_log_q_reverse_is_the_reverse_moves_exact_probability_of_going_back(
+    name, make_tree
+):
+    move = MOVES[name]
+    reverse = MOVES[move.reverse_name]
+    tree = make_tree()
+
+    for proposal in _all_proposals(move, tree):
+        back = _enumerate(reverse, proposal.tree)
+        assert tree.as_key() in back, "the reverse move can't go back"
+        probability, _ = back[tree.as_key()]
+        assert proposal.log_q_reverse == pytest.approx(math.log(probability))
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_changed_nodes_are_exactly_the_nodes_whose_genotype_changed(name, make_tree):
+    tree = make_tree()
+
+    for proposal in _all_proposals(MOVES[name], tree):
+        differs = (proposal.tree.genotype_alt != tree.genotype_alt).any(axis=1)
+        assert proposal.changed_nodes.tolist() == np.flatnonzero(differs).tolist()
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_real_moves_pass_the_debug_checks(name, make_tree):
+    """Finite log terms, well-formed `changed_nodes`, valid trees, no no-ops."""
+    moves = MoveSet(moves=[MOVES[name]], weights=[1.0], debug=True)
+    tree, rng = make_tree(), np.random.default_rng(2)
+
+    for _ in range(300):
+        moves.propose(tree, rng)
+
+
+# ---------------------------------------------------------------------------
+# MoveSet.default
+# ---------------------------------------------------------------------------
+
+
+def test_default_move_set_holds_the_four_moves_with_equal_weights():
+    moves = MoveSet.default()
+
+    assert [move.name for move in moves.moves] == [
+        "prune_reattach",
+        "swap_node_labels",
+        "swap_subtrees",
+        "move_mutation",
+    ]
+    assert len(set(moves.weights)) == 1
+    assert moves.debug is False
+
+
+def test_default_move_set_passes_on_debug():
+    assert MoveSet.default(debug=True).debug is True
+
+
+# ---------------------------------------------------------------------------
+# Detailed balance
+# ---------------------------------------------------------------------------
+
+
+def _transition_matrix(moves: MoveSet, states: list[Tree]) -> np.ndarray:
+    """The exact Metropolis-Hastings transition matrix for a flat target
+    (log alpha = log_hastings) over `states`, off the diagonal.
+
+    P[i, j] = sum over moves m applicable in state i of
+        P(MoveSet picks m | i) * P(m proposes j | i) * min(1, exp(log_hastings)),
+    with the pick probability from `moves.log_selection_prob`, the move's
+    probability from `_enumerate`, and `log_hastings` from `moves.complete`, the
+    same completion `MoveSet.propose` uses.
+    """
+    index = {tree.as_key(): i for i, tree in enumerate(states)}
+    matrix = np.zeros((len(states), len(states)))
+    for i, tree in enumerate(states):
+        for move in moves.moves:
+            if not move.is_applicable(tree):
+                continue
+            pick = math.exp(moves.log_selection_prob(move.name, tree))
+            for key, (probability, proposal) in _enumerate(move, tree).items():
+                assert key in index, "a move left the enumerated tree space"
+                completed = moves.complete(tree, move.name, proposal)
+                accept = min(1.0, math.exp(completed.log_hastings))
+                matrix[i, index[key]] += pick * probability * accept
+    return matrix
+
+
+@pytest.mark.parametrize("n_nodes", [2, 3, 4])
+def test_default_moves_satisfy_detailed_balance_for_a_flat_target(n_nodes):
+    """All trees with `n_nodes` nodes and 3 mutations, mutated roots included.
+    With a flat target, detailed balance means P[i, j] == P[j, i] for every pair
+    of trees, so the flat distribution is stationary. Connectivity means the
+    chain can get from any tree to any other, so it is also the only one. The
+    moves never change the number of nodes, so each node count is its own tree
+    space."""
+    states = _all_trees(n_nodes)
+
+    matrix = _transition_matrix(MoveSet.default(), states)
+
+    np.testing.assert_allclose(matrix, matrix.T, rtol=1e-12, atol=1e-15)
+    assert (matrix.sum(axis=1) <= 1.0 + 1e-12).all()
+    reached, frontier = {0}, [0]
+    while frontier:
+        i = frontier.pop()
+        for j in np.flatnonzero(matrix[i] > 0):
+            if j not in reached:
+                reached.add(int(j))
+                frontier.append(int(j))
+    assert len(reached) == len(states), "some trees can't be reached"
