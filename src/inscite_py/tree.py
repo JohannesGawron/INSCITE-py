@@ -121,15 +121,34 @@ class Tree:
     #
     # Computed on first access and kept on the instance. This is safe because a
     # Tree never changes; a modified tree is a new instance with an empty cache.
+    #
+    # Ancestry is answered from preorder intervals: in depth-first preorder a
+    # subtree is a contiguous range, so node ``a`` is an ancestor-or-self of ``d``
+    # iff ``tin[a] <= tin[d] < tin[a] + size[a]``. Subtree and ancestor queries
+    # therefore cost O(1) or O(n) and never build the n x n matrix; the matrix is
+    # built (in one broadcast) only when something asks for it.
     # ------------------------------------------------------------------
 
     @cached_property
     def children(self) -> tuple[tuple[int, ...], ...]:
         """Children of each node, in ascending order."""
+        parent = self.parent.tolist()
         children: list[list[int]] = [[] for _ in range(self.n_nodes)]
         for child in range(1, self.n_nodes):
-            children[int(self.parent[child])].append(child)
-        return tuple(tuple(c) for c in children)
+            children[parent[child]].append(child)
+        return tuple(map(tuple, children))
+
+    @cached_property
+    def _dft_list(self) -> list[int]:
+        """``dft_order`` as a plain list (fast scalar access)."""
+        children = self.children
+        order: list[int] = []
+        stack = [_ROOT]
+        while stack:
+            node = stack.pop()
+            order.append(node)
+            stack.extend(reversed(children[node]))
+        return order
 
     @cached_property
     def dft_order(self) -> np.ndarray:
@@ -138,32 +157,64 @@ class Tree:
         Every parent comes before its children, and siblings are visited in
         ascending order. Read-only.
         """
-        order = np.empty(self.n_nodes, dtype=np.int64)
-        stack = [_ROOT]
-        i = 0
-        while stack:
-            node = stack.pop()
-            order[i] = node
-            i += 1
-            stack.extend(reversed(self.children[node]))
+        order = np.array(self._dft_list, dtype=np.int64)
         order.setflags(write=False)
         return order
 
     @cached_property
+    def _intervals(self) -> tuple[list[int], list[int]]:
+        """Each node's preorder position ``tin`` and subtree size, as lists."""
+        order = self._dft_list
+        parent = self.parent.tolist()
+        size = [1] * self.n_nodes
+        for node in reversed(order[1:]):
+            size[parent[node]] += size[node]
+        tin = [0] * self.n_nodes
+        for position, node in enumerate(order):
+            tin[node] = position
+        return tin, size
+
+    @cached_property
+    def _tin(self) -> np.ndarray:
+        """``(n_nodes,)`` each node's position in ``dft_order``."""
+        return np.array(self._intervals[0], dtype=np.int64)
+
+    @cached_property
+    def subtree_sizes(self) -> np.ndarray:
+        """``(n_nodes,)`` number of nodes in each node's subtree, itself
+        included. Read-only."""
+        sizes = np.array(self._intervals[1], dtype=np.int64)
+        sizes.setflags(write=False)
+        return sizes
+
+    @cached_property
     def node_ancestor_matrix(self) -> np.ndarray:
         """``(n_nodes, n_nodes)`` bool; ``[a, d]`` is True if ``a`` is ``d`` or an
-        ancestor of ``d``. Read-only."""
-        matrix = np.zeros((self.n_nodes, self.n_nodes), dtype=bool)
-        matrix[_ROOT, _ROOT] = True
-        for node in self.dft_order[1:]:
-            matrix[:, node] = matrix[:, self.parent[node]]
-            matrix[node, node] = True
+        ancestor of ``d``. Read-only. Built only when asked for; subtree and
+        ancestor queries don't need it."""
+        tin = self._tin
+        end = tin + self.subtree_sizes
+        matrix = (tin[:, None] <= tin[None, :]) & (tin[None, :] < end[:, None])
         matrix.setflags(write=False)
         return matrix
 
     def is_ancestor(self, ancestor: int, descendant: int) -> bool:
         """Whether ``ancestor`` is ``descendant`` or one of its ancestors."""
-        return bool(self.node_ancestor_matrix[ancestor, descendant])
+        tin, size = self._intervals
+        start = tin[ancestor]
+        return start <= tin[descendant] < start + size[ancestor]
+
+    def subtree_mask(self, node: int) -> np.ndarray:
+        """``(n_nodes,)`` bool mask of ``node`` and its descendants.
+
+        Raises:
+            ValueError: if ``node`` is not a node.
+        """
+        self._check_node(node, "node")
+        tin, size = self._intervals
+        start = tin[node]
+        position = self._tin
+        return (position >= start) & (position < start + size[node])
 
     @cached_property
     def genotype_alt(self) -> np.ndarray:
@@ -218,8 +269,7 @@ class Tree:
 
     def descendants(self, node: int) -> np.ndarray:
         """Strict descendants of ``node`` (not the node itself), ascending."""
-        self._check_node(node, "node")
-        below = self.node_ancestor_matrix[node].copy()
+        below = self.subtree_mask(node)
         below[node] = False
         return np.flatnonzero(below)
 
@@ -229,8 +279,7 @@ class Tree:
         These are exactly the nodes ``node`` can be reattached to, its current
         parent included.
         """
-        self._check_node(node, "node")
-        return np.flatnonzero(~self.node_ancestor_matrix[node])
+        return np.flatnonzero(~self.subtree_mask(node))
 
     # ------------------------------------------------------------------
     # Edit primitives

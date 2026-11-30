@@ -930,6 +930,20 @@ def test_changed_nodes_are_exactly_the_nodes_whose_genotype_changed(name, make_t
 
 
 @pytest.mark.parametrize(("name", "make_tree"), CASES)
+def test_real_moves_do_not_build_the_full_ancestor_matrix(name, make_tree):
+    """Neither `is_applicable` nor `propose` may build the n x n ancestor matrix
+    of the current or the proposed tree; per-node subtree queries suffice."""
+    move, tree = MOVES[name], make_tree()
+
+    move.is_applicable(tree)
+    proposal = move.propose(tree, np.random.default_rng(4))
+    move.is_applicable(proposal.tree)
+
+    assert "node_ancestor_matrix" not in vars(tree)
+    assert "node_ancestor_matrix" not in vars(proposal.tree)
+
+
+@pytest.mark.parametrize(("name", "make_tree"), CASES)
 def test_real_moves_pass_the_debug_checks(name, make_tree):
     """Finite log terms, well-formed `changed_nodes`, valid trees, no no-ops."""
     moves = MoveSet(moves=[MOVES[name]], weights=[1.0], debug=True)

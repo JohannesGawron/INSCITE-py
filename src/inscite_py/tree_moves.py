@@ -159,10 +159,15 @@ def _root_child_count(parent: np.ndarray) -> int:
     return int((parent[1:] == 0).sum())
 
 
+def _sibling_pairs_from_counts(child_counts: np.ndarray) -> int:
+    """Number of unordered pairs of distinct nodes sharing a parent, given each
+    node's number of children."""
+    return int((child_counts * (child_counts - 1)).sum()) // 2
+
+
 def _sibling_pairs(parent: np.ndarray) -> int:
     """Number of unordered pairs of distinct nodes sharing a parent."""
-    counts = np.bincount(parent[1:], minlength=len(parent))
-    return int((counts * (counts - 1) // 2).sum())
+    return _sibling_pairs_from_counts(np.bincount(parent[1:], minlength=len(parent)))
 
 
 def _non_root_pairs(n_nodes: int) -> int:
@@ -175,8 +180,9 @@ def _root_is_mutated(tree: Tree) -> bool:
 
 
 def _subtree(tree: Tree, node: int) -> np.ndarray:
-    """Bool mask of ``node`` and its descendants (current tree's cache)."""
-    return tree.node_ancestor_matrix[node]
+    """Bool mask of ``node`` and its descendants (from the tree's preorder
+    intervals; the full ancestor matrix is never needed)."""
+    return tree.subtree_mask(node)
 
 
 class PruneReattach(TreeMove):
@@ -263,9 +269,8 @@ class SwapSubtrees(TreeMove):
     """Swap the subtrees of two non-root nodes (SCITE's third move).
 
     Choices: an unordered pair of distinct non-root nodes that aren't siblings
-    (swapping siblings is a no-op), uniformly; drawn as a first node with
-    probability proportional to its number of valid partners, then a partner
-    uniformly. If one node is an ancestor of the other, the ancestor is then
+    (swapping siblings is a no-op), uniformly; drawn as one uniform index over
+    all ordered valid pairs (each unordered pair appears twice). If one node is an ancestor of the other, the ancestor is then
     attached to a node of the descendant's subtree D, uniformly. The reverse
     picks the same pair in the new tree (whose number of valid pairs can differ)
     and, if related, the old parent of the descendant among the ancestor's
@@ -290,15 +295,18 @@ class SwapSubtrees(TreeMove):
         parent = tree.parent
         nodes = tree.non_root_nodes
         child_counts = np.bincount(parent[1:], minlength=n)
-        partners = (n - 2) - (child_counts[parent[nodes]] - 1)
-        a = int(rng.choice(len(nodes), p=partners / partners.sum())) + 1
-        valid = (nodes != a) & (parent[nodes] != parent[a])
-        options = nodes[valid]
-        b = int(options[int(rng.integers(len(options)))])
+        # Node a has (n - 2) - (its siblings) valid partners; the ordered valid
+        # pairs are laid out node by node, and one uniform index picks one.
+        partners = (n - 2) - (child_counts[parent[1:]] - 1)
+        cumulative = np.cumsum(partners)
+        k = int(rng.integers(int(cumulative[-1])))
+        index = int(np.searchsorted(cumulative, k, side="right"))
+        a = index + 1
+        offset = k - (int(cumulative[index]) - int(partners[index]))
+        options = nodes[(nodes != a) & (parent[1:] != parent[a])]
+        b = int(options[offset])
 
-        log_pairs_old = math.log(
-            _non_root_pairs(n) - int((child_counts * (child_counts - 1) // 2).sum())
-        )
+        log_pairs_old = math.log(int(cumulative[-1]) // 2)
         changed = np.flatnonzero(_subtree(tree, a) | _subtree(tree, b))
         if tree.is_ancestor(a, b) or tree.is_ancestor(b, a):
             upper, lower = (a, b) if tree.is_ancestor(a, b) else (b, a)
@@ -306,7 +314,7 @@ class SwapSubtrees(TreeMove):
             attach_to = int(inside[int(rng.integers(len(inside)))])
             new_tree = tree.swap_subtrees(a, b, attach_to=attach_to)
             size_d = len(inside)
-            size_n = int(_subtree(tree, upper).sum()) - size_d
+            size_n = int(tree.subtree_sizes[upper]) - size_d
             log_attach_forward, log_attach_reverse = math.log(size_d), math.log(size_n)
         else:
             new_tree = tree.swap_subtrees(a, b)
@@ -350,14 +358,26 @@ class MoveMutation(TreeMove):
     def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
         """Move a random movable mutation to a random other node."""
         n = tree.n_nodes
-        movable = np.flatnonzero(_movable(tree.mutation_node, n))
+        mutation_node = tree.mutation_node
+        included = mutation_node >= 0
+        counts = np.bincount(mutation_node[included], minlength=n)
+        node = np.where(included, mutation_node, 0)
+        movable = np.flatnonzero(included & ((node == 0) | (counts[node] >= 2)))
         mutation = int(movable[int(rng.integers(len(movable)))])
-        source = int(tree.mutation_node[mutation])
+        source = int(mutation_node[mutation])
         target = int(rng.integers(n - 1))
         target += target >= source
         new_tree = tree.move_mutation(mutation, target)
 
-        movable_new = int(_movable(new_tree.mutation_node, n).sum())
+        # Only the mutations on the source and target nodes can change status.
+        count_s, count_t = int(counts[source]), int(counts[target])
+        movable_new = (
+            len(movable)
+            - _movable_on(source, count_s)
+            - _movable_on(target, count_t)
+            + _movable_on(source, count_s - 1)
+            + _movable_on(target, count_t + 1)
+        )
         log_targets = math.log(n - 1)
         return Proposal(
             tree=new_tree,
@@ -369,12 +389,10 @@ class MoveMutation(TreeMove):
         )
 
 
-def _movable(mutation_node: np.ndarray, n_nodes: int) -> np.ndarray:
-    """Bool mask of mutations that can move without emptying a node."""
-    included = mutation_node >= 0
-    counts = np.bincount(mutation_node[included], minlength=n_nodes)
-    node = np.where(included, mutation_node, 0)
-    return included & ((node == 0) | (counts[node] >= 2))
+def _movable_on(node: int, count: int) -> int:
+    """How many of the ``count`` mutations on ``node`` can move without
+    emptying it: all on the root, all if there are two or more, else none."""
+    return count if node == 0 or count >= 2 else 0
 
 
 @dataclass(frozen=True)
@@ -475,10 +493,18 @@ class MoveSet:
                 proposal fails a check.
         """
         weights = self._applicable_weights(tree)
-        total = weights.sum()
+        total = sum(weights)
         if total == 0:
             raise ValueError("No move in the set is applicable to this tree.")
-        index = int(np.searchsorted(np.cumsum(weights), rng.random() * total, "right"))
+        threshold = rng.random() * total
+        cumulative = 0.0
+        index = -1
+        for i, weight in enumerate(weights):
+            if weight > 0:
+                index = i
+                cumulative += weight
+                if threshold < cumulative:
+                    break
         proposal = self.moves[index].propose(tree, rng)
         return self._complete(tree, index, weights, proposal)
 
@@ -501,7 +527,7 @@ class MoveSet:
         return self._complete(tree, index, self._applicable_weights(tree), proposal)
 
     def _complete(
-        self, tree: Tree, index: int, weights: np.ndarray, proposal: Proposal
+        self, tree: Tree, index: int, weights: list[float], proposal: Proposal
     ) -> Proposal:
         """``complete``, given the move's index and ``tree``'s applicable
         weights (which ``propose`` has already computed)."""
@@ -522,21 +548,19 @@ class MoveSet:
             _check_proposal(tree, completed)
         return completed
 
-    def _applicable_weights(self, tree: Tree) -> np.ndarray:
+    def _applicable_weights(self, tree: Tree) -> list[float]:
         """Each move's weight, or 0 where it doesn't apply in ``tree``."""
-        return np.array(
-            [
-                weight if move.is_applicable(tree) else 0.0
-                for move, weight in zip(self.moves, self.weights, strict=True)
-            ]
-        )
+        return [
+            weight if move.is_applicable(tree) else 0.0
+            for move, weight in zip(self.moves, self.weights, strict=True)
+        ]
 
     @staticmethod
-    def _log_selection_prob(index: int, weights: np.ndarray) -> float:
-        """``log(weights[index] / weights.sum())``, or ``-inf`` if it is 0."""
+    def _log_selection_prob(index: int, weights: list[float]) -> float:
+        """``log(weights[index] / sum(weights))``, or ``-inf`` if it is 0."""
         if weights[index] == 0:
             return -math.inf
-        return math.log(weights[index] / weights.sum())
+        return math.log(weights[index] / sum(weights))
 
 
 def _check_proposal(old: Tree, proposal: Proposal) -> None:

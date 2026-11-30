@@ -615,6 +615,107 @@ def test_non_root_nodes_of_a_root_only_tree_is_empty():
     assert tree.non_root_nodes.tolist() == []
 
 
+@pytest.mark.parametrize(
+    ("node", "expected"),
+    [
+        (0, [1, 1, 1, 1, 1]),  # the root's subtree is the whole tree
+        (1, [0, 1, 0, 1, 1]),  # node 1 with its children 3 and 4
+        (2, [0, 0, 1, 0, 0]),  # a leaf: only itself
+    ],
+)
+def test_subtree_mask_marks_the_node_and_its_descendants(node, expected):
+    mask = _branching_tree().subtree_mask(node)
+
+    assert mask.dtype == bool
+    assert mask.tolist() == [bool(x) for x in expected]
+
+
+def test_subtree_mask_rejects_nodes_out_of_range():
+    with pytest.raises(ValueError, match="node"):
+        _branching_tree().subtree_mask(5)
+
+
+def test_subtree_sizes_count_each_node_and_its_descendants():
+    sizes = _branching_tree().subtree_sizes
+
+    assert sizes.tolist() == [5, 3, 1, 1, 1]
+    with pytest.raises(ValueError):
+        sizes[0] = 1
+
+
+# ---------------------------------------------------------------------------
+# Ancestry against a reference that walks up the parent links
+#
+# Moves only ask for subtrees and single ancestor checks, so these answers must
+# not require building the full n x n ancestor matrix. The reference below is
+# deliberately naive and shares no code with `Tree`.
+# ---------------------------------------------------------------------------
+
+
+def _reference_ancestor_matrix(parent: list[int]) -> np.ndarray:
+    """[a, d] is True iff walking up from d reaches a (d itself included)."""
+    n = len(parent)
+    matrix = np.zeros((n, n), dtype=bool)
+    for d in range(n):
+        node = d
+        while node != -1:
+            matrix[node, d] = True
+            node = parent[node]
+    return matrix
+
+
+def _ancestry_trees():
+    """Random trees of many sizes, plus a deep chain and a star."""
+    trees = []
+    for seed in range(60):
+        rng = np.random.default_rng(seed)
+        n_mutations = int(rng.integers(1, 40))
+        names = [f"chr1:{100 * (i + 1)}:C/T" for i in range(n_mutations)]
+        n_nodes = int(rng.integers(2, n_mutations + 2))
+        trees.append(Tree.random(names, rng=rng, n_nodes=n_nodes))
+    names = [f"chr1:{100 * (i + 1)}:C/T" for i in range(30)]
+    trees.append(
+        Tree(parent=[-1, *range(30)], mutation_node=range(1, 31), variant_names=names)
+    )
+    trees.append(
+        Tree(parent=[-1] + [0] * 30, mutation_node=range(1, 31), variant_names=names)
+    )
+    return trees
+
+
+@pytest.mark.parametrize("tree", _ancestry_trees())
+def test_ancestry_queries_match_the_reference(tree):
+    reference = _reference_ancestor_matrix(tree.parent.tolist())
+    n = tree.n_nodes
+
+    for node in range(n):
+        assert tree.subtree_mask(node).tolist() == reference[node].tolist()
+        expected_descendants = [d for d in range(n) if reference[node, d] and d != node]
+        assert tree.descendants(node).tolist() == expected_descendants
+        expected_outside = [d for d in range(n) if not reference[node, d]]
+        assert tree.non_descendants(node).tolist() == expected_outside
+    assert tree.subtree_sizes.tolist() == reference.sum(axis=1).tolist()
+    for a in range(n):
+        for d in range(n):
+            assert tree.is_ancestor(a, d) == bool(reference[a, d])
+    np.testing.assert_array_equal(tree.node_ancestor_matrix, reference)
+
+
+def test_ancestry_queries_do_not_build_the_full_ancestor_matrix():
+    """`is_ancestor`, `descendants`, `non_descendants`, `subtree_mask` and
+    `subtree_sizes` answer from per-node arrays; the n x n matrix is only built
+    when asked for."""
+    tree = _branching_tree()
+
+    tree.is_ancestor(1, 3)
+    tree.descendants(1)
+    tree.non_descendants(1)
+    tree.subtree_mask(1)
+    _ = tree.subtree_sizes
+
+    assert "node_ancestor_matrix" not in vars(tree)
+
+
 # ---------------------------------------------------------------------------
 # Edit primitives
 #
