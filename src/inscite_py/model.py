@@ -1,6 +1,8 @@
 """CappseqModel pairs a fixed CappseqData + ClonalStructure and evaluates/fits
 ClonalEvolution candidates against them (`binomial_objective`, `independent_vaf_objective`,
-`fit`). SingleCellModel (scDNA-seq inference/simulation) is still an early scaffold.
+`fit`). SingleCellModel pairs fixed SingleCellData with a single-cell likelihood and
+scores, assigns cells to, and searches trees (a thin facade over `sc_likelihood.py`
+and `tree_search.py`).
 
 `_optimize_parameters` (multi-restart SLSQP) is ported unmodified from the now-retired
 `inscite_py.model_legacy.plot_fish`. The pure growth/VAF math (`predict_clonal_fractions`,
@@ -10,8 +12,7 @@ these same names as thin `staticmethod` aliases, so existing call sites are unaf
 `simulate.py` (the generative counterpart) calls `growth.py` directly instead, without
 depending on any of `CappseqModel`'s fit-only machinery.
 
-Placeholder/scaffolding: `SingleCellModel` is not implemented beyond its constructor
-guard. Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
+Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
 any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
 """
 
@@ -22,9 +23,20 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 from scipy.optimize import OptimizeResult, minimize
 
 from inscite_py import growth
+from inscite_py.sc_likelihood import SingleCellLikelihood
+from inscite_py.tree import Tree
+from inscite_py.tree_moves import MoveSet
+from inscite_py.tree_search import (
+    MutationTreeMCMC,
+    SingleCellTreeScore,
+    TreePrior,
+    TreeSearchResult,
+    UniformTreePrior,
+)
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
@@ -39,35 +51,89 @@ from inscite_py.types import (
 
 @dataclass(frozen=True)
 class SingleCellModel:
-    """Inference from and simulation of scDNA-seq data"""
+    """Single-cell inference on a tree: the package's entry point, a thin facade.
 
-    single_cell_data: SingleCellData | None = None
-    clonal_structure: ClonalStructure | None = None
+    Pairs fixed single-cell data with a single-cell likelihood built from it
+    (the counterpart of ``CappseqModel``). The likelihood lives in
+    ``sc_likelihood.py`` and the tree search in ``tree_search.py``.
 
-    def __post_init__(self):
-        """Validate that at least one of `single_cell_data`/`clonal_structure` was given.
+    Attributes:
+        single_cell_data: the cells' read counts.
+        likelihood: a ``SingleCellLikelihood`` over the same cells, e.g. a
+            ``ReadCountLikelihood``.
 
-        Raises:
-            ValueError: if both `single_cell_data` and `clonal_structure` are `None`.
-        """
-        if self.single_cell_data is None and self.clonal_structure is None:
+    Raises:
+        TypeError: if ``likelihood`` isn't a ``SingleCellLikelihood``.
+        ValueError: if the likelihood is about other cells than the data.
+    """
+
+    single_cell_data: SingleCellData
+    likelihood: SingleCellLikelihood
+
+    def __post_init__(self) -> None:
+        """Check that the likelihood fits the data."""
+        if not isinstance(self.likelihood, SingleCellLikelihood):
+            raise TypeError(
+                f"likelihood must be a SingleCellLikelihood, got {type(self.likelihood).__name__}."
+            )
+        if list(self.likelihood.cell_ids) != list(self.single_cell_data.cell_ids):
             raise ValueError(
-                "Please provide either single_cell_data or clonal_structure for the SingleCellModel."
+                "The likelihood's cells differ from single_cell_data's cells."
             )
 
-    def assign_cells_by_max_likelihood(
-        self, sc: SingleCellData, structure: ClonalStructure, model
-    ) -> None:
-        """Assign each cell in `sc` to its most likely clone in `structure` under `model`.
+    def log_lik(self, tree: Tree) -> float:
+        """Total log-likelihood of the data given ``tree``."""
+        return self.likelihood.log_lik(tree)
 
-        Not implemented yet — `SingleCellModel` is an early scaffold; this needs a
-        likelihood model for scDNA-seq read counts given a clone's genotype before it
-        can be written.
+    def cell_log_lik(self, tree: Tree) -> np.ndarray:
+        """``(n_cells,)`` log-likelihood of each cell given ``tree``."""
+        return self.likelihood.cell_log_lik(tree)
 
-        Raises:
-            NotImplementedError: always, for now.
+    def assign_cells_by_max_likelihood(self, tree: Tree) -> pd.Series:
+        """Each cell's most probable node of ``tree``.
+
+        Returns:
+            Node index (as a string) per cell id, ready for
+            ``SingleCellData.set_cell_assignment``.
         """
-        raise NotImplementedError("Define a likelihood model first, and resolve how .")
+        nodes = self.likelihood.map_attachment(tree)
+        return pd.Series(
+            [str(node) for node in nodes.tolist()],
+            index=pd.Index(self.likelihood.cell_ids, name="cell_ids"),
+            dtype=str,
+        )
+
+    def search_tree(
+        self,
+        initial_tree: Tree,
+        *,
+        n_iterations: int,
+        rng: np.random.Generator,
+        moves: MoveSet | None = None,
+        prior: TreePrior | None = None,
+        thin: int = 1,
+        temperature: float = 1.0,
+    ) -> TreeSearchResult:
+        """Run ``MutationTreeMCMC`` on this model's single-cell score.
+
+        Args:
+            initial_tree: the chain's start.
+            n_iterations: number of proposals.
+            rng: random generator.
+            moves: defaults to ``MoveSet.default()``.
+            prior: defaults to ``UniformTreePrior()``.
+            thin: record every ``thin``-th iteration.
+            temperature: divides the score.
+        """
+        mcmc = MutationTreeMCMC(
+            score=SingleCellTreeScore(self.likelihood),
+            moves=MoveSet.default() if moves is None else moves,
+            n_iterations=n_iterations,
+            prior=UniformTreePrior() if prior is None else prior,
+            thin=thin,
+            temperature=temperature,
+        )
+        return mcmc.run(initial_tree, rng=rng)
 
 
 def _optimize_parameters(
