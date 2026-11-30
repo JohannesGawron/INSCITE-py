@@ -1,0 +1,395 @@
+# Scaffold: tree inference from single-cell read counts
+
+## Context
+INSCITE currently fits clonal dynamics only for a *fixed* `ClonalStructure` that comes from the external B-SCITE + compression pipeline. The goal is a structure search inside INSCITE itself. This first scaffold is an MCMC over trees scored by a single-cell read-count likelihood. The CAPP-seq term is a stubbed hook for now. The design has to allow later moves that change the dimension of the tree space, in the COMPASS style (add/delete node, split/merge, move mutation), so the acceptance ratio needs to be reversible-jump-ready from the start.
+
+Existing pieces it builds on:
+- `SingleCellModel` (`src/inscite_py/model.py:41`): only a constructor guard; `assign_cells_by_max_likelihood` raises `NotImplementedError`.
+- `ClonalStructure.update_allele_counts` (`types.py:1006`): a stub.
+- `cli.py` docstring: names `search_structure` as future work.
+
+User decisions:
+- Node tree in the COMPASS style.
+- Pluggable likelihood, read-count model first.
+- Single-cell-only scoring, with a CAPP-seq hook stubbed.
+- NumPy (JAX later).
+- Efficient tree → `ClonalStructure` so `CappseqModel` is reused unchanged.
+- Pluggable moves with a correct Hastings ratio for dimension-changing moves.
+
+**Terminology (user decision, 2026-11-29).** The plan has two levels. Keep them apart in conversation:
+- **Steps** are the upper level: Step 0 to Step 7 (the `## Step` / `### Step` headings).
+- **Bullet points** are the lower level: the top-level bullets within one step, counted from 1 in order. Example: Step 2 has bullet points 1–5 (`TreeMove`, `Proposal`, `MoveSet`, initial moves, later dimension-changing moves). Refer to them as "bullet point 3 of Step 2", never as "substeps" or "points".
+
+**Order of execution (user decision, 2026-11-30):** 0 → 1 → 2 → **Step 1 addendum** → 3 → **`SingleCellModel` (from Step 6)** → **5** → **walkthrough** → JAX decision → **4** → rest of 6 → 7. Step 5 (MCMC) runs before Step 4 (Tree → `ClonalStructure`), so tree inference can be tested on real data as early as possible. The step numbers are kept unchanged, so commits and notes that refer to them stay valid. Why it works:
+- Step 5 needs only Step 2 (moves), Step 3 (likelihood) and its own `TreePrior`. Its CAPP-seq score is a stub raising `NotImplementedError`, so it doesn't need Step 4's conversion.
+- Comparing MCMC results with B-SCITE's cell assignment uses `map_attachment` from Step 3, not `attach_cells` from Step 4.
+- Step 4 follows, to run an inferred tree through `CappseqModel.fit`. Step 6 stays after both, because it uses `attach_cells`.
+
+**Working mode:**
+- The user approves each edit and sets the pace. Only start a step when the user says so.
+- Tests first: for each step, write the test file first; the user reviews it, then write the module until it passes.
+- Then a real-data check script, then one local commit, then stop for review.
+- Branch: a local feature branch `tree-scaffold`, created from `main` *after* Step 0, in the repo on the Euler mount. Commit locally only; never push without asking.
+
+## Status (2026-11-30)
+Branch `tree-scaffold`, 15 local commits on top of `main`, none pushed.
+
+| Step | State | Commits |
+|---|---|---|
+| 0. Workflow WIP committed by theme | done (untested; see Step 7) | on `workflow-updates`, `prototype_fitness_model_tweat` |
+| 1. `Tree` | done | `5112041`, `59b8689`, `59a9453` |
+| 1 addendum. Faster tree caches | done | `abd3141` |
+| 2. Moves (`TreeMove`, `Proposal`, `MoveSet`, 4 moves) | done; bullet point 5 is a note for later | `ecce698`, `8efd6fb`, `55ebc62`, `c17ce21` |
+| 3. Single-cell likelihood | done, plus missing-variant warning and incremental state | `fbbcbfd`, `dac0522`, `61c89ee` |
+| `SingleCellModel` (from Step 6) | done | `e462be0` |
+| 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
+| **Walkthrough** of likelihood, wiring, sampler | **next** (user's to-do) | |
+| JAX decision | after the walkthrough | |
+| 4. Tree → `ClonalStructure` | open | |
+| Rest of 6 (exports, docstrings) | open | |
+| 7. Test and merge `workflow-updates` (user) | open | |
+
+Findings from the first real run (PID2578: 1,852 cells, 255 mutations):
+- Only ~31 of B-SCITE's 255 mutations are in `single_cell.h5ad`. The final `bscite/mutation_order.txt` is the CAPP-seq-filtered union of both panels, so most mutations carry no single-cell signal. For single-cell-only inference, use the scDNA variant set (`bscite/scdna/mutation_order.txt`); for B-SCITE's set, the CAPP-seq term (Step 4 + `CappseqTreeScore`) is needed.
+- Speed after the incremental state (synthetic, Mac): ~0.4 ms per iteration at 500 cells × 50 mutations, ~7.9 ms at 8,000 × 250. The cost now scales with cells × changed nodes. A further option, keeping each node's own mutation sum in the state, is noted but not done.
+- A pre-existing unrelated test failure: `tests/test_workflow.py::test_build_clonal_structure_and_attachment_end_to_end` (also on `main`).
+
+## Step 0. Commit the uncommitted workflow work on `main` by theme (user chose option B)
+Findings:
+- `prototype_fitness_model_tweat` has **no commits of its own**; it points at `main`'s HEAD (`6aea88b`). The purity prototype was never committed anywhere.
+- Some hunks in `Snakefile`, `README.md`, `config.yaml` and `tests/test_workflow.py` belong to different themes.
+- Interactive `git add -p` is unavailable here. Split those files per theme instead: `git diff <file>` → per-theme hunk patches in the scratchpad → `git apply --cached`.
+- Before each commit, show `git diff --cached` for approval.
+
+On a new branch `workflow-updates` (from `main`, carrying the work in progress):
+1. `fix(workflow): drop variants at amplicons missing from the copy-number table`: `mondrian_to_single_cell.py`, plus its 3 tests in `test_workflow.py`.
+2. `fix(workflow): designate least-mutated cluster as reference clone when none is unmutated`: `simplify_clonal_structure.py`.
+3. `feat(workflow): CAPP-seq pseudotime in months from metadata.csv`:
+   - `preprocess_cappseq.py`,
+   - the `preprocess_cappseq` rule hunk,
+   - the README pseudotime hunk,
+   - the `prediction_horizon` comment in the config,
+   - the metadata tests.
+4. `feat(workflow): annotate DLBCL driver mutations per clone`:
+   - `annotate_pathogenicity.py`,
+   - `data/dlbcl_driver_genes.csv`,
+   - the 2 rules, the `rule all` entries and the module-docstring hunk,
+   - README hunks,
+   - the annotation tests.
+5. `chore(workflow): tune compression/fit defaults`: `max_clusters_per_chain` 8, `fix_initial_timepoint` false, `threads` 40.
+6. `chore: ignore slurm logs`: add `workflow/slurm-*.out` to `.gitignore`. The logs stay on disk.
+
+Then the purity prototype:
+- Fast-forward `prototype_fitness_model_tweat` to `workflow-updates` without checking it out (`git fetch . workflow-updates:prototype_fitness_model_tweat`; fast-forward only, nothing is lost).
+- Switch to it and commit 7. `feat(prototype): purity-corrected INSCITE fit`: `run_inscite_purity_corrected.py`, its 2 rules, and the `purity_fit_params` config block.
+
+Open question to ask at that point: `config_PID2291.yaml`/`config_PID2578.yaml` contain cluster paths and the purity block. Commit them on the prototype branch, or keep them untracked?
+
+Finally: `git switch main` (clean tree) → `git switch -c tree-scaffold`. Merging `workflow-updates` into `main` is the user's decision (PR/push only when asked).
+
+## Real-data checkpoints (every step is checked on real data before the next)
+Each step adds `dev/tree_scaffold/step<N>_*.py`: a small script outside the package that loads real data and prints/plots results. Run it with `pixi exec` + `PYTHONPATH=src`.
+
+Data available for all 3 patients in `workflow/results/<patient>/<sample>/<library>/`:
+- `single_cell.h5ad`
+- `cappseq_data.h5ad`
+- `bscite/`: `input.SC`, `mutation_order.txt`, `output.matrices`, `clonal_tree.{mutations,parents}.tsv`, `cell_assignment.tsv`, `clonal_structure.h5ad`
+- `inscite/` (existing fits)
+
+Use PID2578 first (smallest: 230 mutations × 257 cells). PID2236 also has `bscite/runs_<N>` for several MCMC lengths, useful for comparing scores.
+
+| Step | Real-data check |
+|---|---|
+| 1 Tree | Load PID2578's B-SCITE `output.matrices` → `Tree`. Check that applying `ChainCompression` (or comparing to `clonal_tree.mutations.tsv`/`parents.tsv`) gives consistent genotypes. Print node count, depth, and mutations per node. |
+| 2 Moves | Run ~10k random proposals from the real B-SCITE tree (no likelihood): all trees stay valid, plus acceptance/applicability stats per move. The exact detailed-balance check stays in the unit tests (3 mutations). |
+| 3 Likelihood | Score PID2578 `single_cell.h5ad` (restricted to `mutation_order.txt`): the B-SCITE tree vs random trees vs trees after a few moves. Expect B-SCITE ≫ random. MAP cell attachment vs `bscite/cell_assignment.tsv` (agreement rate / confusion table). Time per evaluation. |
+| 4 Tree→ClonalStructure (after 5) | The B-SCITE tree (compressed) → `ClonalStructure` → existing `CappseqModel.fit(mode="dependent")` on `cappseq_data.h5ad`. Compare the genotypes with `bscite/clonal_structure.h5ad` and the fit with the existing `inscite/` outputs. |
+| 5 MCMC (before 4) | Short runs on PID2578 started from (a) the B-SCITE tree and (b) a random tree: score traces, iterations/s, and whether (b) approaches the B-SCITE score. MAP cell attachment of the best tree vs `bscite/cell_assignment.tsv` via `map_attachment`. |
+
+## Design
+
+### Step 1. `src/inscite_py/tree.py`: `Tree` (COMPASS-style representation)
+`@dataclass(frozen=True)`; moves return new instances.
+- Fields:
+  - `parent: np.ndarray` (int, length `n_nodes`). Root = node 0 with `parent[0] = -1`, as in COMPASS `Tree.h`; this also matches INSCITE's clone-0-is-reference convention.
+  - `mutation_node: np.ndarray` (int, length `n_mutations`). The node that acquires each mutation. This is the inverse of COMPASS's per-node `mutations` list; it is chosen because genotypes can then be built with numpy indexing.
+    - `-1` = excluded from the tree. Representable and validated, but no move uses it yet (open question below).
+    - Mutations may sit on the root (user decision): they are shared by all cells. Constructors from SCITE/B-SCITE vectors and `random` put none there. The root's genotype is then not necessarily wild type; whether the search may produce mutated roots is decided in Step 2, bullet point 4.
+  - `variant_names: tuple[str, ...]`, aligned with `mutation_node`.
+- `__post_init__` checks:
+  - the parent vector forms a tree rooted at 0 (acyclic, everything reaches the root),
+  - `mutation_node` values are in `{-1} ∪ [0, n_nodes)`,
+  - lengths match.
+  - Empty non-root nodes are **not** allowed (user decision): a node without mutations can never be supported by data. A node whose only mutations are excluded (`-1`) also counts as empty; the root is exempt.
+- Constructors:
+  - `random(variant_names, rng, n_nodes=None)`: the default is one mutation per node, the SCITE special case.
+  - `from_mutation_parent_vector(parent, variant_names)`: SCITE/B-SCITE convention (root = n) → one node per mutation, root relabelled to 0.
+  - `from_bscite_matrices(path, mutation_order_path)`: re-implements the small parser from `workflow/scripts/compress_bscite_tree.py:64`, because workflow scripts deliberately don't import `inscite_py`.
+- Cached derived quantities (`functools.cached_property`):
+  - `children`, `dft_order`, `is_ancestor(a, d)`.
+  - `node_ancestor_matrix`: bool `(n_nodes, n_nodes)`, ancestors-or-self.
+  - `genotype_alt`: int `(n_nodes, n_mutations)`. Alt-allele copies per node, from `node_ancestor_matrix[:, mutation_node]` with excluded columns set to 0. 0/1 copies now.
+  - `genotype_total`: constant 2. This follows COMPASS's `n_ref_allele`/`n_alt_allele` idea, so copy-number events can change it later without changing any consumer.
+  - `as_key()`: hashable key for score caches.
+- **Cost of creating a new `Tree` per proposal.** Each primitive copies two int arrays of length ~n (≈ µs) and shares everything else (`variant_names`).
+  - Internal primitives go through a private `_trusted` constructor that skips the `O(n)` validation. Full validation only happens in public constructors, and in `MoveSet`'s debug mode (Step 2, bullet point 3), which re-validates every proposed tree. There is no environment flag.
+  - Derived properties are lazy, so a proposal that is rejected before scoring never builds them.
+  - Expected to be ≪ 1% of each iteration's cost; the likelihood dominates (see step 3). Measure this in the step 1/3 real-data checks. If profiling disagrees, switch to in-place edits with undo (COMPASS/SCITE style) behind the same primitive API, so the moves don't change.
+  - Measured on 2026-11-30 (synthetic 231-node tree): creating a `Tree` through a primitive costs ~2.4 µs, but the first access to the cached properties on a fresh tree costs `children` ~60 µs, `dft_order` ~125 µs, `node_ancestor_matrix` ~376 µs and `genotype_alt` ~452 µs (cumulative). Those builds are Python loops over nodes.
+  - Faster cache builds: see **Step 1 addendum** below (decided 2026-11-30 after profiling the real tree).
+- Deterministic edit primitives. Each returns a new `Tree`; there is no randomness and no probabilities. Moves are built from these:
+  - `reattach(node, new_parent)`: raises if `new_parent` is in the subtree.
+  - `swap_mutation_sets(a, b)`.
+  - `move_mutation(mutation, node)`.
+  - `swap_subtrees(a, b, attach_to=None)` (added 2026-11-30 for `SwapSubtrees`, Step 2 bullet point 4). `a` and `b` are distinct non-root nodes, in either order.
+    - Unrelated (neither is an ancestor of the other): `a` and `b` exchange parents; each keeps its own subtree. Siblings raise, since exchanging equal parents is a no-op. `attach_to` must be None.
+    - Related: let `upper` be the ancestor and `lower` the descendant. `lower`'s subtree moves to `upper`'s old parent, and `upper` is attached to `attach_to`, which is required and must lie in `lower`'s subtree (`lower` included).
+  - Later: `add_node(parent, children_subset, mutations_subset)`, `delete_node(node)`, `split_node(...)`, `merge_nodes(...)`.
+  - Helpers that moves use to count their choices: `descendants(node)`, `non_descendants(node)`, `non_root_nodes`.
+- **Where trees are moved:** `Tree` has *no* `propose` method. *What* a tree may become lives in `Tree` (the primitives above). *How to choose randomly, and with what probability*, lives in the move objects (`tree_moves.py`). The sampler calls `MoveSet.propose(tree, rng)` → `move.propose(tree, rng)` → which calls the `Tree` primitives.
+  - This keeps `Tree` a pure data structure and keeps the moves pluggable without editing `Tree`.
+  - It differs from COMPASS, where move methods on `Tree` (`prune_reattach()`, `split_merge_node()`, …) set `hastings_ratio` themselves. That works there but makes moves hard to plug in.
+
+### Step 1 addendum. Faster tree caches (user decision, 2026-11-30)
+Runs now, after Step 2's moves are committed and before Step 3. It changes only internals of `Tree`, the moves and `MoveSet` (scope extended 2026-11-30 after a second profile). There are no interface changes, no change to the `TreeMove` contract and no change to any agreed design decision.
+
+**Why.** The likelihood-free profile on PID2578's B-SCITE tree (231 nodes, `dev/tree_scaffold/step2_move_overhead.py`, 10,000 iterations, accept rate 1.0, cluster login node, cProfile) gave ~1.76 ms per iteration. 76% of that was rebuilding the new tree's caches: `node_ancestor_matrix` ~0.57 ms own time, `dft_order` ~0.75 ms including `children` ~0.38 ms, all Python loops over nodes. The moves' own work was ~0.4 ms. The moves need the current tree's caches, so every accepted proposal pays for a full rebuild.
+
+**Key observation.** The moves never need the full n×n ancestor matrix. They only ask for the subtree of 1–2 nodes and for single ancestor checks. In depth-first preorder a subtree is a contiguous range, so both follow from two length-n arrays.
+
+**Changes:**
+1. `children` and `dft_order`: same results, built with plain Python lists (`parent.tolist()`) instead of reading NumPy elements one at a time. `dft_order` stays a read-only array.
+2. New cached internals: each node's preorder position (`tin`) and subtree size (one backward pass over `dft_order`).
+3. `is_ancestor(a, d)`: an O(1) range check, `tin[a] ≤ tin[d] < tin[a] + size[a]`. `descendants`, `non_descendants` and a new public helper `subtree_mask(node)` (bool mask of the node and its descendants) are O(n) vectorised comparisons. None of them builds the n×n matrix.
+4. `node_ancestor_matrix` and `genotype_alt` keep their behaviour for the likelihood, but are built from the intervals in one broadcast, and only when someone asks for them.
+5. The moves (`tree_moves.py`) use `subtree_mask` and the subtree sizes instead of rows of `node_ancestor_matrix`. This is internal only; proposals, `log_q` and `changed_nodes` are unchanged.
+6. **Fewer tiny NumPy calls in `MoveSet`** (added 2026-11-30): `_applicable_weights` and `_log_selection_prob` use plain Python lists and arithmetic instead of building small NumPy arrays and reductions twice per iteration. Move selection still uses exactly one `rng.random()` draw.
+7. **Fewer tiny NumPy calls inside the moves** (added 2026-11-30), with the same proposals, `log_q` and `changed_nodes`. For example:
+   - `MoveMutation` computes its movable mutations once and derives the new tree's count by updating it, instead of calling `_movable` twice.
+   - `SwapSubtrees` replaces the weighted `rng.choice` (and its probability array) with a cheaper discrete draw of the same distribution, and avoids repeated `bincount`/sum reductions.
+   - Cheap `is_applicable` checks avoid NumPy reductions where a count is already known.
+   - Any replacement draw must stay discrete (`rng.integers`/`rng.choice`), so the exact enumeration tests keep covering it.
+
+**Measured on a synthetic 231-node tree (Mac):** a fresh tree's cache cost drops from ~470 µs to ~80 µs: `children` ~25, `dft_order` ~42, sizes ~9 µs. The matrix broadcast alone would add ~88 µs, which is why it is no longer built for moves. The prototype gave identical `children`, `dft_order` and ancestor matrices on 200 random trees. Expected effect at accept rate 1.0: ~650 → ~260 µs per iteration on the Mac, ~1.76 → ~0.65 ms on the cluster.
+
+**Tests first:**
+- Hand-computed tests for `subtree_mask`.
+- A randomised comparison, on many random trees, of `is_ancestor`, `descendants`, `non_descendants`, `subtree_mask` and `node_ancestor_matrix` against a simple reference that walks up the parent links.
+- All existing `Tree` and move tests pass unchanged, including the exact detailed-balance test.
+- Changes 6 and 7 are covered by the existing exact tests: the enumeration tests pin each move's proposals and `log_q` exactly, and the `MoveSet` tests pin selection and the selection terms. No new tests are needed for them.
+- Real-data check: you re-run `step2_move_overhead.py` on the cluster, each setting once **without** `--profile` (the true iteration rate: cProfile adds overhead to every call and exaggerates call-heavy code) and once with it:
+  - the B-SCITE tree at `--accept-rate 1.0` (cache-heavy);
+  - `--start-nodes 60 --accept-rate 0.2` (call-overhead-heavy, all four moves).
+
+**Second profile (2026-11-30, cluster, `--start-nodes 60 --accept-rate 0.2`, 100,000 iterations, cProfile):** 155 µs per iteration. Here the cache rebuilds were only ~20% (fewer accepted trees, and 60 nodes instead of 231), while the rest was spread over many tiny NumPy calls: ~957,000 `ufunc.reduce`, 482,000 `sum` and 475,000 `any` calls, about 20 small reductions per iteration at ~1–2 µs overhead each. They came from `is_applicable` on both trees, `_applicable_weights`/`_log_selection_prob`, and the moves' own counting (`SwapSubtrees.propose` ~22%, `MoveMutation.propose` ~17%). That is why changes 6 and 7 were added.
+
+JAX/GPU is not used for any of this: the arrays are tiny, and dispatch overhead would exceed the work.
+
+### Step 2. `src/inscite_py/tree_moves.py`: pluggable, reversible-jump-ready moves
+- `TreeMove`: an abstract base class (`abc.ABC`, user decision 2026-11-29, instead of a `typing.Protocol`). Every concrete move inherits from it (`class PruneReattach(TreeMove)`), so an incomplete move can't be instantiated: Python raises `TypeError` when the move is created, e.g. when the `MoveSet` is built, rather than mid-run. `TreeMove` itself can't be instantiated.
+  - Abstract members, all four enforced:
+    - `name -> str`,
+    - `reverse_name -> str` (its own name for symmetric moves; e.g. `split` ↔ `merge`, `add_node` ↔ `delete_node`),
+    - `is_applicable(tree) -> bool`,
+    - `propose(tree, rng) -> Proposal`.
+  - `name` and `reverse_name` are declared as abstract read-only properties. A plain class attribute in the subclass (`name = "prune_reattach"`) satisfies them, so the attributes are enforced just like the methods.
+  - Shared helpers for all moves can live on the base class later, e.g. a check that a proposal isn't a no-op.
+  - No `isinstance(move, TreeMove)` checks in the hot loop; if needed, check once when building the `MoveSet`.
+  - **Performance note in the contract (user decision, 2026-11-30)**, written generically so it applies to any move: `is_applicable` (run for every move on both the current and the proposed tree) and `propose` should not build the proposed tree's whole-tree caches. Prefer cheap counts or the current tree's caches, e.g. derive `log_q_reverse` from what the edit leaves unchanged. This is guidance in the `TreeMove` docstring, not enforced.
+- `Proposal`: frozen dataclass, a pure record. No checks or normalisation in `__post_init__`, so creating one costs nothing beyond the dataclass itself; all checks live in `MoveSet`'s debug mode.
+  - Set by the move: `tree`, `log_q_forward`, `log_q_reverse` and `changed_nodes` (the nodes whose genotype changed, e.g. the moved subtree; used for incremental scoring). Moves must pass `changed_nodes` as a sorted, unique, in-range int array (`np.flatnonzero` and `Tree.descendants` already return that); debug mode verifies it. The `log_q` values are the log-probabilities of the specific random choices made *within* the move, and of the choices its reverse move would make from the new tree back to the old one.
+  - Set by `MoveSet`: `move_name`, `log_sel_forward` and `log_sel_reverse` (default 0 when a move is called directly).
+  - Property `log_hastings = (log_sel_reverse − log_sel_forward) + (log_q_reverse − log_q_forward)`: the complete proposal correction. The separate parts stay available for diagnostics.
+  - Each move only counts its own choices, e.g. choose 1 of k nodes, then a subset of mutations.
+  - A Jacobian term is only needed if a future move creates continuous parameters. Document this in the `TreeMove` docstring but don't implement it; it would join `log_hastings`.
+- `MoveSet`: immutable `(TreeMove, weight)` pairs. **The single entry point for proposals and their complete Hastings correction** (user decision, 2026-11-29). A move is defined together with its own `log_q` terms, and `MoveSet` adds the selection term, so the sampler never deals with move mechanics.
+  - `propose(tree, rng) -> Proposal`:
+    - chooses a move among those *applicable* in `tree`, with renormalised weights, using exactly one `rng.random()` draw (documented, so tests can drive the selection deterministically);
+    - calls `move.propose`;
+    - passes the result through `complete`.
+  - `complete(tree, move_name, proposal) -> Proposal` (added 2026-11-30 for the exact detailed-balance test): fills in `move_name`, `log_sel_forward = log_selection_prob(move.name, old)` and `log_sel_reverse = log_selection_prob(move.reverse_name, new)`, and runs the debug checks if `debug=True`. Public so tests compute `log_hastings` with exactly the code `propose` uses, without sampling the move selection.
+  - `log_selection_prob(move_name, tree)`: the probability of choosing that move in `tree` (−inf if it doesn't apply). Public for tests and diagnostics, but only `MoveSet.propose` uses it in the search. Changes in which moves apply between trees are therefore handled in one place, not in each move or in the sampler.
+  - `MoveSet.default()` returns the initial moves.
+  - Raises if no move applies in `tree`.
+  - **Debug mode** (user decision, 2026-11-29): field `debug: bool = False`, also accepted by `MoveSet.default(debug=...)`. In normal mode `propose` runs no checks, so long chains (10⁵–10⁶ iterations) pay nothing for them. With `debug=True`, `propose` checks every completed proposal and raises `ValueError` if:
+    - any of the four log terms is non-finite (NaN, ±inf; a sign of a counting bug or an inapplicable reverse move);
+    - `changed_nodes` is not a sorted, unique, 1-D int array within the proposed tree's nodes;
+    - the proposed tree fails full `Tree` validation (this covers the primitives' `_trusted` shortcut);
+    - the proposed tree equals the input tree (a no-op, compared via `as_key()`).
+  - An explicit field was chosen over `assert` statements (on by default, so normal runs would pay unless run with `python -O`) and over an environment variable (hidden global state).
+  - All move tests and the detailed-balance test run with `debug=True`.
+- Initial moves (fixed dimension, as in SCITE/COMPASS):
+  - `PruneReattach`,
+  - `SwapNodeLabels` (swaps the mutation sets of two nodes),
+  - `SwapSubtrees` (added 2026-11-30, user decision; SCITE's third move, checked against SCITE's `mcmcTreeMove.cpp`, `proposeNewTree`, move 3). Symmetric, its own reverse. Not needed for reaching every tree, but helps mixing: it makes large rearrangements in one step that prune-reattach needs several steps for.
+    - SCITE: picks an unordered pair of distinct non-root nodes uniformly. If unrelated, they exchange parents. If related, the lower node's subtree goes to the upper node's old parent, and the upper node is attached to a uniformly chosen node of the lower node's subtree D (lower node included). Correction `|D| / |N|`, where N is the upper node's subtree after the cut (upper included). SCITE allows sibling pairs, which are no-ops there.
+    - Ours: the same, built on `Tree.swap_subtrees`, but sibling pairs are excluded (no no-ops). The number of valid pairs then differs between trees, so `log_q` counts the valid pairs in both trees. That count needs only child counts from `parent` (a `bincount`), not the proposed tree's whole-tree caches. The root is never chosen.
+    - `log_q_forward = −log(valid pairs in old tree) − [related] log |D|`; `log_q_reverse = −log(valid pairs in new tree) − [related] log |N|`.
+    - Applicable iff some non-root node's parent is not the root (otherwise all non-root nodes are siblings, or there are fewer than two).
+    - `changed_nodes`: the nodes in the two moved subtrees whose genotype changed.
+  - `MoveMutation` (moves one mutation to another node, the root included, so the search can reach trees with a mutated root; COMPASS `move_SNV`). Because empty nodes are invalid, it is not applicable to a mutation that is alone on its node. Emptying a node is a dimension change (a later merge/delete move), not a fixed-dimension move.
+  - **Mutated root: decided 2026-11-30 (user).** Mutations are allowed on the root. `MoveMutation` may target the root, and `SwapNodeLabels` may involve it. The detailed-balance test enumerates trees with and without a mutated root. Rejected alternative: require an unmutated root, so moves never touch it.
+    - **The root always represents healthy tissue** in the dynamics model: it is INSCITE's clone 0, the fixed reference (fitness 1, growth rate 0; `growth.py:54`). Mutations on the root are therefore mutations present in healthy tissue as well (e.g. germline variants or clonal haematopoiesis); they are carried by every clone.
+    - **No additional root node is ever introduced**, neither by the moves nor by the Step 4 conversion, even if the root carries mutations. The tree's root maps to row 0 directly.
+    - Points to revisit in Step 4 (not blockers): `model.py:270` documents clone 0 as carrying no variants, and `simplify_clonal_structure.py` warns when no unmutated clone sits at row 0. Both conventions must accept a mutated clone 0 for trees from this search.
+- Dimension-changing moves come later and only need new classes: `SplitMerge`, `AddDeleteNode`, add/remove mutation. Check against COMPASS `Tree.cpp` when writing them.
+  - **Note: label multiplicity (found 2026-11-30 while writing the bullet point 4 tests).** `Tree` numbers its nodes, so arrays that differ only by renumbering the non-root nodes describe the same biological tree. Every non-root node carries a distinct, non-empty mutation set, so each biological tree with n nodes appears exactly (n−1)! times as an array.
+    - With fixed-dimension moves this is a constant factor and changes nothing; the detailed-balance test samples uniformly over arrays.
+    - Once moves change n, a flat prior over arrays favours larger trees by (n−1)!. The `TreePrior` (Step 5) must include a −log (n−1)! term, or the dimension-changing moves must work on a canonical labelling. Decide this together with these moves, and extend the detailed-balance test across node counts to check it.
+
+### Step 3. `src/inscite_py/sc_likelihood.py`: pluggable single-cell likelihood
+- `SingleCellLikelihood` Protocol: `cell_log_lik(tree) -> (n_cells,)`. Each cell's attachment is marginalised, and the attachment prior is included.
+- `AttachmentPrior` Protocol: `log_probs(tree) -> (n_nodes,)`. Starts as `UniformAttachment` (−log n_nodes, which is *not* constant once n_nodes varies). Node probabilities learned with EM (COMPASS `node_probabilities`) come later.
+- `ReadCountLikelihood(sc_data, variant_names, error_rate, concentration, dropout_rate, background_rate, attachment_prior)` is the first implementation. **Site model (user decision, 2026-11-30): SCATI's joint BetaBinomial model with allelic dropout and background** (cbg-ethz/SCATI, `Scores::compute_SNV_loglikelihoods_joint`), written for a general copy-number state:
+  - A genotype state is `(c_ref, c_alt)` copies at a locus. **For now only three states are used:** `(2, 0)` wild type, `(1, 1)` heterozygous, `(0, 2)` homozygous mutated. The formula and code accept any state, so copy-number changes only need new states, not a new model.
+  - Each copy survives (is amplified) independently with probability `1 − d` (`dropout_rate`). For each subset with `k` surviving ref and `l` surviving alt copies, `k + l ≥ 1`, with weight `C(c_ref, k)·C(c_alt, l)·(1−d)^(k+l)·d^(c_ref−k+c_alt−l)`, the alt reads are `BetaBinomial(total, ω·(k+l)·f, ω·(k+l)·(1−f))` with mean `f = (l·(1−ε) + k·ε)/(k+l)`. Here ε (`error_rate`) is the allelic/sequencing error and ω (`concentration`) the concentration per surviving copy.
+  - If every copy drops out (weight `d^(c_ref+c_alt)`; the whole likelihood for `c_ref = c_alt = 0`), reads are background: `BetaBinomial(total, ω·b/2, ω·b/2)`, mean 0.5, with b = `background_rate`. This covers ambient DNA, contamination and mis-mapping.
+  - The site probability is the weighted sum (log-sum-exp) of these terms. Zero depth gives probability 1, so it contributes 0. Relation to an overdispersion ρ: the effective Beta concentration is `ω·(k+l)`, so `ρ = 1/(ω·(k+l) + 1)`.
+  - SCATI's defaults for reference: ε = 0.02, d = 0.03, b = 0.04. In our API all four parameters are required, with no defaults.
+  - At construction the likelihood precomputes one `(n_cells, n_mutations)` table of site log-likelihoods per supported state. The tree assigns each node × mutation a state from `genotype_total` and `genotype_alt` (c_ref = total − alt). Currently every included mutation is `(1, 1)` below the node acquiring it and `(2, 0)` elsewhere. Excluded mutations are `(2, 0)` everywhere. `(0, 2)` is supported by the model but no tree produces it yet; it needs a later mechanism, e.g. loss of heterozygosity.
+  - Per tree: `L[c, v] = Σ_j T[state(v, j)][c, j]`. With the current two states this is `Σ_j T₂₀[c, j] + Δ[c, :] @ genotype_alt[v, :]`, with `Δ = T₁₁ − T₂₀`.
+  - Equivalently, recursively down the tree: `L[:, v] = L[:, parent(v)] + Σ_{m ∈ mutations(v)} Δ[:, m]` (COMPASS `compute_attachment_scores_parent`). A full evaluation is then O(cells × mutations), not O(cells × mutations × nodes).
+  - **Incremental update:** `update(prev_L, proposal)` recomputes only the columns in `proposal.changed_nodes`, walking the moved subtree in DFT order. The sampler keeps the current tree's `L` (n_cells × n_nodes, ~250 × 250 floats) and replaces it on accept.
+  - **Performance requirement (user decision, 2026-11-30):** the update must work from `changed_nodes` and the parent links of the proposed tree only. It must not touch the new tree's whole-tree caches (`dft_order`, `node_ancestor_matrix`, `genotype_alt`). Measured on a synthetic 231-node tree: building those on a fresh tree costs ~125–450 µs, i.e. 2–7.5 min per 10⁶ proposals, while creating the `Proposal` and doing the edit cost ~6 µs. The requirement relies only on the generic `Proposal.changed_nodes` contract, so it holds for any move.
+  - Must always match the full recompute; this is a unit test and a real-data check (random proposals on PID2578, `np.allclose`).
+  - Real-data check reports time per full vs incremental evaluation.
+  - Zero-depth entries contribute 0.
+  - Excluded mutations (`-1`) are scored as wild type `(2, 0)` in every cell, so every tree is scored on the same data.
+  - **Variants missing from the single-cell data** (user decision, 2026-11-30): logged as a warning, not an error. They contribute nothing to the likelihood: they are scored as zero coverage, so where they sit in the tree doesn't matter.
+  - Generalising to more states only changes which state each node × mutation gets; the recursion then adds `T[state(v)] − T[state(parent)]` for the mutations whose state changes on the edge.
+- `attachment_posterior(tree) -> (n_cells, n_nodes)` and `map_attachment(tree)`: used for cell assignment.
+- `BinaryGenotypeLikelihood` (fd/ad on the `genotype` layer, can be checked against `workflow/scripts/bscite_to_inscite.py:96`): a stub raising `NotImplementedError`.
+
+### Step 4. Tree → `ClonalStructure` (CAPP-seq reuse) — runs after Step 5
+- `ClonalStructure.with_genotypes(self, *, clone_ids, variant_alleles, total_alleles, relative_proportions)` in `types.py`.
+  - It reuses `self.data.var`/`uns` from a validated template and skips the `var_names` regex and annotation expansion through a private constructor flag.
+  - It re-runs only `X` and the proportion/non-negativity checks.
+  - The clone count may differ from the template.
+  - This replaces the never-implemented `update_allele_counts` stub, which assumed a fixed clone count and in-place mutation of a frozen object. Remove the stub or point it at `with_genotypes`, to be confirmed when we get there.
+- New `src/inscite_py/tree_structure.py`:
+  - `TreeToStructure(template)`: every node is a clone, which is natural now that nodes already group mutations. No empty-node handling is needed, since `Tree` forbids them.
+    - The root → row 0 (clone 0, healthy tissue), whether or not it carries mutations. No extra row is prepended (user decision, Step 2 bullet point 4). A mutated root's variants are then non-zero in row 0 and in every other clone.
+    - `variant_alleles = genotype_alt`, `total_alleles = genotype_total`, matching `bscite_to_inscite.py:273`.
+    - Proportions from attachment counts when given, else uniform.
+    - Small LRU cache keyed on `tree.as_key()`.
+  - `ChainCompression`: an optional pre-step that merges unbranched chains into one node (port of `find_chains`, `compress_bscite_tree.py:91`), for loading B-SCITE trees with one mutation per node.
+  - `attach_cells(lik, tree) -> pd.Series` (cell → clone id), ready for `SingleCellData.set_cell_assignment`.
+
+### Step 5. `src/inscite_py/tree_search.py`: sampler, prior, CAPP-seq hook — runs before Step 4
+- `TreePrior` Protocol: `log_prior(tree)`.
+  - `UniformTreePrior` first.
+  - Later: penalties per node or per event (COMPASS `compute_prior_score`). This prior is required as soon as dimension-changing moves exist.
+- `TreeScore` Protocol: `__call__(tree) -> float`.
+  - `SingleCellTreeScore(lik)` = Σ `cell_log_lik`.
+  - `CappseqTreeScore(to_structure, capp_data, ...)` is the hook. Its intended body is a nested `CappseqModel(...).fit(mode="dependent")` → −nll. It raises `NotImplementedError` with that design documented.
+  - `CombinedScore(terms, weights)`.
+- `MutationTreeMCMC` (frozen): `score`, `prior`, `moves: MoveSet`, `n_iterations`, `thin`, `temperature=1.0`. Debug checks are switched on through the move set (`MoveSet.default(debug=True)`); the sampler adds none of its own in the loop.
+  - Acceptance, with `proposal = moves.propose(tree, rng)`:
+    `log α = Δscore/T + Δlog_prior + proposal.log_hastings`.
+    The score and prior define the target distribution; `log_hastings` is everything about the proposal mechanism. The sampler adds the two and never computes selection or `log_q` terms itself.
+  - `run(initial_tree, rng) -> TreeSearchResult` (`best_tree`, `best_score`, `score_trace`, thinned `samples`, acceptance per move).
+  - Explicit keyword-only `rng: np.random.Generator`, as in `simulate.py`.
+
+### Walkthrough after Step 5 (user's to-do, 2026-11-30)
+Right after the MCMC is up and running: **"walk me through the sc-likelihood, the wiring and the mcmc engine so I can validate everything myself"**. Steps 3, the `SingleCellModel` wiring and Step 5 were implemented without the user's step-by-step review, at the user's request, to get a working sampler quickly. This walkthrough is where they get reviewed.
+
+### Decision point after Step 5: JAX (user decision, 2026-11-30)
+Once the sampler works (Step 5), measure real chains on PID2578, then decide whether and how to use JAX. Until then everything stays NumPy.
+
+**Expected data sizes (user, 2026-11-30):** 500–8,000 cells and 10–250 mutations. Benchmarks and the JAX decision use these sizes. At 8,000 cells × 251 nodes the per-node matrix has ~2 million entries, so per-iteration work must scale with the changed nodes, not with all nodes.
+
+**Measure first:** iterations per second; how many iterations a chain needs to converge (score traces from the B-SCITE start and from random starts); and the split of time between likelihood update, marginalisation, moves and `MoveSet`.
+
+**Known facts going in** (synthetic data at PID2578's size, 250 cells × 230 mutations, Mac):
+- ~360 µs per iteration on a 231-node tree: update ~157 µs, marginalisation ~200 µs. That's ~180 µs on a 60-node tree. The moves add ~0.1–0.2 ms.
+- A jitted JAX call from Python costs ~10–50 µs fixed overhead.
+- The incremental update has a different number of changed nodes every iteration, while JAX compiles for fixed shapes (recompiles or padding).
+- So a drop-in JAX `ReadCountLikelihood` is unlikely to speed up a single chain at this size.
+
+**Options to decide between:**
+1. **Stay with NumPy**, if real chains are fast enough.
+2. **Batch many chains or temperatures with `jax.vmap`** (parallel tempering, restarts). This is the most likely candidate: it gives a GPU enough work.
+3. **The whole MCMC loop in JAX (`lax.while_loop`).** It removes per-iteration Python overhead, but needs trees as fixed-size arrays (padding plus "node in use" masks once node counts vary) and moves as pure functions. That is a redesign of Steps 2 and 5.
+4. **JAX only for large datasets** (thousands of cells), where single full evaluations become big enough.
+
+**Preserved for any choice:**
+- The `SingleCellLikelihood` interface lets a `JaxReadCountLikelihood` sit next to the NumPy one without touching moves, `MoveSet` or sampler.
+- The exact NumPy implementation and its tests serve as the correctness reference.
+
+### Step 6. Wiring
+- **`SingleCellModel` as the package's entry point for single-cell inference (user decisions, 2026-11-30).** It is a thin facade in `model.py`, the counterpart of `CappseqModel`. The implementation stays in `sc_likelihood.py` (and the sampler in `tree_search.py`), following the existing `growth.py` / `CappseqModel` split:
+  - The constructor simply requires the data and a likelihood: `SingleCellModel(single_cell_data, likelihood)`, frozen. The old "data *or* clonal structure" guard (a simulation use case) is dropped.
+  - `log_lik(tree)` and `cell_log_lik(tree)` are thin pass-throughs to the likelihood.
+  - `assign_cells_by_max_likelihood(tree)` works **directly on a `Tree`**, with no Tree → `ClonalStructure` conversion. It uses `map_attachment` and returns a cell → node assignment that `SingleCellData.set_cell_assignment` accepts.
+  - Later, `search_tree(...)` drives the Step 5 MCMC.
+  - **Done before Step 5** (user decision, 2026-11-30), so the MCMC is driven through `SingleCellModel` from the start. `search_tree(...)` is then added in Step 5. The rest of Step 6 (exports, docstrings) stays at its place.
+- `__init__.py`: export `Tree` and `MutationTreeMCMC`.
+- Update the "not implemented" docstrings in `model.py` and `cli.py`. `Inscite.search_structure` stays future work.
+
+### Step 7 (last task, done by the user). Test the step-0 workflow commits, then merge `workflow-updates` into `main`
+The step-0 commits were staged per theme in mixed files and haven't been tested on their own. The user:
+1. Runs the tests on `workflow-updates`: on Euler, `git switch workflow-updates && pixi run -e test test` (at least `tests/test_workflow.py`). Optionally checks commit by commit with `git rebase -x "pixi run -e test pytest tests/test_workflow.py" main` to find a bad split.
+2. Runs a Snakemake dry run against the real config (`snakemake -n` in `workflow/`). New in this branch:
+   - `preprocess_cappseq` needs `results/metadata.csv`,
+   - the driver-annotation rules need `data/dlbcl_driver_genes.csv`.
+   Optionally runs the changed rules for real on one patient (e.g. PID2578) and checks the outputs (`cappseq_data.h5ad` months axis, `*driver_mutations.tsv`).
+3. If everything passes, merges `workflow-updates` into `main`, locally or via a PR. Claude pushes or opens a PR only when asked.
+4. Afterwards:
+   - Rebase `tree-scaffold` onto the new `main`, so it picks up the `.gitignore` entries for slurm logs and per-patient configs.
+   - Optionally rebase `prototype_fitness_model_tweat` (commit `6ed00ff`) onto it too.
+
+## Open question
+- **Mutation exclusion (`mutation_node = -1`).** It is supported in the representation and the likelihood (scored as background), but no add/remove-mutation move is written yet. COMPASS has this move commented out. Decide before writing dimension-changing moves; if not needed, drop `-1` and filter mutations up front as the workflow already does.
+
+## Out of scope
+- Dimension-changing moves themselves (only the interface is prepared).
+- Joint SC + CAPP-seq scoring.
+- Learning ε and ρ, and EM node probabilities.
+- JAX (decided after Step 5; see the decision point above).
+- Doublets.
+- CNAs.
+- A Snakemake rule.
+- scDNA simulation in `SimulationData`.
+
+## Tests (one file per module: `tests/test_tree.py`, `test_tree_moves.py`, `test_sc_likelihood.py`, `test_tree_structure.py`, `test_tree_search.py`)
+Follow the existing style: module-level factory functions, no fixtures, `SingleCellData.from_matrices` with pandas frames (as in `tests/test_types.py:51`).
+- `Tree`:
+  - rejects invalid trees,
+  - `genotype_alt` on a hand-built tree with several mutations in one node,
+  - SCITE/B-SCITE parent vector round trip (root relabelling).
+- Moves:
+  - `TreeMove` (bullet point 1): it can't be instantiated itself, and a subclass missing any of its four abstract members can't be instantiated. Test-defined subclasses are only inputs here; each assertion must be able to fail because of `tree_moves.py`.
+  - `Proposal` (bullet point 2): defaults of the `MoveSet` fields, `log_hastings` from all four terms, frozen, and completion via `dataclasses.replace` leaving the original unchanged. No validation tests here; `Proposal` has no checks.
+  - `MoveSet` debug mode (bullet point 3): each of the four checks raises with `debug=True` and is skipped with `debug=False`, using test-defined faulty moves as inputs (non-finite `log_q`, bad `changed_nodes`, invalid tree, no-op).
+  - every proposal stays valid,
+  - `log_q` values are consistent,
+  - a dummy custom move plugs into `MoveSet`,
+  - `log_selection_prob` renormalises correctly when a move doesn't apply,
+  - `MoveSet.propose` fills in the selection terms, and `log_hastings` equals the sum of its parts.
+- **Exact, not statistical, for the current moves (user decision, 2026-11-30).** The existing tests assert on no sampled frequencies, so a correct change in how one of these moves draws random numbers can never make a test fail by chance.
+  - This is possible because the four current moves draw only discrete choices (`rng.integers`, `rng.choice`). A test helper (`_EnumeratingRng`) runs such a move once along every possible sequence of choices, which gives its exact distribution of proposed trees.
+  - It is **not** a rule for all future moves: the `TreeMove` contract allows any draws. A future move with continuous draws would need its own (e.g. statistical) tests.
+  - Per move: proposed trees equal the reference set exactly; `log_q_forward` equals the exact probability of each tree; `log_q_reverse` equals the reverse move's exact probability of going back; `changed_nodes` checked on every enumerated proposal.
+  - `MoveSet` selection: a stand-in generator feeds `random()` the midpoints of 1000 equal bins, so the share per move is exact (e.g. 250/750 for weights 1/3).
+- **Detailed balance**, exact: for each fixed node count (2, 3, 4 nodes, 3 mutations, mutated roots included), build the exact Metropolis–Hastings transition matrix for a flat target from `log_selection_prob`, the enumerated move distributions and `MoveSet.complete(...).log_hastings` (the same code `propose` uses). Check `P == Pᵀ` (detailed balance for a flat target), row sums ≤ 1, and that every tree is reachable. Every new move must pass this; it is the main safeguard against Hastings-ratio bugs. Replaces the earlier simulated chain with a χ² test.
+- Likelihood:
+  - vectorised result equals a naive loop,
+  - zero depth contributes 0,
+  - excluded mutations are scored as wild type,
+  - the attachment prior is included,
+  - the true attachment wins on clean simulated data.
+- `TreeToStructure`:
+  - root at row 0,
+  - genotypes are correct,
+  - the result feeds `CappseqModel(...).binomial_objective` without error,
+  - cache hits,
+  - `ChainCompression`.
+- Search: on simulated data (5–6 mutations, ~200 cells, depth ~20, fixed seed), the MCMC recovers the true genotype matrix.
+
+## Verification
+1. `pixi run -e test test`, then `pixi run check` (lint, mypy, interrogate ≥ 80%). The `.pixi` env is linux-only, so run on Euler, or use `pixi exec` + `PYTHONPATH=src` on the Mac.
+2. The real-data checkpoints above, at every step. The final end-to-end check is the smoke run on PID2578 (`workflow/results/PID2578/SID8297/GFB-54185_GFB-54195/`): `single_cell.h5ad` restricted to `bscite/mutation_order.txt`.
+   - Start from `Tree.from_bscite_matrices(bscite/output.matrices, ...)`.
+   - Check the score is finite and the speed is reasonable (target ≥ 1k iterations/s).
+   - Compare the B-SCITE tree's score with that of random trees.
+3. Run the best tree through `TreeToStructure` → existing `CappseqModel.fit(mode="dependent")` on `cappseq_data.h5ad`.
