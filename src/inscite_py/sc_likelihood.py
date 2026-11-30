@@ -24,6 +24,7 @@ state; the states used for now are ``GENOTYPE_STATES``. Zero-depth entries have
 probability 1, so they contribute 0.
 """
 
+import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -38,6 +39,8 @@ from inscite_py.types import (
     _LAYER_VARIANT_ALLELES,
     SingleCellData,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "GENOTYPE_STATES",
@@ -184,16 +187,16 @@ class ReadCountLikelihood(SingleCellLikelihood):
 
     Args:
         sc_data: single-cell read counts (``total_alleles``/``variant_alleles``).
-        variant_names: the mutations, in the tree's order; all must be in
-            ``sc_data``.
+        variant_names: the mutations, in the tree's order. Variants missing
+            from ``sc_data`` are logged as a warning and contribute nothing (they
+            are scored as zero coverage).
         error_rate, concentration, dropout_rate, background_rate: site-model
             parameters (see the module docstring).
         attachment_prior: defaults to ``UniformAttachment()``.
 
     Raises:
-        ValueError: if a parameter is out of range, a variant is missing from the
-            data, or the counts are negative, non-integer, missing, or have more
-            supporting than total reads.
+        ValueError: if a parameter is out of range, or the counts are negative,
+            non-integer, missing, or have more supporting than total reads.
     """
 
     def __init__(
@@ -215,12 +218,26 @@ class ReadCountLikelihood(SingleCellLikelihood):
         self._cell_ids = list(sc_data.cell_ids)
 
         index = sc_data.variant_names.get_indexer(list(self.variant_names))
-        missing = [n for n, i in zip(self.variant_names, index, strict=True) if i < 0]
+        present = index >= 0
+        missing = [
+            n for n, found in zip(self.variant_names, present, strict=True) if not found
+        ]
         if missing:
-            raise ValueError(f"variant(s) missing from the single-cell data: {missing}")
+            logger.warning(
+                "%d variant(s) missing from the single-cell data; they contribute "
+                "nothing to the likelihood (scored as zero coverage): %s",
+                len(missing),
+                missing,
+            )
         layers = sc_data.data.layers
-        total = _counts(np.asarray(layers[_LAYER_TOTAL_ALLELES])[:, index], "total")
-        alt = _counts(np.asarray(layers[_LAYER_VARIANT_ALLELES])[:, index], "alt")
+        total = np.zeros((sc_data.n_cells, len(index)))
+        alt = np.zeros((sc_data.n_cells, len(index)))
+        total[:, present] = _counts(
+            np.asarray(layers[_LAYER_TOTAL_ALLELES])[:, index[present]], "total"
+        )
+        alt[:, present] = _counts(
+            np.asarray(layers[_LAYER_VARIANT_ALLELES])[:, index[present]], "alt"
+        )
         if (alt > total).any():
             raise ValueError(
                 "alt (supporting) reads exceed total reads for some entries."

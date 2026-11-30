@@ -278,9 +278,44 @@ def test_rejects_invalid_parameters(change, match):
         ReadCountLikelihood(_sc_data(), variant_names=NAMES, **{**PARAMS, **change})
 
 
-def test_rejects_variants_missing_from_the_data():
-    with pytest.raises(ValueError, match="chr9:1:A/C"):
-        _likelihood(names=(*NAMES[:4], "chr9:1:A/C"))
+def test_warns_about_variants_missing_from_the_data(caplog):
+    data = _sc_data(total=TOTAL[:, :4], alt=ALT[:, :4], names=NAMES[:4])
+
+    with caplog.at_level("WARNING", logger="inscite_py.sc_likelihood"):
+        _likelihood(data=data)
+
+    assert "chr1:500:C/A" in caplog.text
+
+
+def test_a_missing_variant_contributes_nothing():
+    """A variant absent from the data scores like zero coverage: the result
+    equals that of data where its column has no reads."""
+    missing = _sc_data(total=TOTAL[:, :4], alt=ALT[:, :4], names=NAMES[:4])
+    total, alt = TOTAL.copy(), ALT.copy()
+    total[:, 4] = alt[:, 4] = 0
+    zero_depth = _sc_data(total=total, alt=alt)
+
+    np.testing.assert_allclose(
+        _likelihood(data=missing).node_log_lik(_tree()),
+        _likelihood(data=zero_depth).node_log_lik(_tree()),
+    )
+
+
+def test_where_a_missing_variant_sits_in_the_tree_does_not_matter():
+    """Moving a mutation that is absent from the data between nodes leaves
+    every node's log-likelihood unchanged."""
+    names = (*NAMES[:4], "chr9:1:A/C")
+    likelihood = _likelihood(names=names)
+    on_root = Tree(
+        parent=[-1, 0, 0, 1], mutation_node=[1, 2, 3, 0, 0], variant_names=names
+    )
+    on_leaf = Tree(
+        parent=[-1, 0, 0, 1], mutation_node=[1, 2, 3, 0, 3], variant_names=names
+    )
+
+    np.testing.assert_allclose(
+        likelihood.node_log_lik(on_root), likelihood.node_log_lik(on_leaf)
+    )
 
 
 def test_rejects_more_supporting_reads_than_total_reads():
