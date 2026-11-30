@@ -152,10 +152,23 @@ class SingleCellLikelihood(ABC):
     """Likelihood of single-cell data given a tree, each cell's attachment
     marginalised."""
 
+    @property
+    @abstractmethod
+    def cell_ids(self) -> list[str]:
+        """The cells, in the order of all per-cell results."""
+
     @abstractmethod
     def cell_log_lik(self, tree: Tree) -> np.ndarray:
         """``(n_cells,)`` log-likelihood of each cell, attachment marginalised and
         the attachment prior included."""
+
+    @abstractmethod
+    def map_attachment(self, tree: Tree) -> np.ndarray:
+        """``(n_cells,)`` most probable node for each cell."""
+
+    def log_lik(self, tree: Tree) -> float:
+        """Total log-likelihood over cells."""
+        return float(self.cell_log_lik(tree).sum())
 
 
 class ReadCountLikelihood(SingleCellLikelihood):
@@ -199,7 +212,7 @@ class ReadCountLikelihood(SingleCellLikelihood):
         self.attachment_prior = (
             UniformAttachment() if attachment_prior is None else attachment_prior
         )
-        self.cell_ids = list(sc_data.cell_ids)
+        self._cell_ids = list(sc_data.cell_ids)
 
         index = sc_data.variant_names.get_indexer(list(self.variant_names))
         missing = [n for n, i in zip(self.variant_names, index, strict=True) if i < 0]
@@ -232,9 +245,14 @@ class ReadCountLikelihood(SingleCellLikelihood):
         )
 
     @property
+    def cell_ids(self) -> list[str]:
+        """The cells, in the order of all per-cell results."""
+        return self._cell_ids
+
+    @property
     def n_cells(self) -> int:
         """Number of cells."""
-        return len(self.cell_ids)
+        return len(self._cell_ids)
 
     def node_log_lik(self, tree: Tree) -> np.ndarray:
         """``(n_cells, n_nodes)``: log P(reads of a cell | attached to a node),
@@ -294,7 +312,9 @@ class ReadCountLikelihood(SingleCellLikelihood):
         under the attachment prior. Pass ``node_log_lik`` to reuse it."""
         return _row_logsumexp(self._joint(tree, node_log_lik))
 
-    def log_lik(self, tree: Tree, node_log_lik: np.ndarray | None = None) -> float:
+    def log_lik(  # type: ignore[override]
+        self, tree: Tree, node_log_lik: np.ndarray | None = None
+    ) -> float:
         """Total log-likelihood over cells."""
         return float(self.cell_log_lik(tree, node_log_lik).sum())
 
@@ -346,7 +366,16 @@ class BinaryGenotypeLikelihood(SingleCellLikelihood):
     def __init__(self) -> None:
         raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
 
+    @property
+    def cell_ids(self) -> list[str]:
+        """Not implemented."""
+        raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
+
     def cell_log_lik(self, tree: Tree) -> np.ndarray:
+        """Not implemented."""
+        raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
+
+    def map_attachment(self, tree: Tree) -> np.ndarray:
         """Not implemented."""
         raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
 
