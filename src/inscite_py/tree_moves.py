@@ -11,12 +11,57 @@ complete Hastings correction.
 """
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 import numpy as np
 
 from inscite_py.tree import Tree
 
-__all__ = ["TreeMove"]
+__all__ = ["Proposal", "TreeMove"]
+
+
+@dataclass(frozen=True)
+class Proposal:
+    """A proposed new tree together with its proposal probabilities.
+
+    A pure record: no checks or normalisation on construction, so creating one
+    costs nothing in long chains. Validation is the job of the move set's debug
+    mode.
+
+    Attributes:
+        tree: the proposed new tree.
+        log_q_forward: log-probability of the move's random choices leading from
+            the current tree to ``tree``.
+        log_q_reverse: log-probability of the reverse move's random choices
+            leading from ``tree`` back to the current tree.
+        changed_nodes: nodes of ``tree`` whose genotype changed, as a sorted,
+            unique 1-D int array. Used for incremental scoring only.
+        move_name: name of the move that produced the proposal. Set by the move
+            set; empty when a move is called directly.
+        log_sel_forward: log-probability that the move set chooses this move in
+            the current tree. Set by the move set; 0 when a move is called
+            directly.
+        log_sel_reverse: log-probability that the move set chooses the reverse
+            move in ``tree``. Set by the move set; 0 when a move is called
+            directly.
+    """
+
+    tree: Tree
+    log_q_forward: float
+    log_q_reverse: float
+    changed_nodes: np.ndarray
+    move_name: str = ""
+    log_sel_forward: float = 0.0
+    log_sel_reverse: float = 0.0
+
+    @property
+    def log_hastings(self) -> float:
+        """The complete log Hastings correction of the proposal mechanism:
+        ``(log_sel_reverse - log_sel_forward) + (log_q_reverse - log_q_forward)``.
+        """
+        return (self.log_sel_reverse - self.log_sel_forward) + (
+            self.log_q_reverse - self.log_q_forward
+        )
 
 
 class TreeMove(ABC):
@@ -39,6 +84,15 @@ class TreeMove(ABC):
       move itself is added by the move set.
     - A move that creates continuous parameters would also need a Jacobian term.
       No current move does, so none is implemented.
+
+    Performance: ``is_applicable`` runs for every move on every iteration, on
+    both the current and the proposed tree, and ``propose`` runs on every
+    iteration. Neither should build the *proposed* tree's whole-tree caches
+    (``dft_order``, ``node_ancestor_matrix``, ``genotype_alt``): on a fresh
+    ~230-node tree these cost ~125-450 µs, against ~6 µs for the proposal
+    itself. Prefer cheap counts, or quantities from the current tree's caches,
+    which already exist. For example, compute ``log_q_reverse`` from what the
+    edit leaves unchanged.
     """
 
     @property
@@ -60,13 +114,13 @@ class TreeMove(ABC):
         """Whether the move has at least one valid proposal in ``tree``."""
 
     @abstractmethod
-    def propose(self, tree: Tree, rng: np.random.Generator) -> object:
+    def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
         """Draw a random proposal from ``tree``.
 
         Only called when ``is_applicable(tree)`` is True.
 
         Returns:
-            A ``Proposal`` (bullet point 2 of Step 2 adds the class and narrows
-            this annotation): the new tree with its ``log_q`` terms and the nodes
-            whose genotype changed.
+            The new tree with this move's ``log_q`` terms and the nodes whose
+            genotype changed. The selection fields are left at their defaults;
+            the move set fills them in.
         """
