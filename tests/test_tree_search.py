@@ -144,6 +144,7 @@ def test_a_score_without_state_falls_back_to_full_evaluation():
 
     assert score.initial(tree) == (score(tree), None)
     assert score.updated(None, proposal) == (score(proposal.tree), None)
+    assert score.accept(None, "pending") == "pending"
 
 
 def test_single_cell_score_is_the_total_log_likelihood():
@@ -162,8 +163,9 @@ def test_single_cell_score_updates_incrementally_and_exactly():
 
     for _ in range(200):
         proposal = moves.propose(tree, rng)
-        value, state = score.updated(state, proposal)
+        value, pending = score.updated(state, proposal)
         assert value == pytest.approx(score(proposal.tree))
+        state = score.accept(state, pending)
         tree = proposal.tree
 
 

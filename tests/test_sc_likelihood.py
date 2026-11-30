@@ -554,3 +554,138 @@ def test_update_does_not_build_the_proposed_trees_whole_tree_caches():
         likelihood.update_node_log_lik(current, proposal)
         built = set(vars(proposal.tree))
         assert not built & {"dft_order", "node_ancestor_matrix", "genotype_alt"}, built
+
+
+# ---------------------------------------------------------------------------
+# Incremental state for the sampler
+#
+# `initial_state(tree)` holds everything needed to score the current tree;
+# `propose_state(state, proposal)` scores a proposal touching only its changed
+# nodes (no full copy, no full marginalisation) and leaves `state` unchanged;
+# `accept_state(state, pending)` makes the proposal current, in place. The
+# marginalisation is kept incrementally per cell and refreshed in full every
+# `refresh_every` accepted proposals, and for any cell whose running sum would
+# lose precision.
+# ---------------------------------------------------------------------------
+
+
+def _chain_of_states(likelihood, tree, n, seed, accept_every=1):
+    """Walk a chain, checking every proposal's and every accepted state's
+    log-likelihood against a full evaluation. Accept every `accept_every`-th
+    proposal; return the final state and tree."""
+    moves, rng = MoveSet.default(), np.random.default_rng(seed)
+    state = likelihood.initial_state(tree)
+    for i in range(n):
+        proposal = moves.propose(tree, rng)
+        pending = likelihood.propose_state(state, proposal)
+        assert pending.log_lik == pytest.approx(
+            likelihood.log_lik(proposal.tree), rel=0, abs=1e-7
+        )
+        if i % accept_every == 0:
+            state = likelihood.accept_state(state, pending)
+            tree = proposal.tree
+            assert state.log_lik == pytest.approx(
+                likelihood.log_lik(tree), rel=0, abs=1e-7
+            )
+    return state, tree
+
+
+def test_initial_state_has_the_full_log_likelihood():
+    likelihood, tree = _likelihood(), _tree()
+
+    state = likelihood.initial_state(tree)
+
+    assert state.log_lik == pytest.approx(likelihood.log_lik(tree), rel=0, abs=1e-9)
+
+
+@pytest.mark.parametrize("tree", _update_trees())
+@pytest.mark.parametrize("accept_every", [1, 3])
+def test_proposed_and_accepted_states_match_full_evaluations(tree, accept_every):
+    _chain_of_states(_likelihood(), tree, n=300, seed=5, accept_every=accept_every)
+
+
+def test_a_rejected_proposal_leaves_the_state_unchanged():
+    likelihood, tree = _likelihood(), _tree()
+    state = likelihood.initial_state(tree)
+    before = state.log_lik
+
+    for proposal in [
+        MoveSet.default().propose(tree, np.random.default_rng(i)) for i in range(20)
+    ]:
+        likelihood.propose_state(state, proposal)
+
+    assert state.log_lik == before
+    assert likelihood.propose_state(
+        state, MoveSet.default().propose(tree, np.random.default_rng(0))
+    ).log_lik == pytest.approx(
+        likelihood.log_lik(
+            MoveSet.default().propose(tree, np.random.default_rng(0)).tree
+        ),
+        rel=0,
+        abs=1e-7,
+    )
+
+
+def test_states_stay_exact_with_sharply_peaked_cells():
+    """Deep, noise-free coverage makes each cell's attachment extremely peaked
+    (score gaps of thousands of log units), which stresses the incremental
+    marginalisation: removing a cell's dominant node must not lose precision."""
+    tree = _tree()
+    genotype = _reference_genotype(tree)
+    true_nodes = [0, 1, 2, 3] * 3
+    cells = [f"cell{i}" for i in range(len(true_nodes))]
+    total = np.full((len(true_nodes), 5), 500)
+    data = _sc_data(total=total, alt=250 * genotype[true_nodes], cells=cells)
+
+    _chain_of_states(_likelihood(data=data), tree, n=400, seed=6)
+
+
+def test_states_do_not_drift_without_refreshing():
+    """With refreshing effectively off, 1000 accepted proposals still end at the
+    full evaluation of the final tree."""
+    likelihood = ReadCountLikelihood(
+        _sc_data(), variant_names=NAMES, **PARAMS, refresh_every=10**9
+    )
+    tree = _update_trees()[2]
+
+    state, tree = _chain_of_states(likelihood, tree, n=1000, seed=7)
+
+    assert state.log_lik == pytest.approx(likelihood.log_lik(tree), rel=0, abs=1e-7)
+
+
+def test_the_state_is_refreshed_every_refresh_every_accepted_proposals():
+    likelihood = ReadCountLikelihood(
+        _sc_data(), variant_names=NAMES, **PARAMS, refresh_every=5
+    )
+    tree = _tree()
+    moves, rng = MoveSet.default(), np.random.default_rng(8)
+    state = likelihood.initial_state(tree)
+
+    counts = []
+    for _ in range(12):
+        proposal = moves.propose(tree, rng)
+        state = likelihood.accept_state(
+            state, likelihood.propose_state(state, proposal)
+        )
+        tree = proposal.tree
+        counts.append(state.accepted_since_refresh)
+
+    assert counts == [1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2]
+
+
+def test_rejects_a_non_positive_refresh_interval():
+    with pytest.raises(ValueError, match="refresh_every"):
+        ReadCountLikelihood(_sc_data(), variant_names=NAMES, **PARAMS, refresh_every=0)
+
+
+class _TreeDependentPrior(AttachmentPrior):
+    """Test input: a prior that changes with the tree's shape (favours nodes
+    with many children), so the incremental shortcut can't be used."""
+
+    def log_probs(self, tree: Tree) -> np.ndarray:
+        weights = 1.0 + np.bincount(tree.parent[1:], minlength=tree.n_nodes)
+        return np.log(weights / weights.sum())
+
+
+def test_states_stay_exact_when_the_attachment_prior_changes_with_the_tree():
+    _chain_of_states(_likelihood(prior=_TreeDependentPrior()), _tree(), n=200, seed=9)

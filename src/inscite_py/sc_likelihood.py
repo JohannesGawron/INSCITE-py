@@ -28,6 +28,7 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.special import betaln, gammaln, logsumexp
@@ -193,6 +194,9 @@ class ReadCountLikelihood(SingleCellLikelihood):
         error_rate, concentration, dropout_rate, background_rate: site-model
             parameters (see the module docstring).
         attachment_prior: defaults to ``UniformAttachment()``.
+        refresh_every: the incremental state (``initial_state``) recomputes its
+            marginalisation in full after this many accepted proposals, to bound
+            rounding drift.
 
     Raises:
         ValueError: if a parameter is out of range, or the counts are negative,
@@ -209,8 +213,12 @@ class ReadCountLikelihood(SingleCellLikelihood):
         dropout_rate: float,
         background_rate: float,
         attachment_prior: AttachmentPrior | None = None,
+        refresh_every: int = 500,
     ) -> None:
         _check_params(error_rate, concentration, dropout_rate, background_rate)
+        if refresh_every < 1:
+            raise ValueError(f"refresh_every must be >= 1, got {refresh_every}.")
+        self.refresh_every = refresh_every
         self.variant_names = tuple(variant_names)
         self.attachment_prior = (
             UniformAttachment() if attachment_prior is None else attachment_prior
@@ -256,10 +264,12 @@ class ReadCountLikelihood(SingleCellLikelihood):
             for state in GENOTYPE_STATES
         }
         self._wild_type_sum = tables[_WILD_TYPE].sum(axis=1)
-        # Per cell x mutation: change from wild type to heterozygous.
+        # Per mutation x cell: change from wild type to heterozygous.
         self._delta_t = np.ascontiguousarray(
             (tables[_HETEROZYGOUS] - tables[_WILD_TYPE]).T
         )
+        # Mutations without reads in any cell change nothing; skip them.
+        self._informative = (total > 0).any(axis=0)
 
     @property
     def cell_ids(self) -> list[str]:
@@ -278,6 +288,158 @@ class ReadCountLikelihood(SingleCellLikelihood):
         Raises:
             ValueError: if ``tree`` is over other variants than this likelihood.
         """
+        return self._node_rows(tree).T
+
+    def update_node_log_lik(
+        self, node_log_lik: np.ndarray, proposal: Proposal
+    ) -> np.ndarray:
+        """``node_log_lik`` of ``proposal.tree``, from that of the current tree.
+
+        Only the columns of ``proposal.changed_nodes`` are recomputed (every other
+        node's genotype, hence its column, is unchanged), parents before
+        children, using only the proposed tree's parent links and mutation
+        placement. The input is not modified.
+        """
+        rows = node_log_lik.T.copy()
+        changed = proposal.changed_nodes
+        rows[changed] = self._changed_rows(rows, proposal)
+        return rows.T
+
+    def cell_log_lik(
+        self, tree: Tree, node_log_lik: np.ndarray | None = None
+    ) -> np.ndarray:
+        """``(n_cells,)`` log-likelihood of each cell, attachment marginalised
+        under the attachment prior. Pass ``node_log_lik`` to reuse it."""
+        return _logsumexp_over_nodes(self._joint_rows(tree, node_log_lik))
+
+    def log_lik(  # type: ignore[override]
+        self, tree: Tree, node_log_lik: np.ndarray | None = None
+    ) -> float:
+        """Total log-likelihood over cells."""
+        return float(self.cell_log_lik(tree, node_log_lik).sum())
+
+    def attachment_posterior(
+        self, tree: Tree, node_log_lik: np.ndarray | None = None
+    ) -> np.ndarray:
+        """``(n_cells, n_nodes)`` posterior probability of each attachment."""
+        joint = self._joint_rows(tree, node_log_lik)
+        return np.exp(joint - _logsumexp_over_nodes(joint)).T
+
+    def map_attachment(
+        self, tree: Tree, node_log_lik: np.ndarray | None = None
+    ) -> np.ndarray:
+        """``(n_cells,)`` most probable node for each cell."""
+        return self._joint_rows(tree, node_log_lik).argmax(axis=0)
+
+    # ------------------------------------------------------------------
+    # Incremental state for the sampler
+    # ------------------------------------------------------------------
+
+    def initial_state(self, tree: Tree) -> "ReadCountState":
+        """Everything needed to score ``tree`` and update it incrementally."""
+        rows = self._node_rows(tree)
+        state = ReadCountState(
+            rows=rows,
+            prior=np.asarray(self.attachment_prior.log_probs(tree), dtype=float),
+            shift=np.empty(self.n_cells),
+            weights=np.empty_like(rows),
+            sums=np.empty(self.n_cells),
+            log_lik=0.0,
+            accepted_since_refresh=0,
+        )
+        state.refresh()
+        return state
+
+    def propose_state(
+        self, state: "ReadCountState", proposal: Proposal
+    ) -> "PendingState":
+        """Score ``proposal.tree`` from ``state``, touching only the changed nodes.
+
+        ``state`` is not modified. Each cell's marginalisation is updated by
+        replacing the changed nodes' terms in its running sum; a cell whose sum
+        would lose precision (its dominant terms removed, or a new term far
+        above its shift) is recomputed in full. If the attachment prior changes
+        on unchanged nodes, the whole state is recomputed.
+        """
+        tree = proposal.tree
+        changed = proposal.changed_nodes
+        prior = np.asarray(self.attachment_prior.log_probs(tree), dtype=float)
+        if len(prior) != len(state.prior) or not np.array_equal(
+            np.delete(prior, changed), np.delete(state.prior, changed)
+        ):
+            full = self.initial_state(tree)
+            return PendingState(changed=changed, full=full, log_lik=full.log_lik)
+
+        new_rows = self._changed_rows(state.rows, proposal)
+        joint = new_rows + prior[changed, None]
+        exponent = joint - state.shift
+        removed = state.weights[changed].sum(axis=0)
+        new_weights = np.exp(np.minimum(exponent, _MAX_EXPONENT))
+        sums = state.sums - removed + new_weights.sum(axis=0)
+        unsafe = (
+            (exponent.max(axis=0) > _MAX_EXPONENT)
+            | (sums <= state.sums * _CANCELLATION)
+            | ~np.isfinite(sums)
+        )
+        shift = state.shift
+        if unsafe.any():
+            cells = np.flatnonzero(unsafe)
+            all_joint = state.rows[:, cells] + state.prior[:, None]
+            all_joint[changed] = joint[:, cells]
+            shift = shift.copy()
+            shift[cells] = all_joint.max(axis=0)
+            sums[cells] = np.exp(all_joint - shift[cells]).sum(axis=0)
+            new_weights[:, cells] = np.exp(joint[:, cells] - shift[cells])
+        log_lik = float((shift + np.log(sums)).sum())
+        return PendingState(
+            changed=changed,
+            rows=new_rows,
+            prior=prior,
+            weights=new_weights,
+            sums=sums,
+            shift=shift,
+            recentred=np.flatnonzero(unsafe),
+            log_lik=log_lik,
+        )
+
+    def accept_state(
+        self, state: "ReadCountState", pending: "PendingState"
+    ) -> "ReadCountState":
+        """Make ``pending`` the current state, updating ``state`` in place
+        (returns it, or the fully recomputed state). Recomputes the
+        marginalisation in full every ``refresh_every`` accepted proposals."""
+        if pending.full is not None:
+            return pending.full
+        assert pending.rows is not None and pending.prior is not None
+        assert pending.weights is not None and pending.sums is not None
+        assert pending.shift is not None
+        changed = pending.changed
+        state.rows[changed] = pending.rows
+        state.prior = pending.prior
+        cells = pending.recentred
+        if len(cells):
+            # Re-centred cells: every node's term needs the new shift.
+            joint = state.rows[:, cells] + state.prior[:, None]
+            state.weights[:, cells] = np.exp(joint - pending.shift[cells])
+        state.weights[changed] = pending.weights
+        state.shift = pending.shift
+        state.sums = pending.sums
+        state.log_lik = pending.log_lik
+        state.accepted_since_refresh += 1
+        if state.accepted_since_refresh >= self.refresh_every:
+            state.refresh()
+        return state
+
+    # ------------------------------------------------------------------
+    # Internals (node-major: rows are nodes, columns are cells)
+    # ------------------------------------------------------------------
+
+    def _node_rows(self, tree: Tree) -> np.ndarray:
+        """``(n_nodes, n_cells)`` node log-likelihoods, built down the tree.
+
+        Raises:
+            ValueError: if ``tree`` is over other variants than this likelihood.
+        """
         if tree.variant_names != self.variant_names:
             raise ValueError(
                 "tree.variant_names differ from the likelihood's variant_names."
@@ -291,68 +453,43 @@ class ReadCountLikelihood(SingleCellLikelihood):
         rows[order[0]] = self._wild_type_sum + acquired[order[0]]
         for node in order[1:]:
             rows[node] = rows[parent[node]] + acquired[node]
-        return rows.T
+        return rows
 
-    def update_node_log_lik(
-        self, node_log_lik: np.ndarray, proposal: Proposal
-    ) -> np.ndarray:
-        """``node_log_lik`` of ``proposal.tree``, from that of the current tree.
-
-        Only the columns of ``proposal.changed_nodes`` are recomputed (every other
-        node's genotype, hence its column, is unchanged), parents before
-        children, using only the proposed tree's parent links and mutation
-        placement. The input is not modified.
-        """
+    def _changed_rows(self, rows: np.ndarray, proposal: Proposal) -> np.ndarray:
+        """``(len(changed), n_cells)`` new rows of the proposal's changed nodes,
+        parents before children, from the current ``rows`` (unchanged nodes'
+        rows are still valid) and the proposed tree's parent links and
+        mutation placement only."""
         tree = proposal.tree
         changed = proposal.changed_nodes
-        rows = node_log_lik.T.copy()
-        if len(changed) == 0:
-            return rows.T
         acquired = self._acquired_sums(tree.mutation_node, changed, tree.n_nodes)
+        result = np.empty((len(changed), self.n_cells))
         parent = tree.parent.tolist()
-        pending = {int(node): i for i, node in enumerate(changed)}
-        for start in list(pending):
+        position = {int(node): i for i, node in enumerate(changed)}
+        done: set[int] = set()
+        for start in position:
             path = []
             node = start
-            while node in pending:
+            while node in position and node not in done:
                 path.append(node)
                 node = parent[node]
             for node in reversed(path):
-                base = self._wild_type_sum if node == 0 else rows[parent[node]]
-                rows[node] = base + acquired[pending.pop(node)]
-        return rows.T
+                up = parent[node]
+                if node == 0:
+                    base = self._wild_type_sum
+                elif up in position:
+                    base = result[position[up]]
+                else:
+                    base = rows[up]
+                result[position[node]] = base + acquired[position[node]]
+                done.add(node)
+        return result
 
-    def cell_log_lik(
-        self, tree: Tree, node_log_lik: np.ndarray | None = None
-    ) -> np.ndarray:
-        """``(n_cells,)`` log-likelihood of each cell, attachment marginalised
-        under the attachment prior. Pass ``node_log_lik`` to reuse it."""
-        return _row_logsumexp(self._joint(tree, node_log_lik))
-
-    def log_lik(  # type: ignore[override]
-        self, tree: Tree, node_log_lik: np.ndarray | None = None
-    ) -> float:
-        """Total log-likelihood over cells."""
-        return float(self.cell_log_lik(tree, node_log_lik).sum())
-
-    def attachment_posterior(
-        self, tree: Tree, node_log_lik: np.ndarray | None = None
-    ) -> np.ndarray:
-        """``(n_cells, n_nodes)`` posterior probability of each attachment."""
-        joint = self._joint(tree, node_log_lik)
-        return np.exp(joint - _row_logsumexp(joint)[:, None])
-
-    def map_attachment(
-        self, tree: Tree, node_log_lik: np.ndarray | None = None
-    ) -> np.ndarray:
-        """``(n_cells,)`` most probable node for each cell."""
-        return self._joint(tree, node_log_lik).argmax(axis=1)
-
-    def _joint(self, tree: Tree, node_log_lik: np.ndarray | None) -> np.ndarray:
-        """``node_log_lik`` plus the attachment prior."""
-        if node_log_lik is None:
-            node_log_lik = self.node_log_lik(tree)
-        return node_log_lik + self.attachment_prior.log_probs(tree)
+    def _joint_rows(self, tree: Tree, node_log_lik: np.ndarray | None) -> np.ndarray:
+        """``(n_nodes, n_cells)``: node log-likelihoods plus the attachment
+        prior."""
+        rows = self._node_rows(tree) if node_log_lik is None else node_log_lik.T
+        return rows + np.asarray(self.attachment_prior.log_probs(tree))[:, None]
 
     def _acquired_sums(
         self, mutation_node: np.ndarray, nodes: np.ndarray, n_nodes: int
@@ -361,7 +498,8 @@ class ReadCountLikelihood(SingleCellLikelihood):
         from wild type to heterozygous over the mutations acquired at it."""
         row_of_node = np.full(n_nodes, -1)
         row_of_node[nodes] = np.arange(len(nodes))
-        rows = np.where(mutation_node >= 0, row_of_node[mutation_node], -1)
+        usable = (mutation_node >= 0) & self._informative
+        rows = np.where(usable, row_of_node[mutation_node], -1)
         mutations = np.flatnonzero(rows >= 0)
         result = np.zeros((len(nodes), self.n_cells))
         if len(mutations) == 0:
@@ -411,11 +549,63 @@ def _counts(values: np.ndarray, name: str) -> np.ndarray:
     return values
 
 
-def _row_logsumexp(values: np.ndarray) -> np.ndarray:
-    """``log(sum(exp(values), axis=1))``, stably (shift by the row maximum).
+def _logsumexp_over_nodes(values: np.ndarray) -> np.ndarray:
+    """``log(sum(exp(values), axis=0))`` for a node-major ``(n_nodes, n_cells)``
+    array, stably (shift by each cell's maximum)."""
+    shift = values.max(axis=0)
+    return shift + np.log(np.exp(values - shift).sum(axis=0))
 
-    Written out directly: about 3x faster than ``scipy.special.logsumexp`` on a
-    ~250 x 230 matrix, which matters because it runs every MCMC iteration.
+
+# Incremental marginalisation: a new term exp(x - shift) is capped here; a cell
+# exceeding it is re-centred. A running sum falling below this fraction of its
+# previous value has lost too much to cancellation and is recomputed.
+_MAX_EXPONENT = 50.0
+_CANCELLATION = 1e-6
+
+
+@dataclass
+class ReadCountState:
+    """Current tree's scores for incremental updates (owned by the sampler).
+
+    Attributes:
+        rows: ``(n_nodes, n_cells)`` node log-likelihoods.
+        prior: ``(n_nodes,)`` attachment log-prior.
+        shift: ``(n_cells,)`` per-cell shift of the running sums.
+        weights: ``(n_nodes, n_cells)`` ``exp(rows + prior - shift)``.
+        sums: ``(n_cells,)`` running sums of ``weights`` over nodes.
+        log_lik: total log-likelihood, ``sum(shift + log(sums))``.
+        accepted_since_refresh: accepted proposals since the last full refresh.
     """
-    shift = values.max(axis=1)
-    return shift + np.log(np.exp(values - shift[:, None]).sum(axis=1))
+
+    rows: np.ndarray
+    prior: np.ndarray
+    shift: np.ndarray
+    weights: np.ndarray
+    sums: np.ndarray
+    log_lik: float
+    accepted_since_refresh: int
+
+    def refresh(self) -> None:
+        """Recompute the marginalisation in full (re-centres every cell)."""
+        joint = self.rows + self.prior[:, None]
+        self.shift = joint.max(axis=0)
+        self.weights = np.exp(joint - self.shift)
+        self.sums = self.weights.sum(axis=0)
+        self.log_lik = float((self.shift + np.log(self.sums)).sum())
+        self.accepted_since_refresh = 0
+
+
+@dataclass
+class PendingState:
+    """A proposal's scores relative to a ``ReadCountState`` (only the changed
+    nodes' rows), or a fully recomputed state (``full``)."""
+
+    changed: np.ndarray
+    log_lik: float
+    rows: np.ndarray | None = None
+    prior: np.ndarray | None = None
+    weights: np.ndarray | None = None
+    sums: np.ndarray | None = None
+    shift: np.ndarray | None = None
+    recentred: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.int64))
+    full: ReadCountState | None = None

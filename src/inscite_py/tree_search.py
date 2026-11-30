@@ -72,22 +72,29 @@ class TreeScore(ABC):
         return self(tree), None
 
     def updated(self, state: Any, proposal: Proposal) -> tuple[float, Any]:
-        """``(score, state)`` of ``proposal.tree``, given the current state."""
+        """``(score, pending)`` of ``proposal.tree``, given the current state.
+        ``state`` must not be modified (the proposal may be rejected)."""
         return self(proposal.tree), None
+
+    def accept(self, state: Any, pending: Any) -> Any:
+        """The new current state once a proposal is accepted (may update
+        ``state`` in place). By default, ``pending`` itself."""
+        return pending
 
 
 class SingleCellTreeScore(TreeScore):
     """Total single-cell log-likelihood of a tree.
 
-    If the likelihood supports incremental updates (``node_log_lik`` and
-    ``update_node_log_lik``, as ``ReadCountLikelihood`` does), the state is the
-    per-node log-likelihood matrix and only changed nodes are recomputed.
+    If the likelihood supports incremental updates (``initial_state``,
+    ``propose_state`` and ``accept_state``, as ``ReadCountLikelihood`` does),
+    each iteration only touches the proposal's changed nodes.
     """
 
     def __init__(self, likelihood: SingleCellLikelihood) -> None:
         self.likelihood = likelihood
-        self._incremental = hasattr(likelihood, "node_log_lik") and hasattr(
-            likelihood, "update_node_log_lik"
+        self._incremental = all(
+            hasattr(likelihood, name)
+            for name in ("initial_state", "propose_state", "accept_state")
         )
 
     def __call__(self, tree: Tree) -> float:
@@ -98,16 +105,21 @@ class SingleCellTreeScore(TreeScore):
         """Score and per-node log-likelihoods (if incremental)."""
         if not self._incremental:
             return self(tree), None
-        node_log_lik = self.likelihood.node_log_lik(tree)  # type: ignore[attr-defined]
-        return self.likelihood.log_lik(tree, node_log_lik), node_log_lik  # type: ignore[call-arg]
+        state = self.likelihood.initial_state(tree)  # type: ignore[attr-defined]
+        return state.log_lik, state
 
     def updated(self, state: Any, proposal: Proposal) -> tuple[float, Any]:
         """Score of the proposed tree, updating only the changed nodes."""
         if not self._incremental:
             return self(proposal.tree), None
-        node_log_lik = self.likelihood.update_node_log_lik(state, proposal)  # type: ignore[attr-defined]
-        score = self.likelihood.log_lik(proposal.tree, node_log_lik)  # type: ignore[call-arg]
-        return score, node_log_lik
+        pending = self.likelihood.propose_state(state, proposal)  # type: ignore[attr-defined]
+        return pending.log_lik, pending
+
+    def accept(self, state: Any, pending: Any) -> Any:
+        """Make the accepted proposal's scores current."""
+        if not self._incremental:
+            return pending
+        return self.likelihood.accept_state(state, pending)  # type: ignore[attr-defined]
 
 
 class CappseqTreeScore(TreeScore):
@@ -158,6 +170,15 @@ class CombinedScore(TreeScore):
             for term, term_state in zip(self.terms, state, strict=True)
         ]
         return self._combine(results)
+
+    def accept(self, state: Any, pending: Any) -> Any:
+        """Each term accepts its own pending state."""
+        return tuple(
+            term.accept(term_state, term_pending)
+            for term, term_state, term_pending in zip(
+                self.terms, state, pending, strict=True
+            )
+        )
 
     def _combine(self, results: list[tuple[float, Any]]) -> tuple[float, Any]:
         score = sum(
@@ -291,12 +312,8 @@ class MutationTreeMCMC:
                     log_hastings=proposal.log_hastings,
                 )
                 if log_alpha >= 0 or math.log(rng.random()) < log_alpha:
-                    tree, score, state, log_prior = (
-                        proposal.tree,
-                        new_score,
-                        new_state,
-                        new_log_prior,
-                    )
+                    tree, score, log_prior = proposal.tree, new_score, new_log_prior
+                    state = self.score.accept(state, new_state)
                     accepted[proposal.move_name] += 1
                     if score + log_prior > best:
                         best_tree, best = tree, score + log_prior
