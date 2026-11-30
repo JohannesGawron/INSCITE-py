@@ -10,14 +10,17 @@ choosing the move is added by the move set, so the sampler only ever sees the
 complete Hastings correction.
 """
 
+import math
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from inscite_py.tree import Tree
 
-__all__ = ["Proposal", "TreeMove"]
+__all__ = ["MoveSet", "Proposal", "TreeMove"]
+
+_LOG_TERMS = ("log_q_forward", "log_q_reverse", "log_sel_forward", "log_sel_reverse")
 
 
 @dataclass(frozen=True)
@@ -124,3 +127,176 @@ class TreeMove(ABC):
             genotype changed. The selection fields are left at their defaults;
             the move set fills them in.
         """
+
+
+@dataclass(frozen=True)
+class MoveSet:
+    """Weighted moves: the single entry point for proposals and their complete
+    Hastings correction.
+
+    Each iteration, ``propose`` picks one of the moves applicable in the current
+    tree, with probability proportional to its weight, lets it propose, and adds
+    the selection probabilities of both directions to the proposal.
+
+    Attributes:
+        moves: the moves; names must be unique, and every move's reverse must be
+            in the set.
+        weights: positive, finite selection weights aligned with ``moves``.
+        debug: if True, ``propose`` checks every proposal and raises
+            ``ValueError`` on a non-finite log term, malformed ``changed_nodes``,
+            an invalid proposed tree, or a no-op. If False (default), nothing is
+            checked, so long chains pay nothing for it.
+    """
+
+    moves: tuple[TreeMove, ...]
+    weights: tuple[float, ...]
+    debug: bool = False
+    _index: dict[str, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Normalise to tuples and check the set once, on construction.
+
+        Raises:
+            TypeError: if an element of ``moves`` isn't a ``TreeMove``.
+            ValueError: if the set is empty, the weights don't match the moves or
+                aren't positive and finite, names aren't unique, or a move's
+                reverse is missing.
+        """
+        moves = tuple(self.moves)
+        weights = tuple(float(w) for w in self.weights)
+        object.__setattr__(self, "moves", moves)
+        object.__setattr__(self, "weights", weights)
+
+        if not moves:
+            raise ValueError("A MoveSet needs at least one move.")
+        for move in moves:
+            if not isinstance(move, TreeMove):
+                raise TypeError(f"{move!r} is not a TreeMove.")
+        if len(weights) != len(moves):
+            raise ValueError(f"Got {len(weights)} weights for {len(moves)} moves.")
+        for move, weight in zip(moves, weights, strict=True):
+            if not (math.isfinite(weight) and weight > 0):
+                raise ValueError(
+                    f"The weight of move {move.name!r} must be positive and "
+                    f"finite, got {weight}."
+                )
+        names = [move.name for move in moves]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Move names must be unique, got {names}.")
+        for move in moves:
+            if move.reverse_name not in names:
+                raise ValueError(
+                    f"The reverse of move {move.name!r}, {move.reverse_name!r}, "
+                    "is not in the set; its proposals could never be undone."
+                )
+        object.__setattr__(self, "_index", {n: i for i, n in enumerate(names)})
+
+    def log_selection_prob(self, move_name: str, tree: Tree) -> float:
+        """Log-probability of choosing ``move_name`` in ``tree``.
+
+        The move's weight over the total weight of the moves applicable in
+        ``tree``; ``-inf`` if the move doesn't apply.
+
+        Raises:
+            ValueError: if no move in the set is called ``move_name``.
+        """
+        index = self._index.get(move_name)
+        if index is None:
+            raise ValueError(f"unknown move {move_name!r}.")
+        return self._log_selection_prob(index, self._applicable_weights(tree))
+
+    def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
+        """Pick an applicable move, let it propose, and complete the proposal.
+
+        Returns:
+            The move's proposal with ``move_name``, ``log_sel_forward`` (this
+            move in ``tree``) and ``log_sel_reverse`` (the reverse move in the
+            proposed tree) filled in.
+
+        Raises:
+            ValueError: if no move applies in ``tree``, or, in debug mode, if the
+                proposal fails a check.
+        """
+        weights = self._applicable_weights(tree)
+        total = weights.sum()
+        if total == 0:
+            raise ValueError("No move in the set is applicable to this tree.")
+        index = int(np.searchsorted(np.cumsum(weights), rng.random() * total, "right"))
+        move = self.moves[index]
+        proposal = move.propose(tree, rng)
+
+        reverse = self._index[move.reverse_name]
+        completed = Proposal(
+            tree=proposal.tree,
+            log_q_forward=proposal.log_q_forward,
+            log_q_reverse=proposal.log_q_reverse,
+            changed_nodes=proposal.changed_nodes,
+            move_name=move.name,
+            log_sel_forward=self._log_selection_prob(index, weights),
+            log_sel_reverse=self._log_selection_prob(
+                reverse, self._applicable_weights(proposal.tree)
+            ),
+        )
+        if self.debug:
+            _check_proposal(tree, completed)
+        return completed
+
+    def _applicable_weights(self, tree: Tree) -> np.ndarray:
+        """Each move's weight, or 0 where it doesn't apply in ``tree``."""
+        return np.array(
+            [
+                weight if move.is_applicable(tree) else 0.0
+                for move, weight in zip(self.moves, self.weights, strict=True)
+            ]
+        )
+
+    @staticmethod
+    def _log_selection_prob(index: int, weights: np.ndarray) -> float:
+        """``log(weights[index] / weights.sum())``, or ``-inf`` if it is 0."""
+        if weights[index] == 0:
+            return -math.inf
+        return math.log(weights[index] / weights.sum())
+
+
+def _check_proposal(old: Tree, proposal: Proposal) -> None:
+    """Debug-mode checks of a completed proposal.
+
+    Raises:
+        ValueError: on a non-finite log term, malformed ``changed_nodes``, an
+            invalid proposed tree, or a no-op.
+    """
+    name = proposal.move_name
+    for term in _LOG_TERMS:
+        value = getattr(proposal, term)
+        if not math.isfinite(value):
+            raise ValueError(f"Move {name!r}: {term} is not finite ({value}).")
+
+    nodes = proposal.changed_nodes
+    if not isinstance(nodes, np.ndarray) or nodes.ndim != 1:
+        raise ValueError(f"Move {name!r}: changed_nodes must be a 1-D array.")
+    if not np.issubdtype(nodes.dtype, np.integer):
+        raise ValueError(
+            f"Move {name!r}: changed_nodes must be integers, got {nodes.dtype}."
+        )
+    if (np.diff(nodes) <= 0).any():
+        raise ValueError(
+            f"Move {name!r}: changed_nodes must be sorted and unique, got "
+            f"{nodes.tolist()}."
+        )
+    if nodes.size and (nodes[0] < 0 or nodes[-1] >= proposal.tree.n_nodes):
+        raise ValueError(
+            f"Move {name!r}: changed_nodes {nodes.tolist()} are not all nodes of "
+            f"the proposed tree (0 to {proposal.tree.n_nodes - 1})."
+        )
+
+    try:
+        Tree(
+            parent=proposal.tree.parent,
+            mutation_node=proposal.tree.mutation_node,
+            variant_names=proposal.tree.variant_names,
+        )
+    except ValueError as error:
+        raise ValueError(f"Move {name!r} proposed an invalid tree: {error}") from error
+
+    if proposal.tree.as_key() == old.as_key():
+        raise ValueError(f"Move {name!r} proposed a no-op: the tree is unchanged.")
