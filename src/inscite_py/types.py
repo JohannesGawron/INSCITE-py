@@ -26,6 +26,7 @@ A draft variant-reconciliation helper remains commented out below for future reu
 in a ``SingleCellData`` integration path that isn't wired up yet.
 """
 
+import copy
 import logging
 import re
 from collections.abc import Mapping, Sequence
@@ -486,8 +487,8 @@ class VariantData:
             X=None,
             var=pd.DataFrame(index=total_alleles.columns),
             # .to_numpy().copy() (not just .to_numpy()): pandas may return a read-only,
-            # non-owning view into its internal block manager, which would silently make
-            # in-place mutation (e.g. ClonalStructure.update_allele_counts) fail later.
+            # non-owning view into its internal block manager, which would make any
+            # later in-place edit of the layers fail.
             layers={
                 _LAYER_TOTAL_ALLELES: total_alleles.to_numpy().copy(),
                 _LAYER_VARIANT_ALLELES: variant_alleles.to_numpy().copy(),
@@ -815,12 +816,29 @@ class ClonalStructure(VariantData):
         return self.data.n_obs
 
     def _verify_subclass_specific(self) -> None:
-        """Validate `_OBS_RELATIVE_PROPORTION_COL`: every value must be non-negative;
-        if the values don't sum to 1, warn and renormalize them in place.
+        """Validate the allele counts and `_OBS_RELATIVE_PROPORTION_COL`: no clone may
+        carry more variant than total allele copies at a variant (equal is fine, e.g.
+        homozygous mutated); every proportion must be non-negative; if the
+        proportions don't sum to 1, warn and renormalize them in place.
 
         Raises:
-            ValueError: if any value is negative.
+            ValueError: if a variant allele count exceeds its total allele count, or
+                any proportion is negative.
         """
+        variant_alleles = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
+        total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
+        exceeding = variant_alleles > total_alleles
+        if exceeding.any():
+            clone_idx, variant_idx = np.nonzero(exceeding)
+            examples = [
+                (self.data.obs_names[c], self.data.var_names[v])
+                for c, v in zip(clone_idx[:5], variant_idx[:5])
+            ]
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' must not exceed '{_LAYER_TOTAL_ALLELES}'; "
+                f"(clone, variant) pairs where it does: {examples}"
+            )
+
         relative_proportions = self.data.obs[_OBS_RELATIVE_PROPORTION_COL]
         if (relative_proportions < 0).any():
             raise ValueError(
@@ -1000,7 +1018,7 @@ class ClonalStructure(VariantData):
             summed_total_alleles.select(variant_names)
         )
         variant_alleles_df = with_clone_obs_columns(
-            pl.DataFrame(variant_alleles_arr, schema=variant_names)
+            pl.DataFrame(variant_alleles_arr, schema=variant_names, orient="row")
         )
 
         return cls.from_matrices(
@@ -1009,47 +1027,103 @@ class ClonalStructure(VariantData):
             reference_genome=reference_genome,
         )
 
-    def update_allele_counts(
+    def with_genotypes(
         self,
         *,
-        clone: str,
-        total_alleles: np.ndarray | None = None,
-        variant_alleles: np.ndarray | None = None,
-    ) -> None:
-        """Not implemented yet — stub for the intended design below.
+        clone_ids: Sequence[str],
+        variant_alleles: np.ndarray,
+        total_alleles: np.ndarray,
+        relative_proportions: Sequence[float] | np.ndarray,
+    ) -> "ClonalStructure":
+        """A new `ClonalStructure` over this one's variants, with new clones.
 
-        Once built, this should mutate one clone's row of `_LAYER_TOTAL_ALLELES`/
-        `_LAYER_VARIANT_ALLELES` in place, for a hot loop (e.g. an MH clonal-structure
-        proposal) that must not pay `__post_init__`'s full cost every iteration.
+        `self` serves as a template: the result keeps a copy of its `var` (variant
+        annotation, including any extra columns) and `uns`, and replaces the clones,
+        their allele counts and proportions. The clone count may differ from the
+        template's. Meant for building many structures over the same variants
+        cheaply, e.g. one per tree in a tree search (`tree_structure.TreeToStructure`).
 
-        Intended to deliberately NOT call `__post_init__`/`_expand_variant_annotation`/
-        `_verify_ann_data_integrity`: those validate variant *identity* (var_names
-        format, layer/uns presence), which a proposal never changes — only allele
-        counts do. Only the touched row would be re-validated and re-scored (`X`
-        recomputed for that row only), so cost would be O(n_variants) per call, never
-        O(n_clones * n_variants).
-
-        Intended to be the only sanctioned way to mutate a `ClonalStructure`'s layers —
-        proposal code should call this rather than writing to `self.data.layers[...]`
-        directly, once implemented, so a non-negativity check can't be silently bypassed.
-
-        TODO: if proposals touch only a handful of variants per move rather than a whole
-        clone's row, narrow `total_alleles`/`variant_alleles` to take explicit variant indices instead of a full row,
-        to shrink the O(n_variants) cost further.
+        Skips `__post_init__`'s variant-identity work (parsing and expanding
+        `var_names`, checking the layers/`uns` entries exist), which the template
+        already passed and which can't change here. Still computes `X` and runs the
+        same allele-count and proportion checks as `from_matrices` (including the
+        renormalization warning), plus shape, uniqueness and non-negativity checks of
+        the inputs. The result equals `from_matrices` on the same values. The input
+        arrays are copied, and the template is left unchanged.
 
         Args:
-            clone: A clone ID present in `self.data.obs_names`.
-            total_alleles: New `_LAYER_TOTAL_ALLELES` row for `clone`, shape (n_variants,).
-                `None` leaves the current values untouched.
-            variant_alleles: New `_LAYER_VARIANT_ALLELES` row for `clone`, shape (n_variants,).
-                `None` leaves the current values untouched.
+            clone_ids: One unique ID per clone; becomes `obs_names` and
+                `_OBS_CLONE_ID_COL`.
+            variant_alleles: Variant allele copies, shape (n_clones, n_variants), in
+                the template's variant order.
+            total_alleles: Total allele copies, same shape as `variant_alleles`.
+            relative_proportions: One proportion per clone.
+
+        Returns:
+            A new `ClonalStructure`.
 
         Raises:
-            NotImplementedError: always, for now.
+            ValueError: on shape mismatches, duplicate clone IDs, negative allele counts
+                or proportions, or variant allele counts exceeding total allele counts.
         """
-        raise NotImplementedError(
-            "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
+        variant_alleles = np.array(variant_alleles, copy=True)
+        total_alleles = np.array(total_alleles, copy=True)
+        clone_ids = list(clone_ids)
+        relative_proportions = np.array(relative_proportions, dtype=float, copy=True)
+
+        n_variants = self.data.n_vars
+        if variant_alleles.ndim != 2 or variant_alleles.shape[1] != n_variants:
+            raise ValueError(
+                f"variant_alleles must have shape (n_clones, {n_variants}), "
+                f"got {variant_alleles.shape}."
+            )
+        n_clones = variant_alleles.shape[0]
+        if total_alleles.shape != variant_alleles.shape:
+            raise ValueError(
+                f"total_alleles must have the same shape as variant_alleles "
+                f"{variant_alleles.shape}, got {total_alleles.shape}."
+            )
+        if len(clone_ids) != n_clones:
+            raise ValueError(
+                f"clone_ids must have one entry per clone ({n_clones}), "
+                f"got {len(clone_ids)}."
+            )
+        if relative_proportions.shape != (n_clones,):
+            raise ValueError(
+                f"relative_proportions must have one entry per clone ({n_clones}), "
+                f"got shape {relative_proportions.shape}."
+            )
+        if len(set(clone_ids)) != n_clones:
+            raise ValueError(f"clone_ids must be unique, got {clone_ids}.")
+        if (variant_alleles < 0).any() or (total_alleles < 0).any():
+            raise ValueError("variant_alleles and total_alleles must be non-negative.")
+
+        clone_id_values = pd.Series(clone_ids).to_numpy()
+        obs = pd.DataFrame(
+            {
+                _OBS_CLONE_ID_COL: clone_id_values,
+                _OBS_RELATIVE_PROPORTION_COL: relative_proportions,
+            },
+            index=clone_id_values,
         )
+        annotated_data = ad.AnnData(
+            X=None,
+            obs=obs,
+            var=self.data.var.copy(),
+            layers={
+                _LAYER_TOTAL_ALLELES: total_alleles,
+                _LAYER_VARIANT_ALLELES: variant_alleles,
+            },
+            uns=copy.deepcopy(dict(self.data.uns)),
+        )
+
+        # Bypass __post_init__ (frozen dataclass: set the field directly), then run
+        # only the parts that depend on the new values.
+        result = object.__new__(ClonalStructure)
+        object.__setattr__(result, "data", annotated_data)
+        result._compute_vafs()
+        result._verify_subclass_specific()
+        return result
 
 
 # NOTE: intentionally commented out for now; kept as draft code for later reuse.

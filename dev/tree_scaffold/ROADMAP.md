@@ -31,8 +31,8 @@ User decisions:
 - Then a real-data check script, then one local commit, then stop for review.
 - Branch: a local feature branch `tree-scaffold`, created from `main` *after* Step 0, in the repo on the Euler mount. Commit locally only; never push without asking.
 
-## Status (2026-11-30)
-Branch `tree-scaffold`, 15 local commits on top of `main`, none pushed.
+## Status (2026-12-15)
+Branch `tree-scaffold`, 18 local commits on top of `main`, none pushed.
 
 | Step | State | Commits |
 |---|---|---|
@@ -43,8 +43,8 @@ Branch `tree-scaffold`, 15 local commits on top of `main`, none pushed.
 | 3. Single-cell likelihood | done, plus missing-variant warning and incremental state | `fbbcbfd`, `dac0522`, `61c89ee` |
 | `SingleCellModel` (from Step 6) | done | `e462be0` |
 | 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
-| **Walkthrough** of likelihood, wiring, sampler | **next** (user's to-do) | |
-| 4. Tree → `ClonalStructure` | open | |
+| Walkthrough of likelihood, wiring, sampler | done (2026-12-15); fixes from it: no `log(0)` in the acceptance test, uncertain cells left unassigned (`min_posterior`, default 0.2) | `bbd398f`, `1fef325` |
+| **4. Tree → `ClonalStructure`** | **in progress** (started 2026-12-15) | |
 | Rest of 6 (exports, docstrings, joint single-cell + CAPP-seq scoring) | open | |
 | 7. Test and merge `workflow-updates` (user) | open | |
 | Mutation-exclusion decision (keep or drop `-1`) | open (scheduled 2026-12-15) | |
@@ -366,6 +366,7 @@ A new move flips a mutation's direction: at its node it goes (1,1) → (2,0) ins
 - **Mutation exclusion (`mutation_node = -1`).** It is supported in the representation and the likelihood (scored as background), but no add/remove-mutation move is written yet. COMPASS has this move commented out. Decide before writing dimension-changing moves (scheduled as the decision point before Step 8); if not needed, drop `-1` and filter mutations up front as the workflow already does.
 
 ## Out of scope
+All items below are tracked as GitHub issues (2026-12-15), as are the `annotate_pathogenicity.py` under-calling bug and the dynamics-based resistance analysis.
 - Learning ε and ρ, and EM node probabilities.
 - JAX (decided after Step 8; see the decision point above).
 - Doublets.

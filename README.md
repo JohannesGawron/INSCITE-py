@@ -138,9 +138,6 @@ running the `docs` task above.
   `ClonalStructureSampler`), none of which exist yet.
 - **`SingleCellModel`** (assigning single cells to clones via a likelihood model) is
   an early scaffold; `assign_cells_by_max_likelihood` raises `NotImplementedError`.
-- **`ClonalStructure.update_allele_counts`** (cheaply mutating one clone's allele
-  counts in place, needed for an eventual structure-search MH loop) is a documented
-  but unimplemented stub.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.

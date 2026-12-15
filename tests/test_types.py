@@ -552,6 +552,28 @@ def test_clonal_structure_rejects_negative_relative_proportions():
         )
 
 
+def test_clonal_structure_rejects_variant_alleles_exceeding_total_alleles():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    # clone_1 has a total of 1 copy at chr1:200:A/G; 2 alt copies can't fit.
+    variant_alleles["chr1:200:A/G"] = [0, 2]
+    with pytest.raises(ValueError, match="exceed"):
+        ClonalStructure.from_matrices(
+            total_alleles=total_alleles, variant_alleles=variant_alleles
+        )
+
+
+def test_clonal_structure_accepts_variant_alleles_equal_to_total_alleles():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    # Homozygous mutated (and hemizygous) clones are valid: alt == total.
+    variant_alleles["chr1:100:C/T"] = [2, 2]
+    variant_alleles["chr1:200:A/G"] = [0, 1]
+    structure = ClonalStructure.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+    np.testing.assert_array_equal(structure.data.X, [[1.0, 0.0], [1.0, 1.0]])
+
+
 def test_clonal_structure_renormalizes_and_warns_when_not_summing_to_one(caplog):
     total_alleles, variant_alleles = _clonal_structure_matrices()
     total_alleles["relative_proportions"] = [0.6, 0.6]
@@ -608,6 +630,133 @@ def test_n_clones_matches_number_of_obs_rows():
 
 
 # ---------------------------------------------------------------------------
+# ClonalStructure.with_genotypes
+# ---------------------------------------------------------------------------
+
+
+def _template() -> ClonalStructure:
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    return ClonalStructure.from_matrices(
+        total_alleles=total_alleles,
+        variant_alleles=variant_alleles,
+        reference_genome="hg38",
+    )
+
+
+def _three_clone_genotypes() -> dict:
+    """Genotypes over the template's variants, with a different clone count (3)."""
+    return {
+        "clone_ids": ["0", "1", "2"],
+        "variant_alleles": np.array([[0, 0], [1, 0], [1, 1]]),
+        "total_alleles": np.array([[2, 2], [2, 2], [2, 2]]),
+        "relative_proportions": [0.5, 0.3, 0.2],
+    }
+
+
+def test_with_genotypes_equals_a_structure_built_from_matrices():
+    genotypes = _three_clone_genotypes()
+
+    result = _template().with_genotypes(**genotypes)
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=VARIANT_NAMES)
+        df.insert(0, "clone_ids", genotypes["clone_ids"])
+        df.insert(1, "relative_proportions", genotypes["relative_proportions"])
+        return df
+
+    expected = ClonalStructure.from_matrices(
+        total_alleles=frame(genotypes["total_alleles"]),
+        variant_alleles=frame(genotypes["variant_alleles"]),
+        reference_genome="hg38",
+    )
+    assert isinstance(result, ClonalStructure)
+    assert result.n_clones == 3
+    assert list(result.data.obs_names) == ["0", "1", "2"]
+    pd.testing.assert_frame_equal(result.data.obs, expected.data.obs)
+    pd.testing.assert_frame_equal(result.data.var, expected.data.var)
+    for layer in ("total_alleles", "variant_alleles"):
+        np.testing.assert_array_equal(
+            result.data.layers[layer], expected.data.layers[layer]
+        )
+    np.testing.assert_allclose(result.data.X, expected.data.X)
+    assert result.data.uns["reference_genome"] == "hg38"
+
+
+def test_with_genotypes_keeps_the_templates_extra_annotation():
+    """Extra var columns (e.g. a gene annotation) and uns entries come from the
+    template unchanged."""
+    template = _template()
+    template.data.var["gene"] = ["GENE_A", "GENE_B"]
+    template.data.uns["source"] = "bscite"
+
+    result = template.with_genotypes(**_three_clone_genotypes())
+
+    assert result.data.var["gene"].tolist() == ["GENE_A", "GENE_B"]
+    assert result.data.uns["source"] == "bscite"
+
+
+def test_with_genotypes_leaves_the_template_unchanged():
+    template = _template()
+    obs, var = template.data.obs.copy(), template.data.var.copy()
+    layers = {k: np.array(v, copy=True) for k, v in template.data.layers.items()}
+
+    result = template.with_genotypes(**_three_clone_genotypes())
+    result.data.layers["variant_alleles"][0, 0] = 2
+    result.data.var["gene"] = ["X", "Y"]
+    result.data.uns["reference_genome"] = "changed"
+
+    pd.testing.assert_frame_equal(template.data.obs, obs)
+    pd.testing.assert_frame_equal(template.data.var, var)
+    for name, values in layers.items():
+        np.testing.assert_array_equal(template.data.layers[name], values)
+    assert template.data.uns["reference_genome"] == "hg38"
+
+
+def test_with_genotypes_copies_its_input_arrays():
+    genotypes = _three_clone_genotypes()
+
+    result = _template().with_genotypes(**genotypes)
+    genotypes["variant_alleles"][:] = 0
+    genotypes["total_alleles"][:] = 9
+
+    np.testing.assert_array_equal(
+        result.data.layers["variant_alleles"], [[0, 0], [1, 0], [1, 1]]
+    )
+    np.testing.assert_array_equal(result.data.layers["total_alleles"], 2)
+
+
+def test_with_genotypes_renormalizes_proportions_like_from_matrices(caplog):
+    genotypes = {**_three_clone_genotypes(), "relative_proportions": [2.0, 1.0, 1.0]}
+
+    with caplog.at_level(logging.WARNING):
+        result = _template().with_genotypes(**genotypes)
+
+    assert "renormalizing" in caplog.text
+    assert result.data.obs["relative_proportions"].tolist() == pytest.approx(
+        [0.5, 0.25, 0.25]
+    )
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        ({"variant_alleles": np.zeros((3, 3), dtype=int)}, "variant_alleles"),
+        ({"total_alleles": np.full((2, 2), 2)}, "total_alleles"),
+        ({"clone_ids": ["0", "1"]}, "clone_ids"),
+        ({"relative_proportions": [0.5, 0.5]}, "relative_proportions"),
+        ({"clone_ids": ["0", "1", "1"]}, "unique"),
+        ({"variant_alleles": np.array([[0, 0], [-1, 0], [1, 1]])}, "non-negative"),
+        ({"total_alleles": np.array([[2, 2], [2, -2], [2, 2]])}, "non-negative"),
+        ({"relative_proportions": [0.5, -0.1, 0.6]}, "non-negative"),
+        ({"variant_alleles": np.array([[0, 0], [3, 0], [1, 1]])}, "exceed"),
+    ],
+)
+def test_with_genotypes_rejects_inconsistent_input(change, match):
+    with pytest.raises(ValueError, match=match):
+        _template().with_genotypes(**{**_three_clone_genotypes(), **change})
+
+
+# ---------------------------------------------------------------------------
 # ClonalStructure.from_scDNA
 # ---------------------------------------------------------------------------
 
@@ -636,6 +785,34 @@ def test_from_scdna_aggregates_cells_into_clones():
 
     assert structure.data.obs["relative_proportions"].tolist() == pytest.approx(
         [0.5, 0.5]
+    )
+
+
+def test_from_scdna_keeps_clones_and_variants_apart_with_as_many_clones_as_variants():
+    """Regression test: with n_clones == n_variants, the variant allele matrix was read
+    back transposed (clone rows became variant columns). The counts here are
+    asymmetric, so a transposition changes them."""
+    total_alleles, variant_alleles = _single_cell_matrices()
+    variant_alleles["chr1:100:C/T"] = [5, 5, 2, 2]
+    sc = SingleCellData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    sc.set_cell_assignment(
+        pd.Series(
+            ["clone_X", "clone_X", "clone_Y", "clone_Y"],
+            index=["cellA", "cellB", "cellC", "cellD"],
+        )
+    )
+
+    structure = ClonalStructure.from_scDNA(sc)
+
+    assert list(structure.data.obs_names) == ["clone_X", "clone_Y"]
+    assert list(structure.variant_names) == ["chr1:100:C/T", "chr1:200:A/G"]
+    np.testing.assert_array_equal(
+        structure.data.layers["variant_alleles"], [[10, 0], [4, 18]]
+    )
+    np.testing.assert_array_equal(
+        structure.data.layers["total_alleles"], [[20, 20], [20, 20]]
     )
 
 
