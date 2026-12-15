@@ -311,7 +311,7 @@ class MutationTreeMCMC:
                     log_prior_new=new_log_prior,
                     log_hastings=proposal.log_hastings,
                 )
-                if log_alpha >= 0 or math.log(rng.random()) < log_alpha:
+                if log_alpha >= 0 or rng.random() < math.exp(log_alpha):
                     tree, score, log_prior = proposal.tree, new_score, new_log_prior
                     state = self.score.accept(state, new_state)
                     accepted[proposal.move_name] += 1

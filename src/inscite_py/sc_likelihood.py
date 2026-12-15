@@ -55,6 +55,7 @@ __all__ = [
 
 #: Genotype states ``(c_ref, c_alt)`` used for now: wild type, heterozygous and
 #: homozygous mutated.
+#: Needs to be adapted if copy number variants should be allowed
 GENOTYPE_STATES: tuple[tuple[int, int], ...] = ((2, 0), (1, 1), (0, 2))
 
 _WILD_TYPE = (2, 0)

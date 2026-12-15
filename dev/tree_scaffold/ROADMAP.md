@@ -20,7 +20,7 @@ User decisions:
 - **Steps** are the upper level: Step 0 to Step 7 (the `## Step` / `### Step` headings).
 - **Bullet points** are the lower level: the top-level bullets within one step, counted from 1 in order. Example: Step 2 has bullet points 1–5 (`TreeMove`, `Proposal`, `MoveSet`, initial moves, later dimension-changing moves). Refer to them as "bullet point 3 of Step 2", never as "substeps" or "points".
 
-**Order of execution (user decision, 2026-11-30):** 0 → 1 → 2 → **Step 1 addendum** → 3 → **`SingleCellModel` (from Step 6)** → **5** → **walkthrough** → JAX decision → **4** → rest of 6 → 7. Step 5 (MCMC) runs before Step 4 (Tree → `ClonalStructure`), so tree inference can be tested on real data as early as possible. The step numbers are kept unchanged, so commits and notes that refer to them stay valid. Why it works:
+**Order of execution (user decision, 2026-11-30):** 0 → 1 → 2 → **Step 1 addendum** → 3 → **`SingleCellModel` (from Step 6)** → **5** → **walkthrough** → **4** → rest of 6 → 7 → mutation-exclusion decision (scheduled 2026-12-15) → **8** (direction-flip move with root-relative likelihoods, and dimension-changing moves; added 2026-12-15) → JAX decision (moved behind Step 8 on 2026-12-15). Step 5 (MCMC) runs before Step 4 (Tree → `ClonalStructure`), so tree inference can be tested on real data as early as possible. The step numbers are kept unchanged, so commits and notes that refer to them stay valid. Why it works:
 - Step 5 needs only Step 2 (moves), Step 3 (likelihood) and its own `TreePrior`. Its CAPP-seq score is a stub raising `NotImplementedError`, so it doesn't need Step 4's conversion.
 - Comparing MCMC results with B-SCITE's cell assignment uses `map_attachment` from Step 3, not `attach_cells` from Step 4.
 - Step 4 follows, to run an inferred tree through `CappseqModel.fit`. Step 6 stays after both, because it uses `attach_cells`.
@@ -44,10 +44,12 @@ Branch `tree-scaffold`, 15 local commits on top of `main`, none pushed.
 | `SingleCellModel` (from Step 6) | done | `e462be0` |
 | 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
 | **Walkthrough** of likelihood, wiring, sampler | **next** (user's to-do) | |
-| JAX decision | after the walkthrough | |
 | 4. Tree → `ClonalStructure` | open | |
-| Rest of 6 (exports, docstrings) | open | |
+| Rest of 6 (exports, docstrings, joint single-cell + CAPP-seq scoring) | open | |
 | 7. Test and merge `workflow-updates` (user) | open | |
+| Mutation-exclusion decision (keep or drop `-1`) | open (scheduled 2026-12-15) | |
+| 8. Direction-flip move with root-relative likelihoods, and dimension-changing moves | bullet points 1–2 done, 3–5 open (added 2026-12-15) | |
+| JAX decision | after Step 8 (moved 2026-12-15) | |
 
 Findings from the first real run (PID2578: 1,852 cells, 255 mutations):
 - Only ~31 of B-SCITE's 255 mutations are in `single_cell.h5ad`. The final `bscite/mutation_order.txt` is the CAPP-seq-filtered union of both panels, so most mutations carry no single-cell signal. For single-cell-only inference, use the scDNA variant set (`bscite/scdna/mutation_order.txt`); for B-SCITE's set, the CAPP-seq term (Step 4 + `CappseqTreeScore`) is needed.
@@ -236,6 +238,14 @@ JAX/GPU is not used for any of this: the arrays are tiny, and dispatch overhead 
   - **Note: label multiplicity (found 2026-11-30 while writing the bullet point 4 tests).** `Tree` numbers its nodes, so arrays that differ only by renumbering the non-root nodes describe the same biological tree. Every non-root node carries a distinct, non-empty mutation set, so each biological tree with n nodes appears exactly (n−1)! times as an array.
     - With fixed-dimension moves this is a constant factor and changes nothing; the detailed-balance test samples uniformly over arrays.
     - Once moves change n, a flat prior over arrays favours larger trees by (n−1)!. The `TreePrior` (Step 5) must include a −log (n−1)! term, or the dimension-changing moves must work on a canonical labelling. Decide this together with these moves, and extend the detailed-balance test across node counts to check it.
+  - **Note: moves that change many nodes (raised 2026-12-14, during the walkthrough; scheduled as Step 8 on 2026-12-15, together with the direction-flip move).** Example: a *direction swap*, where a mutation's state goes (1,1) → (2,0) at node v instead of (2,0) → (1,1). Then every node changes: the subtree of v by −Δ[m] and all others by +Δ[m]. This already happens today whenever `MoveMutation` or `SwapNodeLabels` involve the root (`changed_nodes` = everything outside one subtree).
+    - **Key fact:** adding the same per-cell amount c to *every* node's row doesn't change that cell's attachment posterior. It only adds c to its log-likelihood (log Σ exp(L + c) = c + log Σ exp L), so it costs O(cells), not O(nodes × cells).
+    - **Proposed fix: store the rows relative to the root.** Keep the root's row as a per-cell offset `R`, and every node's row as `L[v] − L[root]`. In `ReadCountState` this means `log_lik = Σ_c (R_c + shift_c + log S_c)`, with the weights and running sums built from the relative rows. A change that hits all nodes equally is then a change of `R` alone. Example costs:
+      - a direction swap at v: `R += Δ[m]`, and only the subtree of v changes (by −2Δ[m]);
+      - moving a mutation onto the root: `R += Δ[m]`, and only the old node's subtree changes (by −Δ[m]).
+      - So the cost is O(cells × the subtree), as for the current non-root moves.
+    - **Contract change needed:** today `changed_nodes` would be "all nodes". Redefine it as *the root, if its genotype changed, plus every node whose genotype relative to the root changed*. For moves that don't touch the root this is identical to today's definition, so `PruneReattach`, `SwapSubtrees` and non-root uses of the other moves are unaffected. Only the root cases of `MoveMutation`/`SwapNodeLabels` get smaller sets. Verify with the existing exact `changed_nodes` tests (updated for the root cases) and the incremental-vs-full comparison along chains.
+    - **Modelling:** a direction swap is equivalent to "mutation on the root plus a loss at v", e.g. a germline heterozygous SNP with copy-neutral LOH in a subclone. It fits the general per-edge state-change recursion (Step 3: add `T[state(child)] − T[state(parent)]` on each edge). Losses need a sign in `_acquired_sums` (+Δ for gains, −Δ for losses).
 
 ### Step 3. `src/inscite_py/sc_likelihood.py`: pluggable single-cell likelihood
 - `SingleCellLikelihood` Protocol: `cell_log_lik(tree) -> (n_cells,)`. Each cell's attachment is marginalised, and the attachment prior is included.
@@ -293,7 +303,7 @@ JAX/GPU is not used for any of this: the arrays are tiny, and dispatch overhead 
 ### Walkthrough after Step 5 (user's to-do, 2026-11-30)
 Right after the MCMC is up and running: **"walk me through the sc-likelihood, the wiring and the mcmc engine so I can validate everything myself"**. Steps 3, the `SingleCellModel` wiring and Step 5 were implemented without the user's step-by-step review, at the user's request, to get a working sampler quickly. This walkthrough is where they get reviewed.
 
-### Decision point after Step 5: JAX (user decision, 2026-11-30)
+### Decision point: JAX (user decision, 2026-11-30; moved behind Step 8 on 2026-12-15)
 Once the sampler works (Step 5), measure real chains on PID2578, then decide whether and how to use JAX. Until then everything stays NumPy.
 
 **Expected data sizes (user, 2026-11-30):** 500–8,000 cells and 10–250 mutations. Benchmarks and the JAX decision use these sizes. At 8,000 cells × 251 nodes the per-node matrix has ~2 million entries, so per-iteration work must scale with the changed nodes, not with all nodes.
@@ -325,6 +335,7 @@ Once the sampler works (Step 5), measure real chains on PID2578, then decide whe
   - **Done before Step 5** (user decision, 2026-11-30), so the MCMC is driven through `SingleCellModel` from the start. `search_tree(...)` is then added in Step 5. The rest of Step 6 (exports, docstrings) stays at its place.
 - `__init__.py`: export `Tree` and `MutationTreeMCMC`.
 - Update the "not implemented" docstrings in `model.py` and `cli.py`. `Inscite.search_structure` stays future work.
+- **Joint single-cell + CAPP-seq scoring** (moved here from out of scope, 2026-12-15): implement `CappseqTreeScore` (needs Step 4's `TreeToStructure`) and score trees with `CombinedScore` of `SingleCellTreeScore` and `CappseqTreeScore`.
 
 ### Step 7 (last task, done by the user). Test the step-0 workflow commits, then merge `workflow-updates` into `main`
 The step-0 commits were staged per theme in mixed files and haven't been tested on their own. The user:
@@ -338,14 +349,25 @@ The step-0 commits were staged per theme in mixed files and haven't been tested 
    - Rebase `tree-scaffold` onto the new `main`, so it picks up the `.gitignore` entries for slurm logs and per-patient configs.
    - Optionally rebase `prototype_fitness_model_tweat` (commit `6ed00ff`) onto it too.
 
+### Decision point before Step 8: mutation exclusion (scheduled 2026-12-15, user decision)
+Keep mutation exclusion (`mutation_node = -1`) or drop it. Decide before writing dimension-changing moves (Step 8). See "Open question" below for the background.
+
+### Step 8 (added 2026-12-15, user decision). Direction-flip move with root-relative likelihoods, and dimension-changing moves
+A new move flips a mutation's direction: at its node it goes (1,1) → (2,0) instead of (2,0) → (1,1), so the mutation is present outside that node's subtree and absent inside it. Such a move changes every node's genotype. The likelihood change that keeps it cheap is done **in the same step, not earlier** (user decision): design and reasoning in the Step 2 note "moves that change many nodes".
+1. **(done)** **Representation (decide first):** how `Tree` records a flipped mutation (e.g. a per-mutation direction flag, or the per-edge gain/loss events of the general state recursion). Check the biological reading: a flipped mutation is present at the root, i.e. in healthy tissue (e.g. a germline heterozygous SNP with copy-neutral LOH in a subclone).
+2. **(done)** **Likelihood:** signed `_acquired_sums` (+Δ for gains, −Δ for losses), and root-relative rows in `ReadCountState` (per-cell root offset `R`; `log_lik = Σ_c (R_c + shift_c + log S_c)`).
+3. **`changed_nodes` contract change:** the root, if its genotype changed, plus every node whose genotype relative to the root changed. This also shrinks today's root cases of `MoveMutation`/`SwapNodeLabels`.
+4. **The move itself**, with exact enumeration tests and the exact detailed-balance test (with and without flipped mutations).
+5. **Dimension-changing moves** (moved here from out of scope, 2026-12-15): `SplitMerge`, `AddDeleteNode`, and add/remove mutation if exclusion is kept. Design notes in Step 2, bullet point 5, including the label-multiplicity decision (−log (n−1)! in the `TreePrior` or canonical labelling) and the detailed-balance test across node counts.
+- Tests first: incremental vs full recomputation along chains that include root moves and flips; exact `changed_nodes` for the root cases.
+- Real-data check: per-iteration time on PID2578 before and after, with the root moves in the move set.
+
 ## Open question
-- **Mutation exclusion (`mutation_node = -1`).** It is supported in the representation and the likelihood (scored as background), but no add/remove-mutation move is written yet. COMPASS has this move commented out. Decide before writing dimension-changing moves; if not needed, drop `-1` and filter mutations up front as the workflow already does.
+- **Mutation exclusion (`mutation_node = -1`).** It is supported in the representation and the likelihood (scored as background), but no add/remove-mutation move is written yet. COMPASS has this move commented out. Decide before writing dimension-changing moves (scheduled as the decision point before Step 8); if not needed, drop `-1` and filter mutations up front as the workflow already does.
 
 ## Out of scope
-- Dimension-changing moves themselves (only the interface is prepared).
-- Joint SC + CAPP-seq scoring.
 - Learning ε and ρ, and EM node probabilities.
-- JAX (decided after Step 5; see the decision point above).
+- JAX (decided after Step 8; see the decision point above).
 - Doublets.
 - CNAs.
 - A Snakemake rule.
