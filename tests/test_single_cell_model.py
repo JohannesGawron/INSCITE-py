@@ -91,6 +91,63 @@ def test_assigns_each_cell_to_its_most_likely_node():
     assert assignment.tolist() == ["0", "1", "2", "3", "2", "1"]
 
 
+def _data_with_uninformative_cell() -> SingleCellData:
+    """`_data()` plus a last cell with no reads at all, so its posterior is flat
+    over the 4 nodes (0.25 each)."""
+    data = _data()
+    genotype = _tree().genotype_alt[[0, 1, 2, 3, 2, 1]]
+    cells = [*data.cell_ids, "empty"]
+    total = np.vstack([np.full(genotype.shape, 20), np.zeros((1, 3), dtype=int)])
+    alt = np.vstack([10 * genotype, np.zeros((1, 3), dtype=int)])
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=list(NAMES))
+        df.insert(0, "cell_ids", cells)
+        return df
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(total), variant_alleles=frame(alt)
+    )
+
+
+def test_leaves_cells_below_the_posterior_threshold_unassigned():
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    assignment = model.assign_cells_by_max_likelihood(tree, min_posterior=0.3)
+
+    assert assignment.iloc[:-1].tolist() == ["0", "1", "2", "3", "2", "1"]
+    assert pd.isna(assignment.iloc[-1])
+
+
+def test_default_posterior_threshold_is_0_2():
+    """The flat posterior 0.25 of the empty cell is above the default 0.2, so it
+    is assigned (to the first node); just above 0.25 it is not."""
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    assert model.assign_cells_by_max_likelihood(tree).iloc[-1] == "0"
+    assert pd.isna(
+        model.assign_cells_by_max_likelihood(tree, min_posterior=0.26).iloc[-1]
+    )
+
+
+@pytest.mark.parametrize("min_posterior", [-0.1, 1.1, float("nan")])
+def test_rejects_a_posterior_threshold_outside_0_1(min_posterior):
+    with pytest.raises(ValueError, match="min_posterior"):
+        _model().assign_cells_by_max_likelihood(_tree(), min_posterior=min_posterior)
+
+
+def test_unassigned_cells_stay_missing_when_stored_on_the_data():
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    model.single_cell_data.set_cell_assignment(
+        model.assign_cells_by_max_likelihood(tree, min_posterior=0.3)
+    )
+
+    stored = model.single_cell_data.cell_assignment
+    assert stored.iloc[:-1].tolist() == ["0", "1", "2", "3", "2", "1"]
+    assert pd.isna(stored.iloc[-1])
+
+
 def test_the_assignment_can_be_stored_on_the_data():
     model, tree = _model(), _tree()
 

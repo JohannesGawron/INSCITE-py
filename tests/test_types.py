@@ -474,6 +474,23 @@ def test_set_cell_assignment_applies_mapping():
     assert data.cell_assignment.tolist() == ["clone_X", "clone_X", "clone_Y", "clone_Y"]
 
 
+def test_set_cell_assignment_keeps_unassigned_cells_missing():
+    """A missing label (None or NaN) stays missing instead of becoming the string
+    'None'/'nan', so it can never turn into a clone of its own."""
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+    data.set_cell_assignment(
+        {"cellA": "clone_X", "cellB": None, "cellC": float("nan"), "cellD": 3}
+    )
+
+    stored = data.cell_assignment
+    assert stored.isna().tolist() == [False, True, True, False]
+    assert stored[["cellA", "cellD"]].tolist() == ["clone_X", "3"]
+
+
 def test_set_cell_assignment_rejects_missing_cells():
     total_alleles, variant_alleles = _single_cell_matrices()
     data = SingleCellData.from_matrices(

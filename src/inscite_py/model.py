@@ -89,18 +89,40 @@ class SingleCellModel:
         """``(n_cells,)`` log-likelihood of each cell given ``tree``."""
         return self.likelihood.cell_log_lik(tree)
 
-    def assign_cells_by_max_likelihood(self, tree: Tree) -> pd.Series:
-        """Each cell's most probable node of ``tree``.
+    def assign_cells_by_max_likelihood(
+        self, tree: Tree, *, min_posterior: float = 0.2
+    ) -> pd.Series:
+        """Each cell's most probable node of ``tree``, or unassigned if that node's
+        attachment posterior is below ``min_posterior``.
+
+        Cells without informative reads have a flat posterior (``1/n_nodes`` per
+        node); leaving weakly supported cells unassigned keeps them from being
+        put on the first node (the root) by default.
+
+        Args:
+            tree: the tree to assign cells to.
+            min_posterior: smallest posterior probability, in [0, 1], at which a
+                cell is assigned to its most probable node.
 
         Returns:
-            Node index (as a string) per cell id, ready for
-            ``SingleCellData.set_cell_assignment``.
+            Node index (as a string) per cell id, missing (``None``) for unassigned
+            cells; ready for ``SingleCellData.set_cell_assignment``.
+
+        Raises:
+            ValueError: if ``min_posterior`` is not in [0, 1].
         """
-        nodes = self.likelihood.map_attachment(tree)
+        if not 0.0 <= min_posterior <= 1.0:
+            raise ValueError(f"min_posterior must be in [0, 1], got {min_posterior}.")
+        posterior = self.likelihood.attachment_posterior(tree)
+        nodes = posterior.argmax(axis=1)
+        support = posterior[np.arange(len(nodes)), nodes]
         return pd.Series(
-            [str(node) for node in nodes.tolist()],
+            [
+                str(node) if p >= min_posterior else None
+                for node, p in zip(nodes.tolist(), support.tolist(), strict=True)
+            ],
             index=pd.Index(self.likelihood.cell_ids, name="cell_ids"),
-            dtype=str,
+            dtype=object,
         )
 
     def search_tree(

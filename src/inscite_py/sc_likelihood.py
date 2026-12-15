@@ -171,6 +171,10 @@ class SingleCellLikelihood(ABC):
     def map_attachment(self, tree: Tree) -> np.ndarray:
         """``(n_cells,)`` most probable node for each cell."""
 
+    @abstractmethod
+    def attachment_posterior(self, tree: Tree) -> np.ndarray:
+        """``(n_cells, n_nodes)`` posterior probability of each attachment."""
+
     def log_lik(self, tree: Tree) -> float:
         """Total log-likelihood over cells."""
         return float(self.cell_log_lik(tree).sum())
@@ -532,6 +536,10 @@ class BinaryGenotypeLikelihood(SingleCellLikelihood):
         raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
 
     def map_attachment(self, tree: Tree) -> np.ndarray:
+        """Not implemented."""
+        raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
+
+    def attachment_posterior(self, tree: Tree) -> np.ndarray:
         """Not implemented."""
         raise NotImplementedError("BinaryGenotypeLikelihood is not implemented yet.")
 

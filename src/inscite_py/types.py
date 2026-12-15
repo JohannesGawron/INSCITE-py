@@ -749,11 +749,17 @@ class SingleCellData(VariantData):
         The one place all three assignment strategies converge — each produces a
         mapping, then calls this to apply it, so validation/application exists once.
 
+        Labels are stored as strings. A missing label (`None`/NaN) marks an
+        unassigned cell and is stored as missing, never as the string "None"/"nan",
+        so it can't become a clone of its own.
+
         Raises:
             ValueError: if `assignment` is missing any of this instance's cells, or
                 references cells that aren't in it.
         """
-        assignment = pd.Series(assignment, dtype=str)
+        assignment = pd.Series(assignment, dtype=object)
+        unassigned = assignment.isna()
+        assignment = assignment.astype(str).where(~unassigned, None)
         cell_ids = set(self.data.obs_names)
         if missing := cell_ids - set(assignment.index):
             raise ValueError(
