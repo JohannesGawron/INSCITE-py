@@ -3,7 +3,7 @@ single-cell inference, a thin facade over a `SingleCellLikelihood` and the MCMC.
 
 `SingleCellModel(single_cell_data, likelihood)` requires both, checks they are
 about the same cells, passes `log_lik`/`cell_log_lik` through to the
-likelihood, assigns cells to tree nodes (`assign_cells_by_max_likelihood`,
+likelihood, assigns cells to tree nodes (`assign_cells_by_max_posterior`,
 directly on a `Tree`), and runs the tree search (`search_tree`).
 """
 
@@ -84,7 +84,7 @@ def test_passes_log_likelihoods_through_to_the_likelihood():
 def test_assigns_each_cell_to_its_most_likely_node():
     model, tree = _model(), _tree()
 
-    assignment = model.assign_cells_by_max_likelihood(tree)
+    assignment = model.assign_cells_by_max_posterior(tree)
 
     assert isinstance(assignment, pd.Series)
     assert assignment.index.tolist() == model.single_cell_data.cell_ids
@@ -113,7 +113,7 @@ def _data_with_uninformative_cell() -> SingleCellData:
 def test_leaves_cells_below_the_posterior_threshold_unassigned():
     model, tree = _model(_data_with_uninformative_cell()), _tree()
 
-    assignment = model.assign_cells_by_max_likelihood(tree, min_posterior=0.3)
+    assignment = model.assign_cells_by_max_posterior(tree, min_posterior=0.3)
 
     assert assignment.iloc[:-1].tolist() == ["0", "1", "2", "3", "2", "1"]
     assert pd.isna(assignment.iloc[-1])
@@ -124,23 +124,23 @@ def test_default_posterior_threshold_is_0_2():
     is assigned (to the first node); just above 0.25 it is not."""
     model, tree = _model(_data_with_uninformative_cell()), _tree()
 
-    assert model.assign_cells_by_max_likelihood(tree).iloc[-1] == "0"
+    assert model.assign_cells_by_max_posterior(tree).iloc[-1] == "0"
     assert pd.isna(
-        model.assign_cells_by_max_likelihood(tree, min_posterior=0.26).iloc[-1]
+        model.assign_cells_by_max_posterior(tree, min_posterior=0.26).iloc[-1]
     )
 
 
 @pytest.mark.parametrize("min_posterior", [-0.1, 1.1, float("nan")])
 def test_rejects_a_posterior_threshold_outside_0_1(min_posterior):
     with pytest.raises(ValueError, match="min_posterior"):
-        _model().assign_cells_by_max_likelihood(_tree(), min_posterior=min_posterior)
+        _model().assign_cells_by_max_posterior(_tree(), min_posterior=min_posterior)
 
 
 def test_unassigned_cells_stay_missing_when_stored_on_the_data():
     model, tree = _model(_data_with_uninformative_cell()), _tree()
 
     model.single_cell_data.set_cell_assignment(
-        model.assign_cells_by_max_likelihood(tree, min_posterior=0.3)
+        model.assign_cells_by_max_posterior(tree, min_posterior=0.3)
     )
 
     stored = model.single_cell_data.cell_assignment
@@ -152,7 +152,7 @@ def test_the_assignment_can_be_stored_on_the_data():
     model, tree = _model(), _tree()
 
     model.single_cell_data.set_cell_assignment(
-        model.assign_cells_by_max_likelihood(tree)
+        model.assign_cells_by_max_posterior(tree)
     )
 
     assert model.single_cell_data.cell_assignment.tolist() == [

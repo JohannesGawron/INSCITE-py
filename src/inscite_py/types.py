@@ -1027,35 +1027,40 @@ class ClonalStructure(VariantData):
             reference_genome=reference_genome,
         )
 
-    def with_genotypes(
-        self,
+    @classmethod
+    def from_genotypes(
+        cls,
         *,
+        variants: VariantData,
         clone_ids: Sequence[str],
         variant_alleles: np.ndarray,
         total_alleles: np.ndarray,
         relative_proportions: Sequence[float] | np.ndarray,
-    ) -> "ClonalStructure":
-        """A new `ClonalStructure` over this one's variants, with new clones.
+    ) -> Self:
+        """A `ClonalStructure` over the variants of `variants`, with the given clones.
 
-        `self` serves as a template: the result keeps a copy of its `var` (variant
-        annotation, including any extra columns) and `uns`, and replaces the clones,
-        their allele counts and proportions. The clone count may differ from the
-        template's. Meant for building many structures over the same variants
-        cheaply, e.g. one per tree in a tree search (`tree_structure.TreeToStructure`).
+        `variants` is any validated `VariantData` (normally the `CappseqData` the
+        structure will be scored against; a `SingleCellData` or `ClonalStructure`
+        works too). Only its variant order, a copy of its `var` (variant annotation,
+        including any extra columns) and a copy of its `uns` are used; its rows (time
+        points, cells or clones) are not. Meant for building many structures over
+        the same variants cheaply, e.g. one per tree in a tree search
+        (`tree_structure.TreeToStructure`).
 
         Skips `__post_init__`'s variant-identity work (parsing and expanding
-        `var_names`, checking the layers/`uns` entries exist), which the template
-        already passed and which can't change here. Still computes `X` and runs the
-        same allele-count and proportion checks as `from_matrices` (including the
-        renormalization warning), plus shape, uniqueness and non-negativity checks of
-        the inputs. The result equals `from_matrices` on the same values. The input
-        arrays are copied, and the template is left unchanged.
+        `var_names`, checking the layers/`uns` entries exist), which `variants`
+        already passed. Still computes `X` and runs the same allele-count and
+        proportion checks as `from_matrices` (including the renormalization
+        warning), plus shape, uniqueness and non-negativity checks of the inputs. The
+        result equals `from_matrices` on the same values. The input arrays are
+        copied, and `variants` is left unchanged.
 
         Args:
+            variants: The variant source.
             clone_ids: One unique ID per clone; becomes `obs_names` and
                 `_OBS_CLONE_ID_COL`.
             variant_alleles: Variant allele copies, shape (n_clones, n_variants), in
-                the template's variant order.
+                the variant order of `variants`.
             total_alleles: Total allele copies, same shape as `variant_alleles`.
             relative_proportions: One proportion per clone.
 
@@ -1071,7 +1076,7 @@ class ClonalStructure(VariantData):
         clone_ids = list(clone_ids)
         relative_proportions = np.array(relative_proportions, dtype=float, copy=True)
 
-        n_variants = self.data.n_vars
+        n_variants = variants.data.n_vars
         if variant_alleles.ndim != 2 or variant_alleles.shape[1] != n_variants:
             raise ValueError(
                 f"variant_alleles must have shape (n_clones, {n_variants}), "
@@ -1109,17 +1114,17 @@ class ClonalStructure(VariantData):
         annotated_data = ad.AnnData(
             X=None,
             obs=obs,
-            var=self.data.var.copy(),
+            var=variants.data.var.copy(),
             layers={
                 _LAYER_TOTAL_ALLELES: total_alleles,
                 _LAYER_VARIANT_ALLELES: variant_alleles,
             },
-            uns=copy.deepcopy(dict(self.data.uns)),
+            uns=copy.deepcopy(dict(variants.data.uns)),
         )
 
         # Bypass __post_init__ (frozen dataclass: set the field directly), then run
         # only the parts that depend on the new values.
-        result = object.__new__(ClonalStructure)
+        result = object.__new__(cls)
         object.__setattr__(result, "data", annotated_data)
         result._compute_vafs()
         result._verify_subclass_specific()

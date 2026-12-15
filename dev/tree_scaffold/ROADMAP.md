@@ -22,8 +22,8 @@ User decisions:
 
 **Order of execution (user decision, 2026-11-30):** 0 → 1 → 2 → **Step 1 addendum** → 3 → **`SingleCellModel` (from Step 6)** → **5** → **walkthrough** → **4** → rest of 6 → 7 → mutation-exclusion decision (scheduled 2026-12-15) → **8** (direction-flip move with root-relative likelihoods, and dimension-changing moves; added 2026-12-15) → JAX decision (moved behind Step 8 on 2026-12-15). Step 5 (MCMC) runs before Step 4 (Tree → `ClonalStructure`), so tree inference can be tested on real data as early as possible. The step numbers are kept unchanged, so commits and notes that refer to them stay valid. Why it works:
 - Step 5 needs only Step 2 (moves), Step 3 (likelihood) and its own `TreePrior`. Its CAPP-seq score is a stub raising `NotImplementedError`, so it doesn't need Step 4's conversion.
-- Comparing MCMC results with B-SCITE's cell assignment uses `map_attachment` from Step 3, not `attach_cells` from Step 4.
-- Step 4 follows, to run an inferred tree through `CappseqModel.fit`. Step 6 stays after both, because it uses `attach_cells`.
+- Comparing MCMC results with B-SCITE's cell assignment uses `map_attachment` from Step 3 (via `SingleCellModel.assign_cells_by_max_posterior`).
+- Step 4 follows, to run an inferred tree through `CappseqModel.fit`. Step 6 stays after both, because its joint scoring uses Step 4's `TreeToStructure`.
 
 **Working mode:**
 - The user approves each edit and sets the pace. Only start a step when the user says so.
@@ -44,7 +44,7 @@ Branch `tree-scaffold`, 18 local commits on top of `main`, none pushed.
 | `SingleCellModel` (from Step 6) | done | `e462be0` |
 | 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
 | Walkthrough of likelihood, wiring, sampler | done (2026-12-15); fixes from it: no `log(0)` in the acceptance test, uncertain cells left unassigned (`min_posterior`, default 0.2) | `bbd398f`, `1fef325` |
-| **4. Tree → `ClonalStructure`** | **in progress** (started 2026-12-15) | |
+| **4. Tree → `ClonalStructure`** | **code done, real-data check open** (started 2026-12-15; uncommitted). Bullet point 1: `ClonalStructure.from_genotypes` (variant source: any `VariantData`), alt ≤ total check in every `ClonalStructure`, `update_allele_counts` stub removed, fix for `from_scDNA` reading square clone × variant tables transposed. Bullet point 2: `tree_structure.TreeToStructure` (variant-set rule, LRU cache). Also `assign_cells_by_max_likelihood` renamed to `assign_cells_by_max_posterior`. `attach_cells` and `ChainCompression` dropped. Real-data script `dev/tree_scaffold/step4_tree_to_structure.py` written, tested on synthetic data only | |
 | Rest of 6 (exports, docstrings, joint single-cell + CAPP-seq scoring) | open | |
 | 7. Test and merge `workflow-updates` (user) | open | |
 | Mutation-exclusion decision (keep or drop `-1`) | open (scheduled 2026-12-15) | |
@@ -105,7 +105,7 @@ Use PID2578 first (smallest: 230 mutations × 257 cells). PID2236 also has `bsci
 | 1 Tree | Load PID2578's B-SCITE `output.matrices` → `Tree`. Check that applying `ChainCompression` (or comparing to `clonal_tree.mutations.tsv`/`parents.tsv`) gives consistent genotypes. Print node count, depth, and mutations per node. |
 | 2 Moves | Run ~10k random proposals from the real B-SCITE tree (no likelihood): all trees stay valid, plus acceptance/applicability stats per move. The exact detailed-balance check stays in the unit tests (3 mutations). |
 | 3 Likelihood | Score PID2578 `single_cell.h5ad` (restricted to `mutation_order.txt`): the B-SCITE tree vs random trees vs trees after a few moves. Expect B-SCITE ≫ random. MAP cell attachment vs `bscite/cell_assignment.tsv` (agreement rate / confusion table). Time per evaluation. |
-| 4 Tree→ClonalStructure (after 5) | The B-SCITE tree (compressed) → `ClonalStructure` → existing `CappseqModel.fit(mode="dependent")` on `cappseq_data.h5ad`. Compare the genotypes with `bscite/clonal_structure.h5ad` and the fit with the existing `inscite/` outputs. |
+| 4 Tree→ClonalStructure (after 5) | Script: `dev/tree_scaffold/step4_tree_to_structure.py <library>` (`--skip-fit` for the conversion checks only; `--fit-uncompressed` to also fit the uncompressed tree; `--proportions cells` for proportions from the single-cell assignment). Uses the variants shared by tree, CAPP-seq data and reference, in the CAPP-seq order. **Consistency check (revised 2026-12-15, user decision):** the workflow's compressed clonal tree (`bscite/clonal_tree.{mutations,parents}.tsv`, loaded by a loader inside the script) is converted and compared clone by clone with `bscite/clonal_structure.h5ad`, which the workflow built from the same tree with independent code (`bscite_to_inscite.py`): exact match expected. The uncompressed tree (`output.matrices`) can't be compared with that structure: the compression clusters each chain's mutations by VAF regardless of their order in the chain, so it's a different tree (first run on PID2578: only 87 of 182 clones matched, all mismatches in runs along chains). The uncompressed tree is still converted (timings, clones CAPP-seq can't tell apart: 0 of 230 on PID2578). Fit: reference and converted compressed tree should give practically the same negative log-likelihood (the workflow's `inscite/` holds only plots, so the reference is refitted). |
 | 5 MCMC (before 4) | Short runs on PID2578 started from (a) the B-SCITE tree and (b) a random tree: score traces, iterations/s, and whether (b) approaches the B-SCITE score. MAP cell attachment of the best tree vs `bscite/cell_assignment.tsv` via `map_attachment`. |
 
 ## Design
@@ -271,19 +271,42 @@ JAX/GPU is not used for any of this: the arrays are tiny, and dispatch overhead 
 - `BinaryGenotypeLikelihood` (fd/ad on the `genotype` layer, can be checked against `workflow/scripts/bscite_to_inscite.py:96`): a stub raising `NotImplementedError`.
 
 ### Step 4. Tree → `ClonalStructure` (CAPP-seq reuse) — runs after Step 5
-- `ClonalStructure.with_genotypes(self, *, clone_ids, variant_alleles, total_alleles, relative_proportions)` in `types.py`.
-  - It reuses `self.data.var`/`uns` from a validated template and skips the `var_names` regex and annotation expansion through a private constructor flag.
-  - It re-runs only `X` and the proportion/non-negativity checks.
-  - The clone count may differ from the template.
-  - This replaces the never-implemented `update_allele_counts` stub, which assumed a fixed clone count and in-place mutation of a frozen object. Remove the stub or point it at `with_genotypes`, to be confirmed when we get there.
+- `ClonalStructure.from_genotypes(*, variants, clone_ids, variant_alleles, total_alleles, relative_proportions)` in `types.py` (first written as the method `with_genotypes(self, ...)` on a template structure; reworked 2026-12-15).
+  - **Done (2026-12-15, uncommitted).** It copies `var`/`uns` from a validated variant source and skips the `var_names` regex and annotation expansion by bypassing `__post_init__`.
+  - It re-runs only `X` and the clone checks, plus shape, uniqueness and non-negativity checks of its inputs.
+  - The clone count is free (independent of the source's rows).
+  - Variant allele counts may not exceed total allele counts (user decision, 2026-12-15). The check lives in `ClonalStructure._verify_subclass_specific`, so `from_matrices`, `from_scDNA` and `from_genotypes` all enforce it. It exposed a bug in `from_scDNA` (a square clone × variant table was read transposed by polars), fixed with `orient="row"` and a regression test.
+  - The never-implemented `update_allele_counts` stub is removed (user decision), with its README line.
+  - **Reworked (user decision, 2026-12-15, variant-set split; done):** the variant source no longer has to be a `ClonalStructure`. It is the class method `ClonalStructure.from_genotypes(variants=..., ...)`, where `variants` is any `VariantData` (normally the `CappseqData`; a `SingleCellData` or `ClonalStructure` also works). It uses only the source's `var`, `uns` (copied whole, including e.g. a patient entry) and variant order; the source's rows don't leak into `obs`.
 - New `src/inscite_py/tree_structure.py`:
-  - `TreeToStructure(template)`: every node is a clone, which is natural now that nodes already group mutations. No empty-node handling is needed, since `Tree` forbids them.
+  - `TreeToStructure(variants, *, cache_size=128)` (**done 2026-12-15, uncommitted**; `tests/test_tree_structure.py`, 21 tests): every node is a clone, which is natural now that nodes already group mutations. No empty-node handling is needed, since `Tree` forbids them.
+    - **Variant source (user decision, 2026-12-15):** `variants` is any `VariantData`, normally the CAPP-seq data, built once before the MCMC. No template from an earlier iteration or from B-SCITE is needed, so the first iteration is no special case. See "Variant sets" below.
+    - The output has the variants of T ∩ source, in the source's order (as `CappseqModel` requires). Tree variants missing from the source are dropped with a warning (not an error); source variants not in the tree are left out.
     - The root → row 0 (clone 0, healthy tissue), whether or not it carries mutations. No extra row is prepended (user decision, Step 2 bullet point 4). A mutated root's variants are then non-zero in row 0 and in every other clone.
     - `variant_alleles = genotype_alt`, `total_alleles = genotype_total`, matching `bscite_to_inscite.py:273`.
     - Proportions from attachment counts when given, else uniform.
-    - Small LRU cache keyed on `tree.as_key()`.
-  - `ChainCompression`: an optional pre-step that merges unbranched chains into one node (port of `find_chains`, `compress_bscite_tree.py:91`), for loading B-SCITE trees with one mutation per node.
-  - `attach_cells(lik, tree) -> pd.Series` (cell → clone id), ready for `SingleCellData.set_cell_assignment`.
+    - Small LRU cache keyed on the tree's variant names and `tree.as_key()`, for uniform-proportion results only (calls with a cell assignment aren't cached). A cache hit returns the same object, so returned structures must not be modified in place (documented).
+    - The variant restriction (restricted copy of the source if it has extra variants, tree column per shared variant, the warning) is computed once per tree variant set, so the warning appears once per run, not per tree.
+    - No shared variant at all raises `ValueError`.
+    - **Consistency with the cell assignment (user decision, 2026-12-15):** node `v` becomes clone id `"v"`, the same string `SingleCellModel.assign_cells_by_max_posterior` returns for cells attached to `v`. A test checks that the converted structure's clone ids match that assignment, so cell assignments and clones always line up.
+  - ~~`attach_cells`~~: **dropped (2026-12-15).** `SingleCellModel.assign_cells_by_max_posterior(tree, min_posterior=...)` already returns cell → clone id in the format `SingleCellData.set_cell_assignment` accepts, with uncertain cells left missing.
+  - ~~`ChainCompression`~~: **dropped for now (2026-12-15).** It would merge unbranched chains of B-SCITE trees (port of `find_chains`, `compress_bscite_tree.py:91`). A convenient add-on for later, but far too slow to run inside the MCMC. See Out of scope.
+
+### Variant sets: tree vs single-cell vs CAPP-seq (GitHub issue; split adopted 2026-12-15, user decision)
+The issue: "Once a CappSeqData object and a SingleCellData or ClonalStructure object is loaded, a strategy needs to be found to deal with non-identical variant sets." Three sets: T (the tree's `variant_names`), S (single-cell), C (CAPP-seq).
+
+**Rule: the tree's variant set is the master. Each data source scores only the tree variants it measures; a variant it doesn't measure contributes nothing to that source's likelihood.**
+- Single cells vs tree: already so since Step 3 (tree variants missing from S: warning, scored as zero coverage; S-only variants ignored).
+- CAPP-seq term: restrict the CAPP-seq data and the converted structure to T ∩ C, in the CAPP-seq order. The restricted CAPP-seq data is computed once before the MCMC and doubles as `TreeToStructure`'s variant source. The intersection is fixed for the run, so every tree is scored on the same data.
+- CAPP-seq variants not in the tree are dropped from the CAPP-seq term with a warning listing them. To use them, put them in the tree's variant set so the search places them.
+- Choice of T: single-cell-only inference uses T = S; with joint scoring (Step 6) use T = S ∪ C, as B-SCITE does. C-only variants are then placed by the CAPP-seq term alone.
+
+**Split:**
+- **Step 4 (now):** `ClonalStructure.from_genotypes` and `TreeToStructure` take any `VariantData` as variant source and restrict to T ∩ source, in the source's order, with a warning for tree variants the source lacks.
+- **Step 6 (joint scoring):**
+  - A general `reconcile_variants(capp_data, other)` (revives the commented-out draft in `types.py`): both objects restricted to their shared variants, in the CAPP-seq order, warning about what each side loses. Used by plain `CappseqModel` users and by `CappseqTreeScore`.
+  - It checks that both have the same `uns["reference_genome"]` and raises if not. Matching is by variant id `chr:pos:ref/alt`; normalising indel representations is a bigger job, possibly a separate issue.
+  - **Decision needed before writing `CappseqTreeScore`: clones that CAPP-seq can't tell apart.** After restricting to T ∩ C, a clone whose distinguishing mutations are all missing from C has its parent's CAPP-seq genotype, so its fitness isn't identifiable from CAPP-seq. Options: merge such clones for the CAPP-seq term only (adding up their proportions), or keep them and let the single-cell term and a prior decide. Less frequent with T = S ∪ C, but S-only variants can still cause it.
 
 ### Step 5. `src/inscite_py/tree_search.py`: sampler, prior, CAPP-seq hook — runs before Step 4
 - `TreePrior` Protocol: `log_prior(tree)`.
@@ -330,12 +353,14 @@ Once the sampler works (Step 5), measure real chains on PID2578, then decide whe
 - **`SingleCellModel` as the package's entry point for single-cell inference (user decisions, 2026-11-30).** It is a thin facade in `model.py`, the counterpart of `CappseqModel`. The implementation stays in `sc_likelihood.py` (and the sampler in `tree_search.py`), following the existing `growth.py` / `CappseqModel` split:
   - The constructor simply requires the data and a likelihood: `SingleCellModel(single_cell_data, likelihood)`, frozen. The old "data *or* clonal structure" guard (a simulation use case) is dropped.
   - `log_lik(tree)` and `cell_log_lik(tree)` are thin pass-throughs to the likelihood.
-  - `assign_cells_by_max_likelihood(tree)` works **directly on a `Tree`**, with no Tree → `ClonalStructure` conversion. It uses `map_attachment` and returns a cell → node assignment that `SingleCellData.set_cell_assignment` accepts.
+  - `assign_cells_by_max_posterior(tree)` (renamed from `assign_cells_by_max_likelihood` on 2026-12-15, user decision) works **directly on a `Tree`**, with no Tree → `ClonalStructure` conversion. It takes each cell's most probable node from `attachment_posterior`, leaves cells whose posterior is below `min_posterior` (default 0.2) unassigned, and returns a cell → node assignment that `SingleCellData.set_cell_assignment` accepts.
   - Later, `search_tree(...)` drives the Step 5 MCMC.
   - **Done before Step 5** (user decision, 2026-11-30), so the MCMC is driven through `SingleCellModel` from the start. `search_tree(...)` is then added in Step 5. The rest of Step 6 (exports, docstrings) stays at its place.
 - `__init__.py`: export `Tree` and `MutationTreeMCMC`.
 - Update the "not implemented" docstrings in `model.py` and `cli.py`. `Inscite.search_structure` stays future work.
 - **Joint single-cell + CAPP-seq scoring** (moved here from out of scope, 2026-12-15): implement `CappseqTreeScore` (needs Step 4's `TreeToStructure`) and score trees with `CombinedScore` of `SingleCellTreeScore` and `CappseqTreeScore`.
+  - **Note (2026-12-15, user decision): caching with a cell assignment.** `TreeToStructure` caches only uniform-proportion results; calls with a cell assignment build a new structure every time. Kept that way until this step shows whether it matters. If `CappseqTreeScore` uses proportions from the single-cell assignment for every tree (e.g. with `fix_initial_timepoint`), add a cache keyed on the tree plus the computed proportions (one value per clone, cheap to hash), not on the assignment itself: hashing up to 8,000 cells costs about as much as converting, and keying on the Series object is wrong because it is mutable. The assignment follows from the tree, so the score could compute it once per tree, alongside the single-cell score.
+- **Variant-set reconciliation** (added 2026-12-15, the Step 6 part of "Variant sets" under Step 4): `reconcile_variants(capp_data, other)` with the `reference_genome` check, and the decision on clones CAPP-seq can't tell apart (before `CappseqTreeScore`).
 
 ### Step 7 (last task, done by the user). Test the step-0 workflow commits, then merge `workflow-updates` into `main`
 The step-0 commits were staged per theme in mixed files and haven't been tested on their own. The user:
@@ -374,6 +399,10 @@ All items below are tracked as GitHub issues (2026-12-15), as are the `annotate_
 - A Snakemake rule.
 - scDNA simulation in `SimulationData`.
 
+Not yet a GitHub issue:
+- Normalising variant ids across callers (indel representation) before matching variant sets; see "Variant sets" under Step 4.
+- `ChainCompression` (dropped from Step 4 on 2026-12-15): merging unbranched chains of one-mutation-per-node trees (B-SCITE), as a convenience for loading and comparing such trees outside the MCMC.
+
 ## Tests (one file per module: `tests/test_tree.py`, `test_tree_moves.py`, `test_sc_likelihood.py`, `test_tree_structure.py`, `test_tree_search.py`)
 Follow the existing style: module-level factory functions, no fixtures, `SingleCellData.from_matrices` with pandas frames (as in `tests/test_types.py:51`).
 - `Tree`:
@@ -402,11 +431,12 @@ Follow the existing style: module-level factory functions, no fixtures, `SingleC
   - the attachment prior is included,
   - the true attachment wins on clean simulated data.
 - `TreeToStructure`:
+  - variant source is any `VariantData` (CAPP-seq data in the main case); output in T ∩ source, in the source's order; warning (not error) for tree variants the source lacks,
   - root at row 0,
   - genotypes are correct,
   - the result feeds `CappseqModel(...).binomial_objective` without error,
   - cache hits,
-  - `ChainCompression`.
+  - clone ids match `SingleCellModel.assign_cells_by_max_posterior` on the same tree.
 - Search: on simulated data (5–6 mutations, ~200 cells, depth ~20, fixed seed), the MCMC recovers the true genotype matrix.
 
 ## Verification

@@ -89,7 +89,7 @@ class SingleCellModel:
         """``(n_cells,)`` log-likelihood of each cell given ``tree``."""
         return self.likelihood.cell_log_lik(tree)
 
-    def assign_cells_by_max_likelihood(
+    def assign_cells_by_max_posterior(
         self, tree: Tree, *, min_posterior: float = 0.2
     ) -> pd.Series:
         """Each cell's most probable node of ``tree``, or unassigned if that node's

@@ -630,11 +630,12 @@ def test_n_clones_matches_number_of_obs_rows():
 
 
 # ---------------------------------------------------------------------------
-# ClonalStructure.with_genotypes
+# ClonalStructure.from_genotypes
 # ---------------------------------------------------------------------------
 
 
-def _template() -> ClonalStructure:
+def _source() -> ClonalStructure:
+    """A 2-clone `ClonalStructure` as variant source; any `VariantData` works."""
     total_alleles, variant_alleles = _clonal_structure_matrices()
     return ClonalStructure.from_matrices(
         total_alleles=total_alleles,
@@ -644,7 +645,7 @@ def _template() -> ClonalStructure:
 
 
 def _three_clone_genotypes() -> dict:
-    """Genotypes over the template's variants, with a different clone count (3)."""
+    """Genotypes over the source's variants, with a different clone count (3)."""
     return {
         "clone_ids": ["0", "1", "2"],
         "variant_alleles": np.array([[0, 0], [1, 0], [1, 1]]),
@@ -653,10 +654,10 @@ def _three_clone_genotypes() -> dict:
     }
 
 
-def test_with_genotypes_equals_a_structure_built_from_matrices():
+def test_from_genotypes_equals_a_structure_built_from_matrices():
     genotypes = _three_clone_genotypes()
 
-    result = _template().with_genotypes(**genotypes)
+    result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
 
     def frame(values):
         df = pd.DataFrame(values, columns=VARIANT_NAMES)
@@ -682,40 +683,40 @@ def test_with_genotypes_equals_a_structure_built_from_matrices():
     assert result.data.uns["reference_genome"] == "hg38"
 
 
-def test_with_genotypes_keeps_the_templates_extra_annotation():
+def test_from_genotypes_keeps_the_sources_extra_annotation():
     """Extra var columns (e.g. a gene annotation) and uns entries come from the
-    template unchanged."""
-    template = _template()
-    template.data.var["gene"] = ["GENE_A", "GENE_B"]
-    template.data.uns["source"] = "bscite"
+    source unchanged."""
+    source = _source()
+    source.data.var["gene"] = ["GENE_A", "GENE_B"]
+    source.data.uns["source"] = "bscite"
 
-    result = template.with_genotypes(**_three_clone_genotypes())
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
 
     assert result.data.var["gene"].tolist() == ["GENE_A", "GENE_B"]
     assert result.data.uns["source"] == "bscite"
 
 
-def test_with_genotypes_leaves_the_template_unchanged():
-    template = _template()
-    obs, var = template.data.obs.copy(), template.data.var.copy()
-    layers = {k: np.array(v, copy=True) for k, v in template.data.layers.items()}
+def test_from_genotypes_leaves_the_source_unchanged():
+    source = _source()
+    obs, var = source.data.obs.copy(), source.data.var.copy()
+    layers = {k: np.array(v, copy=True) for k, v in source.data.layers.items()}
 
-    result = template.with_genotypes(**_three_clone_genotypes())
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
     result.data.layers["variant_alleles"][0, 0] = 2
     result.data.var["gene"] = ["X", "Y"]
     result.data.uns["reference_genome"] = "changed"
 
-    pd.testing.assert_frame_equal(template.data.obs, obs)
-    pd.testing.assert_frame_equal(template.data.var, var)
+    pd.testing.assert_frame_equal(source.data.obs, obs)
+    pd.testing.assert_frame_equal(source.data.var, var)
     for name, values in layers.items():
-        np.testing.assert_array_equal(template.data.layers[name], values)
-    assert template.data.uns["reference_genome"] == "hg38"
+        np.testing.assert_array_equal(source.data.layers[name], values)
+    assert source.data.uns["reference_genome"] == "hg38"
 
 
-def test_with_genotypes_copies_its_input_arrays():
+def test_from_genotypes_copies_its_input_arrays():
     genotypes = _three_clone_genotypes()
 
-    result = _template().with_genotypes(**genotypes)
+    result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
     genotypes["variant_alleles"][:] = 0
     genotypes["total_alleles"][:] = 9
 
@@ -725,11 +726,11 @@ def test_with_genotypes_copies_its_input_arrays():
     np.testing.assert_array_equal(result.data.layers["total_alleles"], 2)
 
 
-def test_with_genotypes_renormalizes_proportions_like_from_matrices(caplog):
+def test_from_genotypes_renormalizes_proportions_like_from_matrices(caplog):
     genotypes = {**_three_clone_genotypes(), "relative_proportions": [2.0, 1.0, 1.0]}
 
     with caplog.at_level(logging.WARNING):
-        result = _template().with_genotypes(**genotypes)
+        result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
 
     assert "renormalizing" in caplog.text
     assert result.data.obs["relative_proportions"].tolist() == pytest.approx(
@@ -751,9 +752,54 @@ def test_with_genotypes_renormalizes_proportions_like_from_matrices(caplog):
         ({"variant_alleles": np.array([[0, 0], [3, 0], [1, 1]])}, "exceed"),
     ],
 )
-def test_with_genotypes_rejects_inconsistent_input(change, match):
+def test_from_genotypes_rejects_inconsistent_input(change, match):
     with pytest.raises(ValueError, match=match):
-        _template().with_genotypes(**{**_three_clone_genotypes(), **change})
+        ClonalStructure.from_genotypes(
+            variants=_source(), **{**_three_clone_genotypes(), **change}
+        )
+
+
+def _cappseq_source() -> CappseqData:
+    total = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], **{v: [100, 100] for v in VARIANT_NAMES}}
+    )
+    variant = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], **{v: [10, 20] for v in VARIANT_NAMES}}
+    )
+    return CappseqData.from_matrices(
+        total_alleles=total, variant_alleles=variant, reference_genome="hg38"
+    )
+
+
+def _single_cell_source() -> SingleCellData:
+    total_alleles, variant_alleles = _single_cell_matrices()
+    return SingleCellData.from_matrices(
+        total_alleles=total_alleles,
+        variant_alleles=variant_alleles,
+        reference_genome="hg38",
+    )
+
+
+@pytest.mark.parametrize("make_source", [_cappseq_source, _single_cell_source, _source])
+def test_from_genotypes_accepts_any_variant_data_as_source(make_source):
+    """Only the source's variant annotation, variant order and uns are used; its own
+    rows (time points, cells, clones) and their annotation are not."""
+    source = make_source()
+    source.data.var["gene"] = ["GENE_A", "GENE_B"]
+    source.data.uns["patient"] = "P1"
+
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
+
+    assert isinstance(result, ClonalStructure)
+    assert list(result.variant_names) == list(source.variant_names)
+    pd.testing.assert_frame_equal(result.data.var, source.data.var)
+    assert result.data.uns["reference_genome"] == "hg38"
+    assert result.data.uns["patient"] == "P1"
+    assert list(result.data.obs.columns) == ["clone_ids", "relative_proportions"]
+    assert list(result.data.obs_names) == ["0", "1", "2"]
+    np.testing.assert_array_equal(
+        result.data.layers["variant_alleles"], [[0, 0], [1, 0], [1, 1]]
+    )
 
 
 # ---------------------------------------------------------------------------

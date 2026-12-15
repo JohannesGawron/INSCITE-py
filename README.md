@@ -136,8 +136,10 @@ running the `docs` task above.
   proposal) is designed but not built — see `cli.py`'s module docstring for the
   pieces this would need (`ClonalDynamics`, `CellAssignment`, `StructureSample`,
   `ClonalStructureSampler`), none of which exist yet.
-- **`SingleCellModel`** (assigning single cells to clones via a likelihood model) is
-  an early scaffold; `assign_cells_by_max_likelihood` raises `NotImplementedError`.
+- **`SingleCellModel`** (single-cell inference on mutation trees) is a scaffold:
+  `assign_cells_by_max_posterior` assigns each cell to its most probable node of a
+  `Tree` and leaves weakly supported cells unassigned, and `search_tree` runs a
+  single-cell-only MCMC; the CAPP-seq term of the tree search is not wired in yet.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.

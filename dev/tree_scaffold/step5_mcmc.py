@@ -93,7 +93,7 @@ else:
 
 bscite_log_lik = model.log_lik(bscite_tree)
 print(f"B-SCITE tree log-likelihood: {bscite_log_lik:.1f}\n")
-bscite_assignment = model.assign_cells_by_max_likelihood(bscite_tree)
+bscite_assignment = model.assign_cells_by_max_posterior(bscite_tree)
 if args.out_dir is not None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     bscite_tree.plot_tree(args.out_dir / "bscite.gv")
@@ -142,7 +142,7 @@ for label, initial in starts.items():
         print(
             f"  node genotypes shared with the B-SCITE tree: {shared} of {bscite_tree.n_nodes}"
         )
-    best_assignment = model.assign_cells_by_max_likelihood(result.best_tree)
+    best_assignment = model.assign_cells_by_max_posterior(result.best_tree)
     same = (
         result.best_tree.genotype_alt[best_assignment.astype(int).to_numpy()]
         == bscite_tree.genotype_alt[bscite_assignment.astype(int).to_numpy()]
