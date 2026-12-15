@@ -32,7 +32,7 @@ User decisions:
 - Branch: a local feature branch `tree-scaffold`, created from `main` *after* Step 0, in the repo on the Euler mount. Commit locally only; never push without asking.
 
 ## Status (2026-12-15)
-Branch `tree-scaffold`, 18 local commits on top of `main`, none pushed.
+Branch `tree-scaffold`, 20 local commits on top of `main`, none pushed.
 
 | Step | State | Commits |
 |---|---|---|
@@ -44,12 +44,20 @@ Branch `tree-scaffold`, 18 local commits on top of `main`, none pushed.
 | `SingleCellModel` (from Step 6) | done | `e462be0` |
 | 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
 | Walkthrough of likelihood, wiring, sampler | done (2026-12-15); fixes from it: no `log(0)` in the acceptance test, uncertain cells left unassigned (`min_posterior`, default 0.2) | `bbd398f`, `1fef325` |
-| **4. Tree → `ClonalStructure`** | **code done, real-data check open** (started 2026-12-15; uncommitted). Bullet point 1: `ClonalStructure.from_genotypes` (variant source: any `VariantData`), alt ≤ total check in every `ClonalStructure`, `update_allele_counts` stub removed, fix for `from_scDNA` reading square clone × variant tables transposed. Bullet point 2: `tree_structure.TreeToStructure` (variant-set rule, LRU cache). Also `assign_cells_by_max_likelihood` renamed to `assign_cells_by_max_posterior`. `attach_cells` and `ChainCompression` dropped. Real-data script `dev/tree_scaffold/step4_tree_to_structure.py` written, tested on synthetic data only | |
+| 4. Tree → `ClonalStructure` | done (2026-12-15), real-data check passed on PID2578. Bullet point 1: `ClonalStructure.from_genotypes` (variant source: any `VariantData`), alt ≤ total check in every `ClonalStructure`, `update_allele_counts` stub removed, fix for `from_scDNA` reading square clone × variant tables transposed. Bullet point 2: `tree_structure.TreeToStructure` (variant-set rule, LRU cache). Also `assign_cells_by_max_likelihood` renamed to `assign_cells_by_max_posterior`. `attach_cells` and `ChainCompression` dropped. Check script `dev/tree_scaffold/step4_tree_to_structure.py` (not yet committed) | `b8799ed`, `edd0f74` |
 | Rest of 6 (exports, docstrings, joint single-cell + CAPP-seq scoring) | open | |
 | 7. Test and merge `workflow-updates` (user) | open | |
 | Mutation-exclusion decision (keep or drop `-1`) | open (scheduled 2026-12-15) | |
 | 8. Direction-flip move with root-relative likelihoods, and dimension-changing moves | bullet points 1–2 done, 3–5 open (added 2026-12-15) | |
 | JAX decision | after Step 8 (moved 2026-12-15) | |
+
+Findings from the Step 4 real-data check (PID2578, 2026-12-15):
+- The converted compressed B-SCITE tree (`bscite/clonal_tree.{mutations,parents}.tsv`) matches `bscite/clonal_structure.h5ad` exactly: 182 of 182 clones, same order, all totals 2. All 230 tree variants are in the CAPP-seq data (which has 242).
+- The uncompressed tree (`output.matrices`) is not comparable with that structure: the workflow's compression clusters each chain's mutations by bulk VAF regardless of their order in the chain and orders the clusters by VAF, so the compressed tree reorders chains (first comparison: 87 of 182 clones matched, mismatches in runs along chains).
+- No clone has its parent's CAPP-seq genotype (0 of 181 compressed, 0 of 230 uncompressed), so the Step 6 question of clones CAPP-seq can't tell apart doesn't arise for PID2578.
+- Conversion costs ~1.4 ms per tree (182–231 clones × 230 variants); a cached tree ~5 µs.
+- `CappseqModel.fit(mode="dependent")` gives identical results on the reference and on the converted compressed tree (nll 39982.94, relative fitness 0.745 / 1.007 / 1.238 min / median / max). The 48.6 s vs 0.6 s is JAX compilation on the first fit.
+- **Finding to check before Step 6's `CappseqTreeScore`:** neither dependent fit converged (`success False`, "Positive directional derivative for linesearch", 181 fitness parameters, `--n-restarts 1`). This is a property of `CappseqModel.fit` at this size, not of Step 4 (the reference fails the same way), and likely affects the workflow's existing `inscite/` fits too. Options: more restarts, rescaled parameters, another optimizer.
 
 Findings from the first real run (PID2578: 1,852 cells, 255 mutations):
 - Only ~31 of B-SCITE's 255 mutations are in `single_cell.h5ad`. The final `bscite/mutation_order.txt` is the CAPP-seq-filtered union of both panels, so most mutations carry no single-cell signal. For single-cell-only inference, use the scDNA variant set (`bscite/scdna/mutation_order.txt`); for B-SCITE's set, the CAPP-seq term (Step 4 + `CappseqTreeScore`) is needed.
