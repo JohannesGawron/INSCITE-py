@@ -32,7 +32,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Self, cast
+from typing import TYPE_CHECKING, ClassVar, Self, TypeVar, cast
 
 import anndata as ad
 import jax.numpy as jnp
@@ -1131,54 +1131,197 @@ class ClonalStructure(VariantData):
         return result
 
 
-# NOTE: intentionally commented out for now; kept as draft code for later reuse.
-# def reconcile_variants(
-#     reads: CappseqData, structure: ClonalStructure
-# ) -> tuple[CappseqData, ClonalStructure]:
-#     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
-#
-#     `reads` and `structure` are typically produced independently and may not cover the same
-#     variants; anything not shared by both is dropped, with a warning. Intended as a
-#     one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
-#     (see module docstring) — not something to repeat every time a new `ClonalStructure`
-#     is derived later (e.g. from successive mutation-tree proposals in a search): the
-#     variant panel is meant to be fixed once here, and stay fixed for the life of
-#     whatever holds onto the resulting `CappseqData`.
-#
-#     Raises:
-#         ValueError: if `reads` and `structure` share no variants at all.
-#     """
-#     reads_variants = set(reads.variant_names)
-#     structure_variants = set(structure.variant_names)
-#     shared_variants = reads_variants & structure_variants
-#     if not shared_variants:
-#         raise ValueError(
-#             "no variants are shared between the read-count data and the clonal structure"
-#         )
-#
-#     dropped_variants = (reads_variants | structure_variants) - shared_variants
-#     if dropped_variants:
-#         logger.warning(
-#             "Dropping %d variant(s) not present in both the read-count data and the "
-#             "clonal structure: %s",
-#             len(dropped_variants),
-#             sorted(dropped_variants),
-#         )
-#
-#     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
-#     reads = CappseqData(
-#         depths=reads.depths.filter(keep).sort(_VARIANT_COL),
-#         supporting_reads=reads.supporting_reads.filter(keep).sort(_VARIANT_COL),
-#         vafs=reads.vafs.filter(keep).sort(_VARIANT_COL),
-#         pseudotime_points=reads.pseudotime_points,
-#     )
-#     structure = ClonalStructure(
-#         alt_allele_matrix=structure.data.layers[_LAYER_VARIANT_ALLELES].filter(keep).sort(_VARIANT_COL),
-#         allele_count_matrix=structure.data.layers[_LAYER_TOTAL_ALLELES].filter(keep).sort(
-#             _VARIANT_COL
-#         ),
-#     )
-#     return reads, structure
+_D = TypeVar("_D", bound=VariantData)
+
+_CHROMOSOME_RANK = {
+    **{str(i): i for i in range(1, 23)},
+    "X": 23,
+    "Y": 24,
+    "M": 25,
+    "MT": 25,
+}
+
+
+def _genomic_position_key(variant: str) -> tuple[int, int, str, str]:
+    """Sort key for a variant id: chromosome (1-22, X, Y, M/MT), position, ref, alt."""
+    match = _VARIANT_ID_PATTERN.match(variant)
+    if match is None:  # every VariantData's var_names are validated on construction
+        raise ValueError(f"Not a valid variant id: {variant!r}")
+    return (
+        _CHROMOSOME_RANK[match.group("chr").upper()],
+        int(match.group("pos")),
+        match.group("ref").upper(),
+        match.group("alt").upper(),
+    )
+
+
+def _sorted_variants(variants: set[str]) -> list[str]:
+    """`variants` sorted by genomic position (`_genomic_position_key`)."""
+    return sorted(variants, key=_genomic_position_key)
+
+
+def _restricted(data: _D, variants: list[str]) -> _D:
+    """A copy of `data` over exactly `variants`, which it must all have, in that
+    order; rebuilt through its constructor, so `X` and the checks are redone."""
+    return type(data)(data.data[:, variants].copy())
+
+
+def _padded(data: _D, variants: list[str]) -> _D:
+    """A copy of `data` over `variants`, in that order: its own variants keep their
+    values; the others get zero coverage (0 in `_LAYER_TOTAL_ALLELES` and
+    `_LAYER_VARIANT_ALLELES`) and missing values (NaN) in every other layer, `var`
+    column and `varm` entry. `obs`, `obsm` and `uns` are copied unchanged.
+    """
+    adata = data.data
+    own_index = {name: j for j, name in enumerate(adata.var_names)}
+    source = np.array([own_index.get(name, -1) for name in variants])
+    measured = source >= 0
+
+    def widen(matrix: np.ndarray, fill: float, *, axis: int) -> np.ndarray:
+        """`matrix` with its variant axis (`axis`) laid out as `variants`."""
+        values = np.asarray(matrix)
+        dtype = values.dtype if fill == 0 else np.result_type(values.dtype, np.float64)
+        shape = list(values.shape)
+        shape[axis] = len(variants)
+        out = np.full(shape, fill, dtype=dtype)
+        if axis == 1:
+            out[:, measured] = values[:, source[measured]]
+        else:
+            out[measured] = values[source[measured]]
+        return out
+
+    layers = {
+        name: widen(
+            values,
+            0 if name in (_LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES) else np.nan,
+            axis=1,
+        )
+        for name, values in adata.layers.items()
+    }
+    varm: dict[str, object] = {}
+    for name, values in adata.varm.items():
+        if isinstance(values, pd.DataFrame):
+            table = values.copy()
+            table.index = adata.var_names
+            varm[name] = table.reindex(variants)
+        else:
+            varm[name] = widen(values, np.nan, axis=0)
+
+    padded = ad.AnnData(
+        X=None,
+        obs=adata.obs.copy(),
+        var=adata.var.reindex(variants),
+        layers=layers,
+        varm=varm,
+        obsm={name: np.array(values, copy=True) for name, values in adata.obsm.items()},
+        uns=copy.deepcopy(dict(adata.uns)),
+    )
+    return type(data)(padded)
+
+
+def _log_uncovered(
+    variants: list[str], *, measured_by: str, missing_in: str, action: str
+) -> None:
+    """Warn about the `variants` that `measured_by` has but `missing_in` lacks."""
+    if variants:
+        logger.warning(
+            "%d variant(s) of the %s are not covered by the %s and are %s: %s",
+            len(variants),
+            measured_by,
+            missing_in,
+            action,
+            variants,
+        )
+
+
+def reconcile_variants(
+    capp_data: CappseqData, other: "SingleCellData | ClonalStructure"
+) -> "tuple[CappseqData, SingleCellData | ClonalStructure]":
+    """Bring CAPP-seq data and a second object onto one common variant set.
+
+    - **With single-cell data** (two technologies measuring variants): the union of
+      their variants. Each data set is padded with zero coverage (0 total and 0 alt
+      reads) for the variants only the other one measured, so they contribute
+      nothing to its likelihood; other layers, extra `var` columns and `varm`
+      entries get missing values (NaN) there.
+    - **With a clonal structure**: the shared variants only. `CappseqModel` needs
+      both over the same variants, and padding a structure would mean inventing
+      genotypes for variants it doesn't describe.
+
+    Either way the variants come sorted by genomic position (chromosome 1-22, X, Y,
+    M/MT, then position), a warning lists the variants one side doesn't cover, and
+    both results are new objects (the inputs are left unchanged). Matching is by
+    variant id (`chr<chrom>:<pos>:<ref>/<alt>`); differently written ids of the same
+    variant (e.g. indels) are not recognised as equal.
+
+    Args:
+        capp_data: The CAPP-seq data.
+        other: A `SingleCellData` or `ClonalStructure`.
+
+    Returns:
+        `(capp_data, other)` over the common variant set, each of its input's type.
+
+    Raises:
+        TypeError: if `other` is neither a `SingleCellData` nor a `ClonalStructure`.
+        ValueError: if the two have different `uns["reference_genome"]` entries, or
+            share no variant.
+    """
+    if not isinstance(other, (SingleCellData, ClonalStructure)):
+        raise TypeError(
+            "other must be a SingleCellData or ClonalStructure, got "
+            f"{type(other).__name__}."
+        )
+    capp_genome = capp_data.data.uns.get(_UNS_REFERENCE_GENOME)
+    other_genome = other.data.uns.get(_UNS_REFERENCE_GENOME)
+    if capp_genome != other_genome:
+        raise ValueError(
+            f"The two have different {_UNS_REFERENCE_GENOME} entries: CAPP-seq data "
+            f"{capp_genome!r}, {type(other).__name__} {other_genome!r}."
+        )
+
+    capp_variants, other_variants = (
+        set(capp_data.variant_names),
+        set(other.variant_names),
+    )
+    shared = capp_variants & other_variants
+    if not shared:
+        raise ValueError(
+            "No variant is shared between the CAPP-seq data and the "
+            f"{type(other).__name__}."
+        )
+    capp_only = _sorted_variants(capp_variants - other_variants)
+    other_only = _sorted_variants(other_variants - capp_variants)
+
+    if isinstance(other, ClonalStructure):
+        _log_uncovered(
+            capp_only,
+            measured_by="CAPP-seq data",
+            missing_in="clonal structure",
+            action="dropped",
+        )
+        _log_uncovered(
+            other_only,
+            measured_by="clonal structure",
+            missing_in="CAPP-seq data",
+            action="dropped",
+        )
+        variants = _sorted_variants(shared)
+        return _restricted(capp_data, variants), _restricted(other, variants)
+
+    _log_uncovered(
+        capp_only,
+        measured_by="CAPP-seq data",
+        missing_in="single-cell data",
+        action="padded with zero coverage there",
+    )
+    _log_uncovered(
+        other_only,
+        measured_by="single-cell data",
+        missing_in="CAPP-seq data",
+        action="padded with zero coverage there",
+    )
+    variants = _sorted_variants(capp_variants | other_variants)
+    return _padded(capp_data, variants), _padded(other, variants)
 
 
 @dataclass(frozen=True)

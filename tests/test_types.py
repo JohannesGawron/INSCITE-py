@@ -19,6 +19,7 @@ from inscite_py.types import (
     ClonalStructure,
     SingleCellData,
     anndata_matrix_to_polars,
+    reconcile_variants,
 )
 
 VARIANT_NAMES = ["chr1:100:C/T", "chr1:200:A/G"]
@@ -947,3 +948,230 @@ def test_clonal_evolution_rejects_inconsistent_n_clones_across_provided_fields()
         ClonalEvolution(
             relative_fitness=np.array([1.2]), clonal_fractions=np.zeros((5, 3))
         )
+
+
+# ---------------------------------------------------------------------------
+# reconcile_variants
+# ---------------------------------------------------------------------------
+# Two data sets (CappseqData + SingleCellData): union of their variants, each padded
+# with zero coverage where it didn't measure a variant. CappseqData + ClonalStructure:
+# the shared variants only (CappseqModel needs both over the same variants, and a
+# structure can't be padded without inventing genotypes). Both cases: sorted by
+# genomic position (chromosome 1-22, X, Y, M/MT, then position), a warning about the
+# variants one side doesn't cover, and errors on different reference genomes or no
+# shared variant.
+
+V_CHR1_20 = "chr1:20:A/C"
+V_CHR1_100 = "chr1:100:C/T"
+V_CHR2 = "chr2:50:A/G"
+V_CHR10 = "chr10:5:G/A"
+V_CHRX = "chrX:7:T/C"
+
+
+def _capp_over(names, reference_genome="hg19") -> CappseqData:
+    """2 time points; variant j has depth 100 + j and j + 1 alt reads."""
+    n = len(names)
+    total = pd.DataFrame([[100 + j for j in range(n)]] * 2, columns=names)
+    alt = pd.DataFrame([[j + 1 for j in range(n)]] * 2, columns=names)
+    for df in (total, alt):
+        df.insert(0, "pseudotime_points", [0.0, 1.0])
+    capp = CappseqData.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+    capp.data.var["gene"] = [f"GENE_{name}" for name in names]
+    return capp
+
+
+def _cells_over(names, reference_genome="hg19") -> SingleCellData:
+    """2 cells (assigned to clones), a genotype layer and a per-variant varm table,
+    like the workflow's single_cell.h5ad; variant j has depth 10 + j and j alt
+    reads."""
+    n = len(names)
+    total = pd.DataFrame([[10 + j for j in range(n)]] * 2, columns=names)
+    alt = pd.DataFrame([list(range(n))] * 2, columns=names)
+    for df in (total, alt):
+        df.insert(0, "cell_ids", ["cellA", "cellB"])
+    cells = SingleCellData.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+    cells.set_cell_assignment(pd.Series(["c1", "c2"], index=["cellA", "cellB"]))
+    cells.data.layers["genotype"] = np.ones((2, n), dtype=np.int8)
+    cells.data.varm["clonal_copy_numbers"] = pd.DataFrame(
+        {"c1": [2.0] * n, "c2": [3.0] * n}, index=list(names)
+    )
+    return cells
+
+
+def _structure_over(names, reference_genome="hg19") -> ClonalStructure:
+    """2 clones; clone c1 carries every variant."""
+    n = len(names)
+    total = pd.DataFrame([[2] * n] * 2, columns=names)
+    alt = pd.DataFrame([[0] * n, [1] * n], columns=names)
+    for df in (total, alt):
+        df.insert(0, "clone_ids", ["c0", "c1"])
+        df.insert(1, "relative_proportions", [0.5, 0.5])
+    return ClonalStructure.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+
+
+def _column(data, layer, name):
+    return np.asarray(data.data.layers[layer])[:, list(data.variant_names).index(name)]
+
+
+UNION_ORDER = [V_CHR1_20, V_CHR1_100, V_CHR2, V_CHR10, V_CHRX]
+
+
+def test_reconcile_variants_unions_two_data_sets_sorted_by_genomic_position():
+    """chr10 sorts after chr2 (by number, not as text), chrX after the autosomes,
+    and two variants on chr1 by position."""
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    assert isinstance(capp_out, CappseqData)
+    assert isinstance(cells_out, SingleCellData)
+    assert list(capp_out.variant_names) == UNION_ORDER
+    assert list(cells_out.variant_names) == UNION_ORDER
+
+
+def test_reconcile_variants_keeps_measured_counts_and_pads_with_zero_coverage():
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    # Measured variants keep their counts (capp: V_CHR10 was column 0, V_CHRX 2).
+    np.testing.assert_array_equal(_column(capp_out, "total_alleles", V_CHR10), 100)
+    np.testing.assert_array_equal(_column(capp_out, "variant_alleles", V_CHRX), 3)
+    np.testing.assert_array_equal(_column(cells_out, "total_alleles", V_CHR1_20), 12)
+    np.testing.assert_array_equal(_column(cells_out, "variant_alleles", V_CHR2), 0)
+    # Variants the other technology measured are zero coverage.
+    for name in (V_CHR1_20, V_CHR2):
+        np.testing.assert_array_equal(_column(capp_out, "total_alleles", name), 0)
+        np.testing.assert_array_equal(_column(capp_out, "variant_alleles", name), 0)
+    for name in (V_CHR10, V_CHRX):
+        np.testing.assert_array_equal(_column(cells_out, "total_alleles", name), 0)
+        np.testing.assert_array_equal(_column(cells_out, "variant_alleles", name), 0)
+
+
+def test_reconcile_variants_keeps_rows_and_annotation_of_both_data_sets():
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    pd.testing.assert_frame_equal(capp_out.data.obs, capp.data.obs)
+    pd.testing.assert_frame_equal(cells_out.data.obs, cells.data.obs)
+    assert capp_out.data.uns["reference_genome"] == "hg19"
+    assert cells_out.data.uns["reference_genome"] == "hg19"
+    # chr/pos/ref/alt are filled in for every variant, padded ones included.
+    assert capp_out.data.var["chr"].tolist() == ["1", "1", "2", "10", "X"]
+    assert capp_out.data.var["pos"].tolist() == [20, 100, 50, 5, 7]
+    # Extra annotation is kept for measured variants and missing for padded ones.
+    gene = capp_out.data.var["gene"]
+    assert gene[V_CHR10] == f"GENE_{V_CHR10}"
+    assert pd.isna(gene[V_CHR2])
+
+
+def test_reconcile_variants_pads_other_layers_and_varm_with_missing_values():
+    """The genotype layer and per-variant varm tables of real single-cell data get
+    missing values (NaN) for padded variants, not invented values."""
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    _, cells_out = reconcile_variants(capp, cells)
+
+    genotype = _column(cells_out, "genotype", V_CHR1_100)
+    np.testing.assert_array_equal(genotype, 1)
+    assert np.isnan(_column(cells_out, "genotype", V_CHR10)).all()
+    copy_numbers = cells_out.data.varm["clonal_copy_numbers"]
+    assert list(copy_numbers.index) == UNION_ORDER
+    assert copy_numbers.loc[V_CHR2, "c2"] == 3.0
+    assert copy_numbers.loc[[V_CHR10, V_CHRX]].isna().all().all()
+
+
+def test_reconcile_variants_warns_about_variants_the_other_technology_misses(caplog):
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        reconcile_variants(capp, cells)
+
+    for name in (V_CHR10, V_CHRX, V_CHR2, V_CHR1_20):
+        assert name in caplog.text
+    assert V_CHR1_100 not in caplog.text
+
+
+def test_reconcile_variants_sorts_without_warning_when_the_variant_sets_agree(caplog):
+    capp, cells = _capp_over([V_CHR2, V_CHR1_100]), _cells_over([V_CHR1_100, V_CHR2])
+
+    with caplog.at_level(logging.WARNING):
+        capp_out, cells_out = reconcile_variants(capp, cells)
+
+    assert list(capp_out.variant_names) == [V_CHR1_100, V_CHR2]
+    assert list(cells_out.variant_names) == [V_CHR1_100, V_CHR2]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_reconcile_variants_restricts_a_clonal_structure_to_the_shared_variants(
+    caplog,
+):
+    capp = _capp_over([V_CHR10, V_CHR1_100, V_CHRX])
+    structure = _structure_over([V_CHR2, V_CHR1_100, V_CHR10])
+
+    with caplog.at_level(logging.WARNING):
+        capp_out, structure_out = reconcile_variants(capp, structure)
+
+    assert isinstance(structure_out, ClonalStructure)
+    assert list(capp_out.variant_names) == [V_CHR1_100, V_CHR10]
+    assert list(structure_out.variant_names) == [V_CHR1_100, V_CHR10]
+    np.testing.assert_array_equal(_column(capp_out, "total_alleles", V_CHR10), 100)
+    np.testing.assert_array_equal(
+        _column(structure_out, "variant_alleles", V_CHR10), [0, 1]
+    )
+    pd.testing.assert_frame_equal(structure_out.data.obs, structure.data.obs)
+    for name in (V_CHRX, V_CHR2):  # dropped from one side each
+        assert name in caplog.text
+
+
+def test_reconcile_variants_leaves_its_inputs_unchanged():
+    capp, cells = _capp_over([V_CHR10, V_CHR1_100]), _cells_over([V_CHR2, V_CHR1_100])
+    capp_names, cells_names = list(capp.variant_names), list(cells.variant_names)
+
+    reconcile_variants(capp, cells)
+
+    assert list(capp.variant_names) == capp_names
+    assert list(cells.variant_names) == cells_names
+    assert np.asarray(capp.data.layers["total_alleles"]).shape == (2, 2)
+
+
+@pytest.mark.parametrize("make_other", [_cells_over, _structure_over])
+def test_reconcile_variants_rejects_different_reference_genomes(make_other):
+    capp = _capp_over([V_CHR1_100], reference_genome="hg19")
+    other = make_other([V_CHR1_100], reference_genome="hg38")
+
+    with pytest.raises(ValueError, match="reference_genome"):
+        reconcile_variants(capp, other)
+
+
+@pytest.mark.parametrize("make_other", [_cells_over, _structure_over])
+def test_reconcile_variants_rejects_variant_sets_without_a_shared_variant(make_other):
+    with pytest.raises(ValueError, match="shared"):
+        reconcile_variants(_capp_over([V_CHR1_100]), make_other([V_CHR2]))
+
+
+def test_reconcile_variants_rejects_other_kinds_of_data():
+    with pytest.raises(TypeError, match="SingleCellData or ClonalStructure"):
+        reconcile_variants(_capp_over([V_CHR1_100]), _capp_over([V_CHR1_100]))

@@ -8,23 +8,32 @@ Hastings correction, ``Proposal.log_hastings``) and accepts it with
 
 so the chain's stationary distribution is proportional to
 ``exp(score / T + log_prior)``. The score is the log-likelihood-like target
-(``SingleCellTreeScore``; ``CappseqTreeScore`` is a stub for the CAPP-seq term;
+(``SingleCellTreeScore``; ``CappseqTreeScore`` for CAPP-seq data, profiled over
+free clone fractions;
 ``CombinedScore`` adds weighted terms); the prior is a ``TreePrior``
 (``UniformTreePrior`` for now). Scores may keep state for incremental updates.
 """
 
+import logging
 import math
 from abc import ABC, abstractmethod
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+from scipy.special import gammaln
 
 from inscite_py.sc_likelihood import SingleCellLikelihood
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import MoveSet, Proposal
+from inscite_py.types import _LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES
+
+if TYPE_CHECKING:
+    from inscite_py.types import CappseqData
 
 __all__ = [
     "CappseqTreeScore",
@@ -35,7 +44,10 @@ __all__ = [
     "TreeScore",
     "TreeSearchResult",
     "UniformTreePrior",
+    "profile_clone_fractions",
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class TreePrior(ABC):
@@ -122,21 +134,245 @@ class SingleCellTreeScore(TreeScore):
         return self.likelihood.accept_state(state, pending)  # type: ignore[attr-defined]
 
 
-class CappseqTreeScore(TreeScore):
-    """Hook for scoring a tree on longitudinal CAPP-seq data. Not implemented.
+# CappseqModel's VAF scaling (``p -> p (1 - 2 eps) + eps``), so log(0) never occurs
+# and the score uses the same likelihood as the later dependent fit.
+_VAF_EPS = 1e-7
 
-    Intended design: convert the tree to a ``ClonalStructure`` (Step 4), fit
-    ``CappseqModel(...).fit(mode="dependent")`` on the CAPP-seq data, and score
-    the tree by the fit's negative objective. Combine it with the single-cell
-    score through ``CombinedScore``.
+
+def profile_clone_fractions(
+    clone_vafs: np.ndarray,
+    alt: np.ndarray,
+    depth: np.ndarray,
+    *,
+    initial: np.ndarray | None = None,
+    tol: float = 1e-10,
+    max_iterations: int = 20_000,
+) -> tuple[float, np.ndarray]:
+    """Maximise the CAPP-seq binomial log-likelihood over free clone fractions.
+
+    At time point ``t`` the expected VAF of variant ``j`` is
+    ``p_tj = sum_k f_kt * clone_vafs[k, j]``, scaled like ``CappseqModel``'s
+    (``p (1 - 2 eps) + eps``, eps = 1e-7), and the reads are
+    ``Binomial(depth_tj, p_tj)``. The fractions of each time point lie on the
+    simplex and are maximised independently; no growth model links the time points.
+    Entries with zero (or missing) depth contribute 0.
+
+    The log-likelihood is concave in the fractions (the VAFs are linear in them), so
+    the maximum value is unique, even where the fractions aren't. Each time point is
+    a mixture-proportion problem: an alt read has likelihood ``(V f)_j``, a ref read
+    ``1 - (V f)_j``. With ``W`` reads in total, maximising
+    ``sum_reads log(likelihood) - W sum_k f_k`` over ``f >= 0`` alone has the same
+    maximiser, and its optimality conditions force ``sum_k f_k = 1``. That
+    bound-constrained form is solved with L-BFGS-B (``scipy.optimize``), with
+    analytic gradients. It was the fastest of plain EM, SQUAREM-accelerated EM, an
+    interior-point Newton method and L-BFGS-B that reached the maximum in a benchmark
+    at 182 clones x 230 variants x 6 time points (2026-12-15); looser tolerances
+    left gaps of several log-likelihood units.
+
+    Args:
+        clone_vafs: Each clone's VAF per variant, ``(n_clones, n_variants)``.
+        alt: Supporting reads, ``(n_timepoints, n_variants)``.
+        depth: Total reads, ``(n_timepoints, n_variants)``.
+        initial: Starting fractions ``(n_clones, n_timepoints)`` (e.g. from a
+            similar tree). Default: uniform.
+        tol: L-BFGS-B's tolerance on the projected gradient (``gtol``); its
+            relative tolerance on the objective (``ftol``) is fixed at 1e-15.
+        max_iterations: Upper bound on L-BFGS-B iterations per time point.
+
+    Returns:
+        The maximum log-likelihood (summed over time points and variants, including
+        the binomial coefficients) and the fractions ``(n_clones, n_timepoints)``
+        reaching it; each column sums to 1.
+
+    Raises:
+        ValueError: if the shapes don't fit together.
+    """
+    vafs = np.asarray(clone_vafs, dtype=float) * (1 - 2 * _VAF_EPS) + _VAF_EPS
+    alt_reads = np.asarray(alt, dtype=float)
+    total = np.asarray(depth, dtype=float)
+    if vafs.ndim != 2 or alt_reads.ndim != 2 or alt_reads.shape != total.shape:
+        raise ValueError(
+            "clone_vafs must be (n_clones, n_variants), alt and depth both "
+            "(n_timepoints, n_variants)."
+        )
+    if alt_reads.shape[1] != vafs.shape[1]:
+        raise ValueError(
+            f"clone_vafs has {vafs.shape[1]} variants, the reads {alt_reads.shape[1]}."
+        )
+    n_clones, n_timepoints = vafs.shape[0], alt_reads.shape[0]
+
+    observed = np.nan_to_num(total) > 0
+    alt_reads = np.where(observed, np.nan_to_num(alt_reads), 0.0)
+    ref_reads = np.where(observed, np.nan_to_num(total) - alt_reads, 0.0)
+    log_coefficients = float(
+        np.where(
+            observed,
+            gammaln(alt_reads + ref_reads + 1)
+            - gammaln(alt_reads + 1)
+            - gammaln(ref_reads + 1),
+            0.0,
+        ).sum()
+    )
+
+    if initial is None:
+        fractions = np.full((n_clones, n_timepoints), 1.0 / n_clones)
+    else:
+        fractions = np.array(initial, dtype=float)
+        if fractions.shape != (n_clones, n_timepoints):
+            raise ValueError(
+                f"initial must have shape {(n_clones, n_timepoints)}, "
+                f"got {fractions.shape}."
+            )
+        fractions = fractions / fractions.sum(axis=0)
+
+    # Rows: one per (variant, allele); likelihood of one read = (rows @ f).
+    rows = np.vstack([vafs.T, 1 - vafs.T])
+    for t in range(n_timepoints):
+        weights = np.concatenate([alt_reads[t], ref_reads[t]])
+        used = weights > 0
+        if not used.any():
+            continue  # no reads: nothing to fit, keep the start
+        w, mixture = weights[used], rows[used]
+        n_reads = w.sum()
+
+        def objective(f: np.ndarray, w=w, mixture=mixture, n_reads=n_reads):
+            p = mixture @ f
+            value = -(w * np.log(p)).sum() + n_reads * f.sum()
+            return value, n_reads - mixture.T @ (w / p)
+
+        result = minimize(
+            objective,
+            fractions[:, t],
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(0.0, None)] * n_clones,
+            options={"ftol": 1e-15, "gtol": tol, "maxiter": max_iterations},
+        )
+        fractions[:, t] = result.x / result.x.sum()
+
+    p = fractions.T @ vafs
+    value = float((alt_reads * np.log(p) + ref_reads * np.log1p(-p)).sum())
+    return value + log_coefficients, fractions
+
+
+class CappseqTreeScore(TreeScore):
+    """CAPP-seq log-likelihood of a tree, profiled over free clone fractions.
+
+    Every node is a clone with the tree's genotype (VAF ``genotype_alt / 2``); the
+    score is the CAPP-seq binomial log-likelihood (as in ``CappseqModel``),
+    maximised over each time point's clone fractions with no growth model
+    (``profile_clone_fractions``). Fit the growth dynamics afterwards, on the chosen
+    tree(s), with ``CappseqModel(...).fit(mode="dependent")``.
+
+    Variants: the tree's variants are the master. Tree variants missing from the
+    CAPP-seq data contribute nothing (one warning, at construction); CAPP-seq-only
+    variants are ignored. Zero-depth entries contribute 0 (``CappseqModel`` counts
+    them as depth 1).
+
+    Speed: incremental updates start from the current tree's fractions (nodes keep
+    their ids under fixed-dimension moves), and results are cached by tree, so a
+    revisited tree gets exactly the same value whatever the path to it.
+
+    Args:
+        capp_data: The CAPP-seq data.
+        variant_names: The trees' variants, in the trees' order.
+        tol: Passed to ``profile_clone_fractions``.
+        max_iterations: Passed to ``profile_clone_fractions``.
+        cache_size: Most trees kept in the cache; 0 disables it.
+
+    Raises:
+        ValueError: if ``cache_size`` is negative, or no tree variant is in the
+            CAPP-seq data.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        raise NotImplementedError("CappseqTreeScore is not implemented yet.")
+    def __init__(
+        self,
+        capp_data: "CappseqData",
+        variant_names: Sequence[str],
+        *,
+        tol: float = 1e-10,
+        max_iterations: int = 20_000,
+        cache_size: int = 128,
+    ) -> None:
+        if cache_size < 0:
+            raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
+        self.variant_names = tuple(variant_names)
+        self.tol = tol
+        self.max_iterations = max_iterations
+        self.cache_size = cache_size
+        self._cache: OrderedDict[tuple, tuple[float, np.ndarray]] = OrderedDict()
+
+        index = capp_data.variant_names.get_indexer(pd.Index(self.variant_names))
+        present = index >= 0
+        if not present.any():
+            raise ValueError(
+                "No variant is shared between the tree variants and the CAPP-seq data."
+            )
+        missing = [
+            n for n, found in zip(self.variant_names, present, strict=True) if not found
+        ]
+        if missing:
+            logger.warning(
+                "%d tree variant(s) are not in the CAPP-seq data and contribute "
+                "nothing to the CAPP-seq score: %s",
+                len(missing),
+                missing,
+            )
+        self._columns = np.flatnonzero(present)
+        source = index[present]
+        layers = capp_data.data.layers
+        self._alt = np.asarray(layers[_LAYER_VARIANT_ALLELES], dtype=float)[:, source]
+        self._depth = np.asarray(layers[_LAYER_TOTAL_ALLELES], dtype=float)[:, source]
+
+    def profile(
+        self, tree: Tree, *, initial: np.ndarray | None = None
+    ) -> tuple[float, np.ndarray]:
+        """The score and the maximising fractions ``(n_nodes, n_timepoints)``.
+
+        Args:
+            tree: The tree, over this score's ``variant_names``.
+            initial: Optional warm start; ignored if its shape doesn't fit the tree
+                or the tree is cached.
+
+        Raises:
+            ValueError: if ``tree`` is over other variants than this score.
+        """
+        if tree.variant_names != self.variant_names:
+            raise ValueError(
+                "tree.variant_names differ from the score's variant_names."
+            )
+        key = tree.as_key()
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._cache.move_to_end(key)
+            return cached
+        if initial is not None and initial.shape != (tree.n_nodes, self._alt.shape[0]):
+            initial = None
+        result = profile_clone_fractions(
+            tree.genotype_alt[:, self._columns] / tree.genotype_total[:, self._columns],
+            self._alt,
+            self._depth,
+            initial=initial,
+            tol=self.tol,
+            max_iterations=self.max_iterations,
+        )
+        if self.cache_size > 0:
+            self._cache[key] = result
+            if len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return result
 
     def __call__(self, tree: Tree) -> float:
-        """Not implemented."""
-        raise NotImplementedError("CappseqTreeScore is not implemented yet.")
+        """The profiled CAPP-seq log-likelihood."""
+        return self.profile(tree)[0]
+
+    def initial(self, tree: Tree) -> tuple[float, Any]:
+        """Score and maximising fractions (the warm start for the next proposal)."""
+        return self.profile(tree)
+
+    def updated(self, state: Any, proposal: Proposal) -> tuple[float, Any]:
+        """Score of the proposed tree, warm-started from the current fractions."""
+        return self.profile(proposal.tree, initial=state)
 
 
 class CombinedScore(TreeScore):

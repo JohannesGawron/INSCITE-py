@@ -16,6 +16,7 @@ Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) p
 any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -31,6 +32,8 @@ from inscite_py.sc_likelihood import SingleCellLikelihood
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import MoveSet
 from inscite_py.tree_search import (
+    CappseqTreeScore,
+    CombinedScore,
     MutationTreeMCMC,
     SingleCellTreeScore,
     TreePrior,
@@ -135,8 +138,20 @@ class SingleCellModel:
         prior: TreePrior | None = None,
         thin: int = 1,
         temperature: float = 1.0,
+        capp_data: CappseqData | None = None,
+        cappseq_weight: float | None = None,
     ) -> TreeSearchResult:
-        """Run ``MutationTreeMCMC`` on this model's single-cell score.
+        """Run ``MutationTreeMCMC`` on this model's single-cell score, or, with
+        ``capp_data``, on the joint single-cell + CAPP-seq score.
+
+        The joint score of a tree is its single-cell log-likelihood plus
+        ``cappseq_weight`` times its ``CappseqTreeScore`` (the CAPP-seq binomial
+        log-likelihood maximised over free clone fractions per time point), evaluated
+        for every proposed tree. The CAPP-seq score is built over the start tree's
+        variants (the tree's variant set is the master; CAPP-seq data it lacks are
+        ignored, tree variants missing from it contribute nothing, with a warning).
+        Fit the growth dynamics afterwards on the chosen tree, e.g. with
+        ``CappseqModel(...).fit(mode="dependent")``.
 
         Args:
             initial_tree: the chain's start.
@@ -146,9 +161,32 @@ class SingleCellModel:
             prior: defaults to ``UniformTreePrior()``.
             thin: record every ``thin``-th iteration.
             temperature: divides the score.
+            capp_data: optional CAPP-seq data to score trees on as well.
+            cappseq_weight: weight of the CAPP-seq term (default 1); only with
+                ``capp_data``.
+
+        Raises:
+            ValueError: if ``cappseq_weight`` is given without ``capp_data``, or is
+                negative or not finite.
         """
+        score: SingleCellTreeScore | CombinedScore = SingleCellTreeScore(
+            self.likelihood
+        )
+        if capp_data is None:
+            if cappseq_weight is not None:
+                raise ValueError("cappseq_weight is only used with capp_data.")
+        else:
+            weight = 1.0 if cappseq_weight is None else float(cappseq_weight)
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(
+                    f"cappseq_weight must be finite and non-negative, got {weight}."
+                )
+            score = CombinedScore(
+                terms=[score, CappseqTreeScore(capp_data, initial_tree.variant_names)],
+                weights=[1.0, weight],
+            )
         mcmc = MutationTreeMCMC(
-            score=SingleCellTreeScore(self.likelihood),
+            score=score,
             moves=MoveSet.default() if moves is None else moves,
             n_iterations=n_iterations,
             prior=UniformTreePrior() if prior is None else prior,
