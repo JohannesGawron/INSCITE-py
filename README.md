@@ -130,12 +130,11 @@ running the `docs` task above.
 
 ## Known limitations / good places to pick back up
 
-- **Clonal structure is always fixed input, never searched.** Everything above
-  assumes `ClonalStructure` is given. Searching over candidate clonal structures
-  (e.g. Metropolis-Hastings over mutation trees, refitting `ClonalEvolution` at each
-  proposal) is designed but not built — see `cli.py`'s module docstring for the
-  pieces this would need (`ClonalDynamics`, `CellAssignment`, `StructureSample`,
-  `ClonalStructureSampler`), none of which exist yet.
+- **`Inscite` fits a fixed clonal structure; it doesn't search for one.** A tree
+  search exists on the single-cell side (`SingleCellModel.search_tree`, single-cell
+  data only), and `tree_structure.TreeToStructure` converts any tree into a
+  `ClonalStructure` for `CappseqModel`. Scoring trees on single-cell and CAPP-seq
+  data jointly, and a `search_structure` front-end on `Inscite`, are not built yet.
 - **`SingleCellModel`** (single-cell inference on mutation trees) is a scaffold:
   `assign_cells_by_max_posterior` assigns each cell to its most probable node of a
   `Tree` and leaves weakly supported cells unassigned, and `search_tree` runs a

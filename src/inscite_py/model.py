@@ -356,7 +356,9 @@ class CappseqModel:
         seed (or stand in for) `clone_first_appearance` without any nested search.
 
         A clone with no distinguishing variants in `structure` (e.g. the reference clone,
-        clone 0, which by convention carries none), or whose variants are never detected
+        clone 0, which usually carries none; a tree from the tree search may give clone 0
+        variants present in healthy tissue, which are then present in every clone), or
+        whose variants are never detected
         in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
         (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
         used throughout this class.
