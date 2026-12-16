@@ -5,7 +5,7 @@ import pytest
 import inscite_py
 from inscite_py.cli import Inscite
 from inscite_py.model import CappseqModel, SingleCellModel
-from inscite_py.simulate import SimulationData
+from inscite_py.simulate import SimulationData, SingleCellSimulation
 from inscite_py.tree import Tree
 from inscite_py.tree_search import MutationTreeMCMC
 
@@ -15,6 +15,7 @@ EXPORTS = {
     "MutationTreeMCMC": MutationTreeMCMC,
     "SimulationData": SimulationData,
     "SingleCellModel": SingleCellModel,
+    "SingleCellSimulation": SingleCellSimulation,
     "Tree": Tree,
 }
 
