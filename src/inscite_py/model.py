@@ -400,13 +400,14 @@ class CappseqModel:
         Not an optimization/fit — a direct heuristic read off the observed data, meant to
         seed (or stand in for) `clone_first_appearance` without any nested search.
 
-        A clone with no distinguishing variants in `structure` (e.g. the reference clone,
-        clone 0, which usually carries none; a tree from the tree search may give clone 0
-        variants present in healthy tissue, which are then present in every clone), or
-        whose variants are never detected
-        in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
-        (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
-        used throughout this class.
+        Clone 0, the reference clone (healthy tissue), always founds at `capp_data`'s
+        earliest observed pseudotime, whatever its variants: it usually carries none,
+        but a tree from the tree search may give it variants present in healthy tissue
+        (then present in every clone), and dating it by their first detection could
+        leave no founding clone at all. Any other clone with no distinguishing variants
+        in `structure`, or whose variants are never detected in `capp_data` at all,
+        also defaults to that earliest pseudotime (founding) — `capp_data`'s
+        pseudotimes are assumed ascending, same convention used throughout this class.
 
         Args:
             min_vaf: Passed straight through to `capp_data.masked_vaf` — see there for
@@ -450,6 +451,7 @@ class CappseqModel:
         first_appearance = np.where(
             has_detection, pseudotimes[first_indices], pseudotimes[0]
         )
+        first_appearance[0] = pseudotimes[0]  # the reference clone always founds
 
         return jnp.asarray(first_appearance)
 

@@ -27,6 +27,7 @@ import polars as pl
 import pytest
 from scipy.stats import binom as scipy_binom
 
+from inscite_py.growth import predict_clonal_fractions_with_appearing_subclones
 from inscite_py.model import CappseqModel
 from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure
 
@@ -151,6 +152,64 @@ def test_compute_clonal_first_appearance_min_vaf_ignores_a_stray_read():
     model = _model_with_stray_early_detection()
     first_appearance = model._compute_clonal_first_appearance(min_vaf=0.01)
     assert first_appearance[1] == pytest.approx(2.0)
+
+
+def _model_with_a_mutated_root():
+    """A structure as the tree search can produce it: clone 0 (the root, healthy
+    tissue) carries VARIANTS[0], so every clone does; clone 1 also carries
+    VARIANTS[1]. VARIANTS[0] is first detected at t=2.0, VARIANTS[1] never, so no
+    variant of either clone is detected at the earliest time point."""
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [500, 500, 500],
+                VARIANTS[1]: [100, 100, 100],
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": [0.0, 1.0, 2.0],
+                VARIANTS[0]: [0, 0, 50],
+                VARIANTS[1]: [0, 0, 0],
+            }
+        ),
+    )
+    clones = {"clone_ids": ["c0", "c1"], "relative_proportions": [0.5, 0.5]}
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [2, 2], VARIANTS[1]: [2, 2]}
+        ),
+        variant_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [1, 1], VARIANTS[1]: [0, 1]}
+        ),
+    )
+    return CappseqModel(capp_data=capp, structure=structure)
+
+
+def test_compute_clonal_first_appearance_keeps_clone_0_founding_with_a_mutated_root():
+    """Clone 0 is the reference clone and always founds at the earliest pseudotime,
+    even if its variants are first detected later; other clones are unaffected."""
+    first_appearance = _model_with_a_mutated_root()._compute_clonal_first_appearance()
+    np.testing.assert_allclose(first_appearance, [0.0, 2.0])
+
+
+def test_mutated_root_first_appearance_gives_finite_predicted_fractions():
+    """Without a founding clone the growth model starts from zero mass and predicts
+    NaN fractions; with clone 0 founding they are finite and sum to 1."""
+    first_appearance = _model_with_a_mutated_root()._compute_clonal_first_appearance()
+    evolution = ClonalEvolution(
+        relative_fitness=jnp.array([1.2]),
+        initial_condition=jnp.array([1.0, 0.0]),
+        clone_first_appearance=first_appearance,
+    )
+    fractions = np.asarray(
+        predict_clonal_fractions_with_appearing_subclones(
+            evolution, np.array([0.0, 1.0, 2.0])
+        )
+    )
+    assert np.isfinite(fractions).all()
+    np.testing.assert_allclose(fractions.sum(axis=0), 1.0, atol=1e-6)
 
 
 def test_fit_dependent_forwards_min_vaf_and_changes_the_fit():
