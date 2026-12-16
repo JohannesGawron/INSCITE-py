@@ -42,24 +42,24 @@ Branch `tree-scaffold`, 20 local commits on top of `main`, none pushed.
 | 2. Moves (`TreeMove`, `Proposal`, `MoveSet`, 4 moves) | done; bullet point 5 is a note for later | `ecce698`, `8efd6fb`, `55ebc62`, `c17ce21` |
 | 3. Single-cell likelihood | done, plus missing-variant warning and incremental state | `fbbcbfd`, `dac0522`, `61c89ee` |
 | `SingleCellModel` (from Step 6) | done | `e462be0` |
-| 5. MCMC sampler | done; first real-data runs on PID2578 | `3aacb17`, `dbc308a`, `e070604` |
+| 5. MCMC sampler | done; first real-data runs on a real dataset | `3aacb17`, `dbc308a`, `e070604` |
 | Walkthrough of likelihood, wiring, sampler | done (2026-12-15); fixes from it: no `log(0)` in the acceptance test, uncertain cells left unassigned (`min_posterior`, default 0.2) | `bbd398f`, `1fef325` |
-| 4. Tree → `ClonalStructure` | done (2026-12-15), real-data check passed on PID2578. Bullet point 1: `ClonalStructure.from_genotypes` (variant source: any `VariantData`), alt ≤ total check in every `ClonalStructure`, `update_allele_counts` stub removed, fix for `from_scDNA` reading square clone × variant tables transposed. Bullet point 2: `tree_structure.TreeToStructure` (variant-set rule, LRU cache). Also `assign_cells_by_max_likelihood` renamed to `assign_cells_by_max_posterior`. `attach_cells` and `ChainCompression` dropped. Check script `dev/tree_scaffold/step4_tree_to_structure.py` (not yet committed) | `b8799ed`, `edd0f74` |
+| 4. Tree → `ClonalStructure` | done (2026-12-15), real-data check passed on a real dataset. Bullet point 1: `ClonalStructure.from_genotypes` (variant source: any `VariantData`), alt ≤ total check in every `ClonalStructure`, `update_allele_counts` stub removed, fix for `from_scDNA` reading square clone × variant tables transposed. Bullet point 2: `tree_structure.TreeToStructure` (variant-set rule, LRU cache). Also `assign_cells_by_max_likelihood` renamed to `assign_cells_by_max_posterior`. `attach_cells` and `ChainCompression` dropped. Check script `dev/tree_scaffold/step4_tree_to_structure.py` (not yet committed) | `b8799ed`, `edd0f74` |
 | Rest of 6 | in progress (started 2026-12-15; uncommitted). Done: exports (`Tree`, `MutationTreeMCMC`, `SingleCellModel`), docstrings (`cli.py`, `README.md`, `model.py`), `reconcile_variants` (union for two data sets, intersection with a structure; `run_inscite.py` switched to it), `CappseqTreeScore` (profiled free fractions, L-BFGS-B), joint search through `SingleCellModel.search_tree(..., capp_data=..., cappseq_weight=...)`. Open: manual verification of the joint search (user), speed of the CAPP-seq score | |
 | 7. Test and merge `workflow-updates` (user) | open | |
 | Mutation-exclusion decision (keep or drop `-1`) | open (scheduled 2026-12-15) | |
 | 8. Direction-flip move with root-relative likelihoods, and dimension-changing moves | bullet points 1–2 done, 3–5 open (added 2026-12-15) | |
 | JAX decision | after Step 8 (moved 2026-12-15) | |
 
-Findings from the Step 4 real-data check (PID2578, 2026-12-15):
+Findings from the Step 4 real-data check (real dataset, 2026-12-15):
 - The converted compressed B-SCITE tree (`bscite/clonal_tree.{mutations,parents}.tsv`) matches `bscite/clonal_structure.h5ad` exactly: 182 of 182 clones, same order, all totals 2. All 230 tree variants are in the CAPP-seq data (which has 242).
 - The uncompressed tree (`output.matrices`) is not comparable with that structure: the workflow's compression clusters each chain's mutations by bulk VAF regardless of their order in the chain and orders the clusters by VAF, so the compressed tree reorders chains (first comparison: 87 of 182 clones matched, mismatches in runs along chains).
-- No clone has its parent's CAPP-seq genotype (0 of 181 compressed, 0 of 230 uncompressed), so the Step 6 question of clones CAPP-seq can't tell apart doesn't arise for PID2578.
+- No clone has its parent's CAPP-seq genotype (0 of 181 compressed, 0 of 230 uncompressed), so the Step 6 question of clones CAPP-seq can't tell apart doesn't arise for that dataset.
 - Conversion costs ~1.4 ms per tree (182–231 clones × 230 variants); a cached tree ~5 µs.
 - `CappseqModel.fit(mode="dependent")` gives identical results on the reference and on the converted compressed tree (nll 39982.94, relative fitness 0.745 / 1.007 / 1.238 min / median / max). The 48.6 s vs 0.6 s is JAX compilation on the first fit.
 - **Finding, deferred (user decision 2026-12-15, lower priority; see "Deferred: convergence of the dependent CAPP-seq fit" under Step 6):** neither dependent fit converged (`success False`, "Positive directional derivative for linesearch", 181 fitness parameters, `--n-restarts 1`). This is a property of `CappseqModel.fit` at this size, not of Step 4 (the reference fails the same way), and likely affects the workflow's existing `inscite/` fits too. Options: more restarts, rescaled parameters, another optimizer.
 
-Findings from the first real run (PID2578: 1,852 cells, 255 mutations):
+Findings from the first real run (real dataset: 1,852 cells, 255 mutations):
 - Only ~31 of B-SCITE's 255 mutations are in `single_cell.h5ad`. The final `bscite/mutation_order.txt` is the CAPP-seq-filtered union of both panels, so most mutations carry no single-cell signal. For single-cell-only inference, use the scDNA variant set (`bscite/scdna/mutation_order.txt`); for B-SCITE's set, the CAPP-seq term (Step 4 + `CappseqTreeScore`) is needed.
 - Speed after the incremental state (synthetic, Mac): ~0.4 ms per iteration at 500 cells × 50 mutations, ~7.9 ms at 8,000 × 250. The cost now scales with cells × changed nodes. A further option, keeping each node's own mutation sum in the state, is noted but not done.
 - A pre-existing unrelated test failure: `tests/test_workflow.py::test_build_clonal_structure_and_attachment_end_to_end` (also on `main`).
@@ -93,7 +93,7 @@ Then the purity prototype:
 - Fast-forward `prototype_fitness_model_tweat` to `workflow-updates` without checking it out (`git fetch . workflow-updates:prototype_fitness_model_tweat`; fast-forward only, nothing is lost).
 - Switch to it and commit 7. `feat(prototype): purity-corrected INSCITE fit`: `run_inscite_purity_corrected.py`, its 2 rules, and the `purity_fit_params` config block.
 
-Open question to ask at that point: `config_PID2291.yaml`/`config_PID2578.yaml` contain cluster paths and the purity block. Commit them on the prototype branch, or keep them untracked?
+Open question to ask at that point: the per-patient config files contain cluster paths and the purity block. Commit them on the prototype branch, or keep them untracked?
 
 Finally: `git switch main` (clean tree) → `git switch -c tree-scaffold`. Merging `workflow-updates` into `main` is the user's decision (PR/push only when asked).
 
@@ -106,15 +106,15 @@ Data available for all 3 patients in `workflow/results/<patient>/<sample>/<libra
 - `bscite/`: `input.SC`, `mutation_order.txt`, `output.matrices`, `clonal_tree.{mutations,parents}.tsv`, `cell_assignment.tsv`, `clonal_structure.h5ad`
 - `inscite/` (existing fits)
 
-Use PID2578 first (smallest: 230 mutations × 257 cells). PID2236 also has `bscite/runs_<N>` for several MCMC lengths, useful for comparing scores.
+Use the smallest real dataset first (230 mutations × 257 cells). Another dataset also has `bscite/runs_<N>` for several MCMC lengths, useful for comparing scores.
 
 | Step | Real-data check |
 |---|---|
-| 1 Tree | Load PID2578's B-SCITE `output.matrices` → `Tree`. Check that applying `ChainCompression` (or comparing to `clonal_tree.mutations.tsv`/`parents.tsv`) gives consistent genotypes. Print node count, depth, and mutations per node. |
+| 1 Tree | Load a real dataset's B-SCITE `output.matrices` → `Tree`. Check that applying `ChainCompression` (or comparing to `clonal_tree.mutations.tsv`/`parents.tsv`) gives consistent genotypes. Print node count, depth, and mutations per node. |
 | 2 Moves | Run ~10k random proposals from the real B-SCITE tree (no likelihood): all trees stay valid, plus acceptance/applicability stats per move. The exact detailed-balance check stays in the unit tests (3 mutations). |
-| 3 Likelihood | Score PID2578 `single_cell.h5ad` (restricted to `mutation_order.txt`): the B-SCITE tree vs random trees vs trees after a few moves. Expect B-SCITE ≫ random. MAP cell attachment vs `bscite/cell_assignment.tsv` (agreement rate / confusion table). Time per evaluation. |
-| 4 Tree→ClonalStructure (after 5) | Script: `dev/tree_scaffold/step4_tree_to_structure.py <library>` (`--skip-fit` for the conversion checks only; `--fit-uncompressed` to also fit the uncompressed tree; `--proportions cells` for proportions from the single-cell assignment). Uses the variants shared by tree, CAPP-seq data and reference, in the CAPP-seq order. **Consistency check (revised 2026-12-15, user decision):** the workflow's compressed clonal tree (`bscite/clonal_tree.{mutations,parents}.tsv`, loaded by a loader inside the script) is converted and compared clone by clone with `bscite/clonal_structure.h5ad`, which the workflow built from the same tree with independent code (`bscite_to_inscite.py`): exact match expected. The uncompressed tree (`output.matrices`) can't be compared with that structure: the compression clusters each chain's mutations by VAF regardless of their order in the chain, so it's a different tree (first run on PID2578: only 87 of 182 clones matched, all mismatches in runs along chains). The uncompressed tree is still converted (timings, clones CAPP-seq can't tell apart: 0 of 230 on PID2578). Fit: reference and converted compressed tree should give practically the same negative log-likelihood (the workflow's `inscite/` holds only plots, so the reference is refitted). |
-| 5 MCMC (before 4) | Short runs on PID2578 started from (a) the B-SCITE tree and (b) a random tree: score traces, iterations/s, and whether (b) approaches the B-SCITE score. MAP cell attachment of the best tree vs `bscite/cell_assignment.tsv` via `map_attachment`. |
+| 3 Likelihood | Score a real dataset's `single_cell.h5ad` (restricted to `mutation_order.txt`): the B-SCITE tree vs random trees vs trees after a few moves. Expect B-SCITE ≫ random. MAP cell attachment vs `bscite/cell_assignment.tsv` (agreement rate / confusion table). Time per evaluation. |
+| 4 Tree→ClonalStructure (after 5) | Script: `dev/tree_scaffold/step4_tree_to_structure.py <library>` (`--skip-fit` for the conversion checks only; `--fit-uncompressed` to also fit the uncompressed tree; `--proportions cells` for proportions from the single-cell assignment). Uses the variants shared by tree, CAPP-seq data and reference, in the CAPP-seq order. **Consistency check (revised 2026-12-15, user decision):** the workflow's compressed clonal tree (`bscite/clonal_tree.{mutations,parents}.tsv`, loaded by a loader inside the script) is converted and compared clone by clone with `bscite/clonal_structure.h5ad`, which the workflow built from the same tree with independent code (`bscite_to_inscite.py`): exact match expected. The uncompressed tree (`output.matrices`) can't be compared with that structure: the compression clusters each chain's mutations by VAF regardless of their order in the chain, so it's a different tree (first run on a real dataset: only 87 of 182 clones matched, all mismatches in runs along chains). The uncompressed tree is still converted (timings, clones CAPP-seq can't tell apart: 0 of 230 on a real dataset). Fit: reference and converted compressed tree should give practically the same negative log-likelihood (the workflow's `inscite/` holds only plots, so the reference is refitted). |
+| 5 MCMC (before 4) | Short runs on a real dataset started from (a) the B-SCITE tree and (b) a random tree: score traces, iterations/s, and whether (b) approaches the B-SCITE score. MAP cell attachment of the best tree vs `bscite/cell_assignment.tsv` via `map_attachment`. |
 
 ## Design
 
@@ -163,7 +163,7 @@ Use PID2578 first (smallest: 230 mutations × 257 cells). PID2236 also has `bsci
 ### Step 1 addendum. Faster tree caches (user decision, 2026-11-30)
 Runs now, after Step 2's moves are committed and before Step 3. It changes only internals of `Tree`, the moves and `MoveSet` (scope extended 2026-11-30 after a second profile). There are no interface changes, no change to the `TreeMove` contract and no change to any agreed design decision.
 
-**Why.** The likelihood-free profile on PID2578's B-SCITE tree (231 nodes, `dev/tree_scaffold/step2_move_overhead.py`, 10,000 iterations, accept rate 1.0, cluster login node, cProfile) gave ~1.76 ms per iteration. 76% of that was rebuilding the new tree's caches: `node_ancestor_matrix` ~0.57 ms own time, `dft_order` ~0.75 ms including `children` ~0.38 ms, all Python loops over nodes. The moves' own work was ~0.4 ms. The moves need the current tree's caches, so every accepted proposal pays for a full rebuild.
+**Why.** The likelihood-free profile on the real dataset's B-SCITE tree (231 nodes, `dev/tree_scaffold/step2_move_overhead.py`, 10,000 iterations, accept rate 1.0, cluster login node, cProfile) gave ~1.76 ms per iteration. 76% of that was rebuilding the new tree's caches: `node_ancestor_matrix` ~0.57 ms own time, `dft_order` ~0.75 ms including `children` ~0.38 ms, all Python loops over nodes. The moves' own work was ~0.4 ms. The moves need the current tree's caches, so every accepted proposal pays for a full rebuild.
 
 **Key observation.** The moves never need the full n×n ancestor matrix. They only ask for the subtree of 1–2 nodes and for single ancestor checks. In depth-first preorder a subtree is a contiguous range, so both follow from two length-n arrays.
 
@@ -269,7 +269,7 @@ JAX/GPU is not used for any of this: the arrays are tiny, and dispatch overhead 
   - Equivalently, recursively down the tree: `L[:, v] = L[:, parent(v)] + Σ_{m ∈ mutations(v)} Δ[:, m]` (COMPASS `compute_attachment_scores_parent`). A full evaluation is then O(cells × mutations), not O(cells × mutations × nodes).
   - **Incremental update:** `update(prev_L, proposal)` recomputes only the columns in `proposal.changed_nodes`, walking the moved subtree in DFT order. The sampler keeps the current tree's `L` (n_cells × n_nodes, ~250 × 250 floats) and replaces it on accept.
   - **Performance requirement (user decision, 2026-11-30):** the update must work from `changed_nodes` and the parent links of the proposed tree only. It must not touch the new tree's whole-tree caches (`dft_order`, `node_ancestor_matrix`, `genotype_alt`). Measured on a synthetic 231-node tree: building those on a fresh tree costs ~125–450 µs, i.e. 2–7.5 min per 10⁶ proposals, while creating the `Proposal` and doing the edit cost ~6 µs. The requirement relies only on the generic `Proposal.changed_nodes` contract, so it holds for any move.
-  - Must always match the full recompute; this is a unit test and a real-data check (random proposals on PID2578, `np.allclose`).
+  - Must always match the full recompute; this is a unit test and a real-data check (random proposals on a real dataset, `np.allclose`).
   - Real-data check reports time per full vs incremental evaluation.
   - Zero-depth entries contribute 0.
   - Excluded mutations (`-1`) are scored as wild type `(2, 0)` in every cell, so every tree is scored on the same data.
@@ -335,13 +335,13 @@ The issue: "Once a CappSeqData object and a SingleCellData or ClonalStructure ob
 Right after the MCMC is up and running: **"walk me through the sc-likelihood, the wiring and the mcmc engine so I can validate everything myself"**. Steps 3, the `SingleCellModel` wiring and Step 5 were implemented without the user's step-by-step review, at the user's request, to get a working sampler quickly. This walkthrough is where they get reviewed.
 
 ### Decision point: JAX (user decision, 2026-11-30; moved behind Step 8 on 2026-12-15)
-Once the sampler works (Step 5), measure real chains on PID2578, then decide whether and how to use JAX. Until then everything stays NumPy.
+Once the sampler works (Step 5), measure real chains on a real dataset, then decide whether and how to use JAX. Until then everything stays NumPy.
 
 **Expected data sizes (user, 2026-11-30):** 500–8,000 cells and 10–250 mutations. Benchmarks and the JAX decision use these sizes. At 8,000 cells × 251 nodes the per-node matrix has ~2 million entries, so per-iteration work must scale with the changed nodes, not with all nodes.
 
 **Measure first:** iterations per second; how many iterations a chain needs to converge (score traces from the B-SCITE start and from random starts); and the split of time between likelihood update, marginalisation, moves and `MoveSet`.
 
-**Known facts going in** (synthetic data at PID2578's size, 250 cells × 230 mutations, Mac):
+**Known facts going in** (synthetic data at the real dataset's size, 250 cells × 230 mutations, Mac):
 - ~360 µs per iteration on a 231-node tree: update ~157 µs, marginalisation ~200 µs. That's ~180 µs on a 60-node tree. The moves add ~0.1–0.2 ms.
 - A jitted JAX call from Python costs ~10–50 µs fixed overhead.
 - The incremental update has a different number of changed nodes every iteration, while JAX compiles for fixed shapes (recompiles or padding).
@@ -384,14 +384,14 @@ Once the sampler works (Step 5), measure real chains on PID2578, then decide whe
     - Warm starts help little (0.53 → 0.37 s). Most time is Python/scipy overhead (~2,300 iterations at ~145 µs; the matrix products take ~10 µs).
     - In the package: ~0.4 s cold, ~0.32 s warm, gap ≤ 3e-7. That is ~50–1,000× a single-cell iteration (0.4–8 ms); 10⁴ iterations ≈ 1 h.
   - **Done (2026-12-15, uncommitted; user decision: extend `search_tree`): the CAPP-seq likelihood is called inside the inference loop.** `SingleCellModel.search_tree(initial_tree, *, ..., capp_data=None, cappseq_weight=None)`: with `capp_data` the MCMC scores every proposed tree with `CombinedScore([SingleCellTreeScore, CappseqTreeScore(capp_data, initial_tree.variant_names)], [1, w])`, w defaulting to 1. Without it, unchanged. `cappseq_weight` without `capp_data`, or a negative/non-finite weight, raises `ValueError`. 7 tests in `tests/test_single_cell_model.py`; the key one: single cells without reads can't tell trees apart, so only the CAPP-seq term evaluated in the loop lets the chain reach the best CAPP-seq tree among all 4-node trees.
-  - **To do later (user's manual verification of this step, requested 2026-12-15):** walk through the joint search yourself, as in the walkthrough after Step 5: `CappseqTreeScore` (likelihood, variant handling, warm starts, cache), `profile_clone_fractions` (the L-BFGS-B reformulation), and the `search_tree` wiring, plus the step-6 real-data script and its output. Open questions to look at then: (1) single-cell coverage on PID2578 (the step-6 run found reads for only 2 of the 230 tree variants, vs ~31 expected; check names vs coverage); (2) with few covered variants the single-cell term mostly rewards node counts per genotype class (uniform attachment prior), not structure; (3) the CAPP-seq term dominates (+2,370 vs +445 on PID2578, compressed start, 1,000 iterations; tree relations changed substantially: only 29% of nested pairs kept); (4) the dependent fit on start and best tree didn't move (identical fitness min/median/max for both trees, `success False`), so it can't yet confirm the joint search's trees (see the deferred convergence item).
-  - **Open: speed of the CAPP-seq score.** Decide after a real joint run on PID2578. Options: (1) two-stage acceptance (D): evaluate the CAPP-seq term only for proposals that pass the single-cell stage (exact; saves 5–10× if most proposals are rejected there); (2) a solver built for mixture proportions (mixSQP, Kim, Carbonetto & Stephens 2020) or a compiled solver (JAX/numba) to remove the overhead; (3) parallelise over time points (up to 6×). Benchmark scripts: scratchpad only (`bench_solvers.py`, `bench_loose.py`), to be moved to `dev/tree_scaffold/` if kept.
+  - **To do later (user's manual verification of this step, requested 2026-12-15):** walk through the joint search yourself, as in the walkthrough after Step 5: `CappseqTreeScore` (likelihood, variant handling, warm starts, cache), `profile_clone_fractions` (the L-BFGS-B reformulation), and the `search_tree` wiring, plus the step-6 real-data script and its output. Open questions to look at then: (1) single-cell coverage on a real dataset (the step-6 run found reads for only 2 of the 230 tree variants, vs ~31 expected; check names vs coverage); (2) with few covered variants the single-cell term mostly rewards node counts per genotype class (uniform attachment prior), not structure; (3) the CAPP-seq term dominates (+2,370 vs +445 on a real dataset, compressed start, 1,000 iterations; tree relations changed substantially: only 29% of nested pairs kept); (4) the dependent fit on start and best tree didn't move (identical fitness min/median/max for both trees, `success False`), so it can't yet confirm the joint search's trees (see the deferred convergence item).
+  - **Open: speed of the CAPP-seq score.** Decide after a real joint run on a real dataset. Options: (1) two-stage acceptance (D): evaluate the CAPP-seq term only for proposals that pass the single-cell stage (exact; saves 5–10× if most proposals are rejected there); (2) a solver built for mixture proportions (mixSQP, Kim, Carbonetto & Stephens 2020) or a compiled solver (JAX/numba) to remove the overhead; (3) parallelise over time points (up to 6×). Benchmark scripts: scratchpad only (`bench_solvers.py`, `bench_loose.py`), to be moved to `dev/tree_scaffold/` if kept.
   - **Note (2026-12-15, user decision): caching with a cell assignment.** `TreeToStructure` caches only uniform-proportion results; calls with a cell assignment build a new structure every time. Kept that way until this step shows whether it matters. If `CappseqTreeScore` uses proportions from the single-cell assignment for every tree (e.g. with `fix_initial_timepoint`), add a cache keyed on the tree plus the computed proportions (one value per clone, cheap to hash), not on the assignment itself: hashing up to 8,000 cells costs about as much as converting, and keying on the Series object is wrong because it is mutable. The assignment follows from the tree, so the score could compute it once per tree, alongside the single-cell score.
-- **Variant-set reconciliation** (added 2026-12-15): `reconcile_variants` **done** (see "Variant sets" under Step 4). Still open, to decide before `CappseqTreeScore`: clones CAPP-seq can't tell apart (none on PID2578, see the Step 4 findings).
+- **Variant-set reconciliation** (added 2026-12-15): `reconcile_variants` **done** (see "Variant sets" under Step 4). Still open, to decide before `CappseqTreeScore`: clones CAPP-seq can't tell apart (none on a real dataset, see the Step 4 findings).
 
 #### Deferred: convergence of the dependent CAPP-seq fit (added 2026-12-15, user decision: lower priority)
-On PID2578 (182 clones, 181 fitness parameters, 1 restart), `CappseqModel.fit(mode="dependent")` stopped without converging ("Positive directional derivative for linesearch") on both the workflow's structure and the converted tree. If a tree score relies on this fit, optimizer noise would enter the MCMC's acceptance decisions. Options, in order:
-1. Measure first: rerun on PID2578 with more restarts and/or another optimizer (e.g. L-BFGS-B), and compare the non-converged result with the best one found. If the gap is small next to typical score differences between trees, accept it.
+On a real dataset (182 clones, 181 fitness parameters, 1 restart), `CappseqModel.fit(mode="dependent")` stopped without converging ("Positive directional derivative for linesearch") on both the workflow's structure and the converted tree. If a tree score relies on this fit, optimizer noise would enter the MCMC's acceptance decisions. Options, in order:
+1. Measure first: rerun on a real dataset with more restarts and/or another optimizer (e.g. L-BFGS-B), and compare the non-converged result with the best one found. If the gap is small next to typical score differences between trees, accept it.
 2. Otherwise fix the fit in `CappseqModel`: rescale parameters, pass JAX gradients to the optimizer, or switch optimizers. This would also improve the workflow's existing `inscite/` fits.
 Not a blocker for the CAPP-seq tree score design, which is decided separately (see the Step 6 joint-scoring bullet).
 
@@ -401,7 +401,7 @@ The step-0 commits were staged per theme in mixed files and haven't been tested 
 2. Runs a Snakemake dry run against the real config (`snakemake -n` in `workflow/`). New in this branch:
    - `preprocess_cappseq` needs `results/metadata.csv`,
    - the driver-annotation rules need `data/dlbcl_driver_genes.csv`.
-   Optionally runs the changed rules for real on one patient (e.g. PID2578) and checks the outputs (`cappseq_data.h5ad` months axis, `*driver_mutations.tsv`).
+   Optionally runs the changed rules for real on one patient and checks the outputs (`cappseq_data.h5ad` months axis, `*driver_mutations.tsv`).
 3. If everything passes, merges `workflow-updates` into `main`, locally or via a PR. Claude pushes or opens a PR only when asked.
 4. Afterwards:
    - Rebase `tree-scaffold` onto the new `main`, so it picks up the `.gitignore` entries for slurm logs and per-patient configs.
@@ -418,10 +418,10 @@ A new move flips a mutation's direction: at its node it goes (1,1) → (2,0) ins
 4. **The move itself**, with exact enumeration tests and the exact detailed-balance test (with and without flipped mutations).
 5. **Dimension-changing moves** (moved here from out of scope, 2026-12-15): `SplitMerge`, `AddDeleteNode`, and add/remove mutation if exclusion is kept. Design notes in Step 2, bullet point 5, including the label-multiplicity decision (−log (n−1)! in the `TreePrior` or canonical labelling) and the detailed-balance test across node counts.
 - Tests first: incremental vs full recomputation along chains that include root moves and flips; exact `changed_nodes` for the root cases.
-- Real-data check: per-iteration time on PID2578 before and after, with the root moves in the move set.
+- Real-data check: per-iteration time on a real dataset before and after, with the root moves in the move set.
 
 ### Possible later step (recorded 2026-12-15, user decision): joint sampling of the dynamics parameters (option C)
-Instead of profiling the CAPP-seq fractions (Step 6), make the growth-model parameters part of the MCMC state, so temporal consistency (the growth model) also guides the choice of tree. Rough size: Steps 3 and 5 together or more. Only after Step 8, and only if B's results suggest the growth model is needed to choose trees (e.g. if B fails to recover B-SCITE's structure on PID2578). Parts:
+Instead of profiling the CAPP-seq fractions (Step 6), make the growth-model parameters part of the MCMC state, so temporal consistency (the growth model) also guides the choice of tree. Rough size: Steps 3 and 5 together or more. Only after Step 8, and only if B's results suggest the growth model is needed to choose trees (e.g. if B fails to recover B-SCITE's structure on a real dataset). Parts:
 1. Model decisions: priors on relative fitness (e.g. log-normal around 1) and initial fractions (e.g. Dirichlet); `clone_first_appearance` kept as a deterministic function of tree and data, or sampled.
 2. Sampler state (tree, θ): `MutationTreeMCMC`, `TreeScore` and `TreeSearchResult` contracts change; tree moves carry θ by node.
 3. Moves for θ: gradient-based (MALA/HMC) with JAX gradients of `binomial_objective`, a simplex parametrisation with its Jacobian, step-size adaptation.
@@ -485,7 +485,7 @@ Follow the existing style: module-level factory functions, no fixtures, `SingleC
 
 ## Verification
 1. `pixi run -e test test`, then `pixi run check` (lint, mypy, interrogate ≥ 80%). The `.pixi` env is linux-only, so run on Euler, or use `pixi exec` + `PYTHONPATH=src` on the Mac.
-2. The real-data checkpoints above, at every step. The final end-to-end check is the smoke run on PID2578 (`workflow/results/PID2578/SID8297/GFB-54185_GFB-54195/`): `single_cell.h5ad` restricted to `bscite/mutation_order.txt`.
+2. The real-data checkpoints above, at every step. The final end-to-end check is the smoke run on a real dataset (`workflow/results/<patient>/<sample>/<library>/`): `single_cell.h5ad` restricted to `bscite/mutation_order.txt`.
    - Start from `Tree.from_bscite_matrices(bscite/output.matrices, ...)`.
    - Check the score is finite and the speed is reasonable (target ≥ 1k iterations/s).
    - Compare the B-SCITE tree's score with that of random trees.

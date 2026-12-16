@@ -22,9 +22,9 @@ Usage:
 
 Start trees (the moves keep the node count, so it fixes the number of clones):
 - `compressed` (default): the workflow's compressed clonal tree
-  (`bscite/clonal_tree.{mutations,parents}.tsv`; 182 clones on PID2578).
+  (`bscite/clonal_tree.{mutations,parents}.tsv`; 182 clones on a real dataset).
 - `bscite`: the uncompressed B-SCITE tree (`bscite/output.matrices`, one mutation
-  per node; 231 nodes on PID2578).
+  per node; 231 nodes on a real dataset).
 - `random`: a random tree with `--start-nodes` nodes (default 20).
 
 The variants are those of `bscite/mutation_order.txt` (the tree's variant set,

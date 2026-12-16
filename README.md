@@ -130,15 +130,19 @@ running the `docs` task above.
 
 ## Known limitations / good places to pick back up
 
-- **`Inscite` fits a fixed clonal structure; it doesn't search for one.** A tree
-  search exists on the single-cell side (`SingleCellModel.search_tree`, single-cell
-  data only), and `tree_structure.TreeToStructure` converts any tree into a
-  `ClonalStructure` for `CappseqModel`. Scoring trees on single-cell and CAPP-seq
-  data jointly, and a `search_structure` front-end on `Inscite`, are not built yet.
-- **`SingleCellModel`** (single-cell inference on mutation trees) is a scaffold:
-  `assign_cells_by_max_posterior` assigns each cell to its most probable node of a
-  `Tree` and leaves weakly supported cells unassigned, and `search_tree` runs a
-  single-cell-only MCMC; the CAPP-seq term of the tree search is not wired in yet.
+- **Tree search is an MVP, reachable through `SingleCellModel`, not `Inscite`.**
+  `SingleCellModel.search_tree(..., capp_data=...)` runs an MCMC over clonal trees
+  scored on single-cell and CAPP-seq data jointly. `assign_cells_by_max_posterior`
+  assigns cells to a tree's nodes, leaving weakly supported cells unassigned, and
+  `tree_structure.TreeToStructure` converts the chosen tree into a `ClonalStructure`
+  for `Inscite`/`CappseqModel`. Not built yet:
+  - a `search_structure` front-end on `Inscite`;
+  - moves that change the number of clones (the start tree fixes it);
+  - learning the single-cell site-model parameters from the data.
+
+  The CAPP-seq term costs ~0.3–0.4 s per iteration at ~180 clones and tends to
+  dominate the joint score (`cappseq_weight` adjusts it). See
+  `dev/tree_scaffold/ROADMAP.md`.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
