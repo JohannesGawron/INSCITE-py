@@ -62,7 +62,7 @@ Findings from the Step 4 real-data check (real dataset, 2026-12-15):
 Findings from the first real run (real dataset: 1,852 cells, 255 mutations):
 - Only ~31 of B-SCITE's 255 mutations are in `single_cell.h5ad`. The final `bscite/mutation_order.txt` is the CAPP-seq-filtered union of both panels, so most mutations carry no single-cell signal. For single-cell-only inference, use the scDNA variant set (`bscite/scdna/mutation_order.txt`); for B-SCITE's set, the CAPP-seq term (Step 4 + `CappseqTreeScore`) is needed.
 - Speed after the incremental state (synthetic, Mac): ~0.4 ms per iteration at 500 cells × 50 mutations, ~7.9 ms at 8,000 × 250. The cost now scales with cells × changed nodes. A further option, keeping each node's own mutation sum in the state, is noted but not done.
-- A pre-existing unrelated test failure: `tests/test_workflow.py::test_build_clonal_structure_and_attachment_end_to_end` (also on `main`).
+- A pre-existing unrelated test failure: `tests/test_workflow.py::test_build_clonal_structure_and_attachment_end_to_end` (also on `main`). Cause found 2026-12-16: a stale assertion; fix scheduled in Step 7, item 5.
 
 ## Step 0. Commit the uncommitted workflow work on `main` by theme (user chose option B)
 Findings:
@@ -406,6 +406,7 @@ The step-0 commits were staged per theme in mixed files and haven't been tested 
 4. Afterwards:
    - Rebase `tree-scaffold` onto the new `main`, so it picks up the `.gitignore` entries for slurm logs and per-patient configs.
    - Optionally rebase `prototype_fitness_model_tweat` (commit `6ed00ff`) onto it too.
+5. Fix the stale assertion in `tests/test_workflow.py::test_build_clonal_structure_and_attachment_end_to_end` (added 2026-12-16). Commit `8ebfd61` made `bscite_to_inscite.py` diploid (`total_alleles = 2` everywhere, a carried variant reads as VAF 0.5), but the test's last line still expects `total_alleles == 1`. Change it to `== 2`, with a comment on the diploid convention. This is the only failure in the full suite on Euler (also on `main`); the other assertions pass.
 
 ### Decision point before Step 8: mutation exclusion (scheduled 2026-12-15, user decision)
 Keep mutation exclusion (`mutation_node = -1`) or drop it. Decide before writing dimension-changing moves (Step 8). See "Open question" below for the background.
