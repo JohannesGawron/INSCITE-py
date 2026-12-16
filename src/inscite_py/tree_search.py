@@ -275,8 +275,7 @@ class CappseqTreeScore(TreeScore):
 
     Variants: the tree's variants are the master. Tree variants missing from the
     CAPP-seq data contribute nothing (one warning, at construction); CAPP-seq-only
-    variants are ignored. Zero-depth entries contribute 0 (``CappseqModel`` counts
-    them as depth 1).
+    variants are ignored. Zero-depth entries contribute 0, as in ``CappseqModel``.
 
     Speed: incremental updates start from the current tree's fractions (nodes keep
     their ids under fixed-dimension moves), and results are cached by tree, so a

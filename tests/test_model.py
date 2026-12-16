@@ -29,7 +29,13 @@ from scipy.stats import binom as scipy_binom
 
 from inscite_py.growth import predict_clonal_fractions_with_appearing_subclones
 from inscite_py.model import CappseqModel
-from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    SingleCellData,
+    reconcile_variants,
+)
 
 VARIANTS = ["chr1:100:A/G", "chr1:200:C/T"]
 
@@ -615,6 +621,107 @@ def test_independent_vaf_objective_matches_hand_computation():
     vaf_scaled = vaf * (1 - 2 * eps) + eps
     expected = -scipy_binom.logpmf(30, 100, vaf_scaled)
     assert np.isclose(float(result), expected)
+
+
+def _model_with_a_zero_depth_entry():
+    """_minimal_binomial_model's data plus a second time point with zero depth (no
+    observation)."""
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {"pseudotime_points": [0.0, 1.0], VARIANTS[0]: [100, 0]}
+        ),
+        variant_alleles=pl.DataFrame(
+            {"pseudotime_points": [0.0, 1.0], VARIANTS[0]: [30, 0]}
+        ),
+    )
+    return CappseqModel(capp_data=capp, structure=_minimal_binomial_model().structure)
+
+
+def test_independent_vaf_objective_ignores_zero_depth_entries():
+    """A zero-depth entry is no observation and contributes 0, whatever the expected
+    VAF there (0.5 at t=1.0); it must not be scored as one reference read."""
+    model = _model_with_a_zero_depth_entry()
+    result = model.independent_vaf_objective(
+        _independent_evolution([[0.4, 0.0], [0.6, 1.0]])
+    )
+
+    eps = 1e-7
+    expected = -scipy_binom.logpmf(30, 100, 0.3 * (1 - 2 * eps) + eps)
+    assert np.isclose(float(result), expected)
+
+
+def test_objective_gradient_is_finite_with_zero_depth_entries():
+    model = _model_with_a_zero_depth_entry()
+    fractions = jnp.array([[0.4, 0.3], [0.6, 0.7]])
+
+    def objective(clonal_fractions):
+        return model.independent_vaf_objective(
+            ClonalEvolution(clonal_fractions=clonal_fractions)
+        )
+
+    value, grad = jax.value_and_grad(objective)(fractions)
+    assert np.isfinite(value)
+    assert np.all(np.isfinite(grad))
+    np.testing.assert_array_equal(grad[:, 1], [0.0, 0.0])
+
+
+def test_variants_padded_by_reconcile_variants_leave_the_objectives_unchanged():
+    """Regression for the reconciliation -> fit path: a single-cell-only variant is
+    padded into the CAPP-seq data with zero coverage, and the structure built over
+    the padded data gives clone 1 that variant. Both objectives must equal those
+    without the padded variant."""
+    capp = _capp_data()
+    total = pl.DataFrame(
+        {"cell_ids": ["a", "b"], VARIANTS[0]: [10, 10], "chr2:5:G/A": [10, 10]}
+    )
+    alt = pl.DataFrame(
+        {"cell_ids": ["a", "b"], VARIANTS[0]: [0, 5], "chr2:5:G/A": [0, 5]}
+    )
+    single_cells = SingleCellData.from_matrices(
+        total_alleles=total, variant_alleles=alt
+    )
+    padded_capp, _ = reconcile_variants(
+        CappseqData(capp.data[:, [VARIANTS[0]]].copy()), single_cells
+    )
+    assert list(padded_capp.variant_names) == [VARIANTS[0], "chr2:5:G/A"]
+
+    genotypes = {
+        "clone_ids": ["c0", "c1"],
+        "total_alleles": np.full((2, 2), 2),
+        "relative_proportions": [0.5, 0.5],
+    }
+    padded = CappseqModel(
+        capp_data=padded_capp,
+        structure=ClonalStructure.from_genotypes(
+            variants=padded_capp,
+            variant_alleles=np.array([[0, 0], [1, 1]]),
+            **genotypes,
+        ),
+    )
+    unpadded_capp = CappseqData(capp.data[:, [VARIANTS[0]]].copy())
+    unpadded = CappseqModel(
+        capp_data=unpadded_capp,
+        structure=ClonalStructure.from_genotypes(
+            variants=unpadded_capp,
+            variant_alleles=np.array([[0], [1]]),
+            **{**genotypes, "total_alleles": np.full((2, 1), 2)},
+        ),
+    )
+
+    independent = _independent_evolution([[0.7, 0.5, 0.3], [0.3, 0.5, 0.7]])
+    assert np.isclose(
+        float(padded.independent_vaf_objective(independent)),
+        float(unpadded.independent_vaf_objective(independent)),
+    )
+    dependent = ClonalEvolution(
+        relative_fitness=jnp.array([1.3]),
+        initial_condition=jnp.array([0.8, 0.2]),
+        clone_first_appearance=jnp.array([0.0, 0.0]),
+    )
+    assert np.isclose(
+        float(padded.binomial_objective(dependent)),
+        float(unpadded.binomial_objective(dependent)),
+    )
 
 
 def test_independent_vaf_objective_is_differentiable():

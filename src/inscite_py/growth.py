@@ -194,9 +194,8 @@ def log_binom(supporting_reads, depth, vaf):
 
     The scoring counterpart of `simulate.py`'s `_sample_supporting_reads` — both describe
     the same Binomial(depth, vaf) relationship between supporting reads, depth, and VAF;
-    if you change the noise model here, change it there too (and note
-    `CappseqModel._neg_log_likelihood` clamps depth to >= 1 before scoring — `_sample_supporting_reads`
-    doesn't need the analogous clamp, since sampled depths are never used to divide by zero).
+    if you change the noise model here, change it there too. Zero depth is no
+    observation and scores exactly 0; `CappseqModel._neg_log_likelihood` relies on this.
     """
     # Compute log-likelihood, return 0 if invalid
     valid = (

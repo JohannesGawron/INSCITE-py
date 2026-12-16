@@ -457,7 +457,7 @@ class CappseqModel:
 
     def _neg_log_likelihood(self, clonal_fractions: jnp.ndarray) -> jax.Array:
         """Negative log-binomial likelihood of `capp_data`'s observed reads, given
-        `clonal_fractions`. Shared by `binomial_objective`/`independent_vaf_objective` —
+        `clonal_fractions`; entries with zero depth contribute 0. Shared by `binomial_objective`/`independent_vaf_objective` —
         they differ only in how `clonal_fractions` (n_clones, n_timepoints) is derived,
         not in how it's scored against the observed reads.
         """
@@ -474,8 +474,9 @@ class CappseqModel:
         eps = 1e-7
         vafs = vafs * (1 - 2 * eps) + eps
 
-        # Clamp depths to at least 1 to avoid zero-depth instability
-        depths_int = jnp.maximum(cappseq_total_alleles.astype(jnp.int32), 1)
+        # Zero depth is no observation: log_binom scores it as exactly 0 (no clamp to
+        # depth 1, which would count it as one reference read).
+        depths_int = cappseq_total_alleles.astype(jnp.int32)
         supporting_reads_int = cappseq_variant_alleles.astype(jnp.int32)
         log_binomial_probs = self.log_binomial_model(
             supporting_reads_int, depths_int, vafs
