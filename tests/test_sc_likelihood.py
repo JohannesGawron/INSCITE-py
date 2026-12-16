@@ -45,6 +45,7 @@ from inscite_py.sc_likelihood import (
     ReadCountLikelihood,
     SingleCellLikelihood,
     UniformAttachment,
+    sample_site_alt,
     site_log_lik,
 )
 from inscite_py.tree import Tree
@@ -831,3 +832,80 @@ class _TreeDependentPrior(AttachmentPrior):
 
 def test_states_stay_exact_when_the_attachment_prior_changes_with_the_tree():
     _chain_of_states(_likelihood(prior=_TreeDependentPrior()), _tree(), n=200, seed=9)
+
+
+# ---------------------------------------------------------------------------
+# sample_site_alt: the generative counterpart of site_log_lik (used by the
+# simulation). Statistical checks with a fixed seed and wide bounds (5 standard
+# errors), so they are deterministic.
+# ---------------------------------------------------------------------------
+
+SAMPLER_STATES = [(2, 0), (1, 1), (0, 2), (0, 0), (3, 1)]
+
+
+@pytest.mark.parametrize("state", SAMPLER_STATES)
+def test_sampled_alt_counts_follow_site_log_lik(state):
+    """At 4 reads per site, the share of each alt count 0..4 among 200,000 draws
+    matches exp(site_log_lik) for that count."""
+    n_draws, depth = 200_000, 4
+    alt = sample_site_alt(
+        np.full(n_draws, depth), *state, **PARAMS, rng=np.random.default_rng(0)
+    )
+
+    observed = np.bincount(alt, minlength=depth + 1) / n_draws
+    expected = np.exp(
+        site_log_lik(np.arange(depth + 1), np.full(depth + 1, depth), *state, **PARAMS)
+    )
+    tolerance = 5 * np.sqrt(expected * (1 - expected) / n_draws) + 1e-4
+    assert len(observed) == depth + 1
+    np.testing.assert_array_less(np.abs(observed - expected), tolerance)
+
+
+def test_sampler_takes_one_state_per_entry():
+    """States given as arrays apply entry by entry: with one read per site, the
+    share of alt reads per column equals P(1 alt read | 1 read) of its state."""
+    n_rows = 100_000
+    c_ref = np.tile([2, 1, 0, 3], (n_rows, 1))
+    c_alt = np.tile([0, 1, 2, 1], (n_rows, 1))
+    alt = sample_site_alt(
+        np.ones((n_rows, 4), dtype=int),
+        c_ref,
+        c_alt,
+        **PARAMS,
+        rng=np.random.default_rng(1),
+    )
+
+    assert alt.shape == (n_rows, 4)
+    for column, state in enumerate([(2, 0), (1, 1), (0, 2), (3, 1)]):
+        p = math.exp(site_log_lik(np.array([1]), np.array([1]), *state, **PARAMS)[0])
+        assert abs(alt[:, column].mean() - p) < 5 * math.sqrt(p * (1 - p) / n_rows)
+
+
+def test_sampled_alt_is_zero_at_zero_depth_and_never_above_depth():
+    total = np.random.default_rng(2).integers(0, 30, size=(50, 40))
+    alt = sample_site_alt(total, 1, 1, **PARAMS, rng=np.random.default_rng(3))
+
+    assert np.all(alt[total == 0] == 0)
+    assert np.all((alt >= 0) & (alt <= total))
+
+
+def test_sampler_is_reproducible_with_the_same_seed():
+    total = np.full((20, 10), 15)
+    first = sample_site_alt(total, 1, 1, **PARAMS, rng=np.random.default_rng(4))
+    second = sample_site_alt(total, 1, 1, **PARAMS, rng=np.random.default_rng(4))
+    np.testing.assert_array_equal(first, second)
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [({"error_rate": 0.0}, "error_rate"), ({"dropout_rate": 1.0}, "dropout_rate")],
+)
+def test_sampler_rejects_invalid_parameters(change, match):
+    with pytest.raises(ValueError, match=match):
+        sample_site_alt(
+            np.ones(3, dtype=int),
+            1,
+            1,
+            **{**PARAMS, **change},
+            rng=np.random.default_rng(0),
+        )

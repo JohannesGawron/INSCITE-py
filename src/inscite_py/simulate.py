@@ -21,14 +21,18 @@ Lives in its own module (not `types.py`) because it needs `growth.py`'s math, wh
 itself depends on `types.py` — `types.py` can't import anything that imports it back.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Self
 
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 import polars as pl
 
 from inscite_py import growth
+from inscite_py.sc_likelihood import sample_site_alt
+from inscite_py.tree import Tree
 from inscite_py.types import (
     CappseqData,
     ClonalEvolution,
@@ -39,21 +43,37 @@ from inscite_py.types import (
 
 @dataclass(frozen=True)
 class SimulationData:
-    """The output of `simulate()`: ground-truth `clonal_evolution`/`structure`, and
-    `capp_data` simulated from them — everything needed to test whether
-    `CappseqModel.fit()` can recover the ground truth from the simulated observations.
+    """The output of `simulate()` or `simulate_with_single_cells()`: ground-truth
+    `clonal_evolution`/`structure`, and data simulated from them — everything needed
+    to test whether `CappseqModel.fit()` (and, with single cells, the tree search) can
+    recover the ground truth from the simulated observations.
 
     Attributes:
         clonal_evolution: Ground-truth `relative_fitness`/`clone_first_appearance`/`initial_condition`.
         structure: Ground-truth clonal genotype.
         capp_data: Simulated CAPP-seq reads, sampled from `clonal_evolution`/`structure`.
-        scDNA_data: Not simulated yet — always `None` for now.
+        scDNA_data: Simulated single-cell reads (`simulate_with_single_cells` only;
+            `None` from `simulate`). Each cell's time point is in
+            `obs["pseudotime_points"]`; the true attachment is deliberately not stored
+            here, only in `cell_ground_truth`.
+        tree: Ground-truth tree (`simulate_with_single_cells` only); node v is clone v.
+        cell_ground_truth: Per cell (index: cell ids, as in `scDNA_data`):
+            `clone_id` (the node's id as a string, the format of
+            `SingleCellModel.assign_cells_by_max_posterior`), `doublet` (bool),
+            `second_clone_id` (a doublet's second cell, missing for singlets) and
+            `pseudotime_points` (`simulate_with_single_cells` only).
+        site_parameters: The single-cell site model's `error_rate`, `concentration`,
+            `dropout_rate`, `background_rate`, plus `doublet_rate`
+            (`simulate_with_single_cells` only).
     """
 
     clonal_evolution: ClonalEvolution
     structure: ClonalStructure
     capp_data: CappseqData
     scDNA_data: SingleCellData | None = None
+    tree: Tree | None = None
+    cell_ground_truth: pd.DataFrame | None = None
+    site_parameters: dict[str, float] | None = None
 
     @classmethod
     def simulate(
@@ -151,6 +171,171 @@ class SimulationData:
             clonal_evolution=clonal_evolution, structure=structure, capp_data=capp_data
         )
 
+    @classmethod
+    def simulate_with_single_cells(
+        cls,
+        *,
+        n_clones: int,
+        snvs_per_clone: int | Sequence[int],
+        relative_fitness: jnp.ndarray | np.ndarray,
+        n_pseudotime_points: int,
+        cells_per_timepoint: Sequence[int],
+        doublet_rate: float,
+        error_rate: float,
+        dropout_rate: float,
+        sc_depth_n: float,
+        sc_depth_p: float,
+        cappseq_depth_n: float,
+        cappseq_depth_p: float,
+        rng: np.random.Generator,
+        concentration: float = 4.0,
+        background_rate: float = 0.04,
+        new_subclones: bool = True,
+        min_founding_clones: int = 3,
+        expected_initial_fraction_clone_0: float = 0.8,
+        dirichlet_concentration_scale: float = 2.0,
+        reference_genome: str = "hg19",
+    ) -> Self:
+        """Simulate single-cell and CAPP-seq data from one random tree and one set of
+        growth dynamics, with the ground truth.
+
+        1. Tree: a uniformly random topology on `n_clones` nodes rooted at node 0
+           (clone 0, healthy tissue, no SNVs); non-root node v carries
+           `snvs_per_clone[v - 1]` SNVs of its own, in random variant order. Genotypes
+           are diploid: alt 0/1 out of 2 copies.
+        2. Dynamics: drawn as in `simulate` (appearance times, Dirichlet initial
+           fractions), except that no clone appears before its parent: a parent
+           drawn to appear later than one of its children appears with that child
+           instead. Clones only move earlier, so at least `min_founding_clones`
+           non-root clones found (more may, as ancestors of founders found too).
+        3. CAPP-seq: reads from the growth model at pseudotimes
+           `0, ..., n_pseudotime_points - 1`, as in `simulate`.
+        4. Single cells: at time point t, `cells_per_timepoint[t]` cells, each
+           attached to a clone drawn with the clone fractions at t. With probability
+           `doublet_rate` a cell is a doublet: a second clone is drawn the same way
+           and the copies are pooled per site (4 copies). Depth per cell and site is
+           negative binomial (`sc_depth_n`, `sc_depth_p`); alt reads come from the
+           SCATI site model (`sc_likelihood.sample_site_alt`).
+
+        Args:
+            n_clones: Number of clones (tree nodes), including the root; at least 2.
+            snvs_per_clone: SNVs unique to each non-root clone: one count for all, or
+                one per clone (length `n_clones - 1`); each at least 1.
+            relative_fitness: Fitness of clones 1..n_clones-1 relative to clone 0.
+            n_pseudotime_points: Number of time points.
+            cells_per_timepoint: Cells sampled per time point (non-negative).
+            doublet_rate: Probability that a cell is a doublet, in [0, 1).
+            error_rate: Site model error rate `e`.
+            dropout_rate: Site model per-copy dropout rate `d`.
+            sc_depth_n: Negative-binomial `n` of single-cell depth.
+            sc_depth_p: Negative-binomial `p` of single-cell depth.
+            cappseq_depth_n: Negative-binomial `n` of CAPP-seq depth.
+            cappseq_depth_p: Negative-binomial `p` of CAPP-seq depth.
+            rng: Source of randomness.
+            concentration: Site model concentration `w` per copy.
+            background_rate: Site model background rate `b`.
+            new_subclones: As in `simulate`.
+            min_founding_clones: As in `simulate`.
+            expected_initial_fraction_clone_0: As in `simulate`.
+            dirichlet_concentration_scale: As in `simulate`.
+            reference_genome: Recorded on all simulated data.
+
+        Returns:
+            The ground truth (`clonal_evolution`, `structure`, `tree`,
+            `cell_ground_truth`, `site_parameters`) and the data (`capp_data`,
+            `scDNA_data`).
+
+        Raises:
+            ValueError: on invalid input (see Args), or site model parameters out of
+                range.
+        """
+        if n_clones < 2:
+            raise ValueError(f"n_clones must be at least 2, got {n_clones}.")
+        relative_fitness = jnp.asarray(relative_fitness)
+        if relative_fitness.shape != (n_clones - 1,):
+            raise ValueError(
+                f"relative_fitness must have shape ({n_clones - 1},), "
+                f"got {relative_fitness.shape}."
+            )
+        snv_counts = _snv_counts(snvs_per_clone, n_clones)
+        cell_counts = np.asarray(cells_per_timepoint, dtype=int)
+        if cell_counts.shape != (n_pseudotime_points,) or (cell_counts < 0).any():
+            raise ValueError(
+                "cells_per_timepoint must hold one non-negative count per time point "
+                f"({n_pseudotime_points}), got {list(cells_per_timepoint)}."
+            )
+        if not 0.0 <= doublet_rate < 1.0:
+            raise ValueError(f"doublet_rate must lie in [0, 1), got {doublet_rate}.")
+        site_parameters = {
+            "error_rate": error_rate,
+            "concentration": concentration,
+            "dropout_rate": dropout_rate,
+            "background_rate": background_rate,
+        }
+        sample_site_alt(np.zeros(0, dtype=int), 0, 0, **site_parameters, rng=rng)
+
+        tree = _random_tree(snv_counts, rng)
+        pseudotimes = jnp.arange(n_pseudotime_points, dtype=float)
+        appearance_indices = _sample_clone_appearance_indices(
+            n_clones, n_pseudotime_points, new_subclones, min_founding_clones, rng
+        )
+        for node in tree.dft_order[:0:-1]:  # children before parents
+            parent = tree.parent[node]
+            appearance_indices[parent] = min(
+                appearance_indices[parent], appearance_indices[node]
+            )
+        initial_condition = _sample_initial_fractions(
+            n_clones,
+            appearance_indices,
+            expected_initial_fraction_clone_0,
+            dirichlet_concentration_scale,
+            rng,
+        )
+        clonal_evolution = ClonalEvolution(
+            relative_fitness=relative_fitness,
+            clone_first_appearance=pseudotimes[appearance_indices],
+            initial_condition=initial_condition,
+            pseudotime_points=pseudotimes,
+        )
+        structure = _structure_from_tree(tree, initial_condition, reference_genome)
+
+        fractions = np.asarray(
+            growth.predict_clonal_fractions_with_appearing_subclones(
+                clonal_evolution, pseudotimes
+            )
+        )
+        capp_data = _simulate_capp_data(
+            structure=structure,
+            pseudotimes=pseudotimes,
+            expected_vafs=growth.compute_expected_cappseq_VAF(structure, fractions),
+            sequencing_depth_n=cappseq_depth_n,
+            sequencing_depth_p=cappseq_depth_p,
+            rng=rng,
+            reference_genome=reference_genome,
+        )
+
+        scDNA_data, cell_ground_truth = _simulate_single_cells(
+            tree=tree,
+            fractions=fractions,
+            pseudotimes=np.asarray(pseudotimes),
+            cell_counts=cell_counts,
+            doublet_rate=doublet_rate,
+            site_parameters=site_parameters,
+            sc_depth_n=sc_depth_n,
+            sc_depth_p=sc_depth_p,
+            rng=rng,
+            reference_genome=reference_genome,
+        )
+        return cls(
+            clonal_evolution=clonal_evolution,
+            structure=structure,
+            capp_data=capp_data,
+            scDNA_data=scDNA_data,
+            tree=tree,
+            cell_ground_truth=cell_ground_truth,
+            site_parameters={**site_parameters, "doublet_rate": doublet_rate},
+        )
+
 
 def _sample_clone_appearance_indices(
     n_clones: int,
@@ -193,6 +378,11 @@ def _sample_initial_fractions(
     founders = np.flatnonzero(appearance_indices == 0)
     n_founders = len(founders)
 
+    initial_condition = np.zeros(n_clones)
+    if n_founders == 1:  # only the reference clone founds
+        initial_condition[founders] = 1.0
+        return jnp.asarray(initial_condition)
+
     alpha = np.ones(n_founders)
     alpha[0] = (
         expected_initial_fraction_clone_0
@@ -201,7 +391,6 @@ def _sample_initial_fractions(
     )
     alpha *= dirichlet_concentration_scale
 
-    initial_condition = np.zeros(n_clones)
     initial_condition[founders] = rng.dirichlet(alpha)
     return jnp.asarray(initial_condition)
 
@@ -343,3 +532,117 @@ def _simulate_capp_data(
         variant_alleles=as_matrix(supporting_reads),
         reference_genome=reference_genome,
     )
+
+
+def _snv_counts(snvs_per_clone: int | Sequence[int], n_clones: int) -> np.ndarray:
+    """`snvs_per_clone` as one count per non-root clone, validated."""
+    if isinstance(snvs_per_clone, int | np.integer):
+        counts = np.full(n_clones - 1, int(snvs_per_clone))
+    else:
+        counts = np.asarray(snvs_per_clone, dtype=int)
+    if counts.shape != (n_clones - 1,) or (counts < 1).any():
+        raise ValueError(
+            "snvs_per_clone must be a count of at least 1, or one such count per "
+            f"non-root clone ({n_clones - 1}), got {snvs_per_clone}."
+        )
+    return counts
+
+
+def _random_tree(snv_counts: np.ndarray, rng: np.random.Generator) -> Tree:
+    """A tree with a uniformly random topology on `len(snv_counts) + 1` nodes rooted
+    at 0 (from `Tree.random`), whose node v carries `snv_counts[v - 1]` SNVs; the
+    root carries none. Variants are placed on nodes in random order."""
+    n_nodes = len(snv_counts) + 1
+    names = _variant_names(int(snv_counts.sum()))
+    topology = Tree.random(names[: n_nodes - 1], rng=rng, n_nodes=n_nodes)
+    mutation_node = rng.permutation(np.repeat(np.arange(1, n_nodes), snv_counts))
+    return Tree(
+        parent=topology.parent,
+        mutation_node=mutation_node,
+        variant_names=tuple(names),
+    )
+
+
+def _structure_from_tree(
+    tree: Tree, relative_proportions: jnp.ndarray, reference_genome: str
+) -> ClonalStructure:
+    """The tree's genotypes as a `ClonalStructure`: clone v is node v (id `"v"`), with
+    alt copies `tree.genotype_alt` out of 2."""
+    clone_ids = [str(v) for v in range(tree.n_nodes)]
+    proportions = np.asarray(relative_proportions).tolist()
+
+    def as_matrix(counts: np.ndarray) -> pl.DataFrame:
+        df = pl.DataFrame(np.ascontiguousarray(counts), schema=list(tree.variant_names))
+        return df.insert_column(
+            0, pl.Series("relative_proportions", proportions)
+        ).insert_column(0, pl.Series("clone_ids", clone_ids))
+
+    return ClonalStructure.from_matrices(
+        total_alleles=as_matrix(np.full(tree.genotype_alt.shape, 2)),
+        variant_alleles=as_matrix(tree.genotype_alt),
+        reference_genome=reference_genome,
+    )
+
+
+def _simulate_single_cells(
+    *,
+    tree: Tree,
+    fractions: np.ndarray,
+    pseudotimes: np.ndarray,
+    cell_counts: np.ndarray,
+    doublet_rate: float,
+    site_parameters: dict[str, float],
+    sc_depth_n: float,
+    sc_depth_p: float,
+    rng: np.random.Generator,
+    reference_genome: str,
+) -> tuple[SingleCellData, pd.DataFrame]:
+    """Single cells per time point (see `simulate_with_single_cells`, step 4): the
+    `SingleCellData` and the per-cell ground truth."""
+    n_clones = tree.n_nodes
+    first, second, doublet, times = [], [], [], []
+    for t, n_cells in enumerate(cell_counts):
+        probs = np.clip(fractions[:, t], 0.0, None)
+        probs = probs / probs.sum()
+        first.append(rng.choice(n_clones, size=n_cells, p=probs))
+        second.append(rng.choice(n_clones, size=n_cells, p=probs))
+        doublet.append(rng.random(n_cells) < doublet_rate)
+        times.append(np.full(n_cells, pseudotimes[t]))
+    first_node = np.concatenate(first)
+    is_doublet = np.concatenate(doublet)
+    second_node = np.where(is_doublet, np.concatenate(second), -1)
+    cell_times = np.concatenate(times)
+
+    genotype = tree.genotype_alt
+    c_alt = genotype[first_node] + np.where(
+        is_doublet[:, None], genotype[np.maximum(second_node, 0)], 0
+    )
+    c_ref = np.where(is_doublet[:, None], 4, 2) - c_alt
+    depth = rng.negative_binomial(n=sc_depth_n, p=sc_depth_p, size=c_alt.shape)
+    alt = sample_site_alt(depth, c_ref, c_alt, **site_parameters, rng=rng)
+
+    cell_ids = [f"cell{i}" for i in range(len(first_node))]
+    names = list(tree.variant_names)
+
+    def as_matrix(counts: np.ndarray) -> pd.DataFrame:
+        df = pd.DataFrame(counts, columns=names)
+        df.insert(0, "cell_ids", cell_ids)
+        return df
+
+    data = SingleCellData.from_matrices(
+        total_alleles=as_matrix(depth),
+        variant_alleles=as_matrix(alt),
+        reference_genome=reference_genome,
+    )
+    data.data.obs["pseudotime_points"] = cell_times
+
+    truth = pd.DataFrame(
+        {
+            "clone_id": [str(v) for v in first_node],
+            "second_clone_id": [str(v) if v >= 0 else None for v in second_node],
+            "doublet": is_doublet,
+            "pseudotime_points": cell_times,
+        },
+        index=pd.Index(cell_ids, name="cell_ids"),
+    )
+    return data, truth

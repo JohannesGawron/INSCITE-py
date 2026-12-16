@@ -50,6 +50,7 @@ __all__ = [
     "ReadCountLikelihood",
     "SingleCellLikelihood",
     "UniformAttachment",
+    "sample_site_alt",
     "site_log_lik",
 ]
 
@@ -86,6 +87,63 @@ def _betabinom_logpmf(
     """``log BetaBinomial(alt | total, a, b)``, elementwise."""
     log_choose = gammaln(total + 1) - gammaln(alt + 1) - gammaln(total - alt + 1)
     return log_choose + betaln(alt + a, total - alt + b) - betaln(a, b)
+
+
+def sample_site_alt(
+    total: np.ndarray,
+    c_ref: int | np.ndarray,
+    c_alt: int | np.ndarray,
+    *,
+    error_rate: float,
+    concentration: float,
+    dropout_rate: float,
+    background_rate: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Draw alt (supporting) read counts out of ``total`` reads at sites in genotype
+    state ``(c_ref, c_alt)``, elementwise: the generative counterpart of
+    ``site_log_lik`` (same model, see the module docstring; if you change one,
+    change the other).
+
+    Per entry, each copy survives with probability ``1 - dropout_rate``. With ``k``
+    surviving ref and ``l`` surviving alt copies, ``k + l >= 1``, the alt fraction is
+    ``p ~ Beta(w (k+l) f, w (k+l) (1-f))`` with ``f = (l (1-e) + k e) / (k+l)``; if
+    every copy dropped out, ``p ~ Beta(w b / 2, w b / 2)``. Then
+    ``alt ~ Binomial(total, p)``.
+
+    Args:
+        total: Reads per site (any shape).
+        c_ref: Reference copies, a scalar or an array broadcastable to ``total``.
+        c_alt: Alt copies, likewise.
+        error_rate: ``e``.
+        concentration: ``w``, per surviving copy.
+        dropout_rate: per-copy dropout probability.
+        background_rate: ``b``.
+        rng: random generator.
+
+    Returns:
+        Alt read counts, shape of ``total``; 0 where ``total`` is 0.
+
+    Raises:
+        ValueError: if a parameter is out of range.
+    """
+    _check_params(error_rate, concentration, dropout_rate, background_rate)
+    total = np.asarray(total)
+    c_ref_arr = np.broadcast_to(np.asarray(c_ref, dtype=int), total.shape)
+    c_alt_arr = np.broadcast_to(np.asarray(c_alt, dtype=int), total.shape)
+
+    kept_ref = rng.binomial(c_ref_arr, 1 - dropout_rate)
+    kept_alt = rng.binomial(c_alt_arr, 1 - dropout_rate)
+    survivors = kept_ref + kept_alt
+    any_survivor = survivors > 0
+    f = (kept_alt * (1 - error_rate) + kept_ref * error_rate) / np.maximum(survivors, 1)
+    scale = concentration * survivors
+    background = concentration * background_rate / 2
+    p = rng.beta(
+        np.where(any_survivor, scale * f, background),
+        np.where(any_survivor, scale * (1 - f), background),
+    )
+    return rng.binomial(total, p)
 
 
 def site_log_lik(
