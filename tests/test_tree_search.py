@@ -332,6 +332,42 @@ def test_profile_warm_start_reaches_the_same_maximum():
     assert warm == pytest.approx(cold, abs=1e-6)
 
 
+@pytest.mark.parametrize(
+    "layer, value, match",
+    [
+        ("alt", np.nan, "finite"),
+        ("alt", np.inf, "finite"),
+        ("depth", np.inf, "finite"),
+        ("alt", -1, "non-negative"),
+        ("depth", -1, "non-negative"),
+        ("alt", 10_000, "exceed"),
+    ],
+)
+def test_profile_rejects_invalid_read_counts(layer, value, match):
+    """At a covered entry (depth > 0), a NaN alt count would otherwise be read as 0
+    alt reads, i.e. as reference-only evidence."""
+    clone_vafs, alt, depth = _random_problem(0)
+    alt, depth = alt.astype(float), depth.astype(float)
+    (alt if layer == "alt" else depth)[1, 2] = value
+    with pytest.raises(ValueError, match=match):
+        profile_clone_fractions(clone_vafs, alt, depth)
+
+
+def test_profile_treats_missing_depth_like_zero_depth():
+    """Missing depth (NaN) means not observed, as documented: that entry contributes
+    0 whatever its alt count, exactly as with zero depth."""
+    clone_vafs, alt, depth = _random_problem(0)
+    zero_alt, zero_depth = alt.copy(), depth.copy()
+    zero_alt[1, 2], zero_depth[1, 2] = 0, 0
+    expected, _ = profile_clone_fractions(clone_vafs, zero_alt, zero_depth)
+
+    missing_alt, missing_depth = alt.astype(float), depth.astype(float)
+    missing_alt[1, 2], missing_depth[1, 2] = np.nan, np.nan
+    value, _ = profile_clone_fractions(clone_vafs, missing_alt, missing_depth)
+
+    assert value == pytest.approx(expected, abs=1e-9)
+
+
 def test_profile_rejects_a_start_of_the_wrong_shape():
     clone_vafs, alt, depth = _random_problem(0)
     with pytest.raises(ValueError, match="initial"):

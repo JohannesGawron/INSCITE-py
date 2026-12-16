@@ -185,7 +185,8 @@ def profile_clone_fractions(
         reaching it; each column sums to 1.
 
     Raises:
-        ValueError: if the shapes don't fit together.
+        ValueError: if the shapes don't fit together, or where depth isn't missing,
+            if alt or depth are non-finite or negative, or alt exceeds depth.
     """
     vafs = np.asarray(clone_vafs, dtype=float) * (1 - 2 * _VAF_EPS) + _VAF_EPS
     alt_reads = np.asarray(alt, dtype=float)
@@ -201,9 +202,17 @@ def profile_clone_fractions(
         )
     n_clones, n_timepoints = vafs.shape[0], alt_reads.shape[0]
 
+    measured = ~np.isnan(total)  # missing depth: not observed, contributes 0
+    measured_alt, measured_depth = alt_reads[measured], total[measured]
+    if not (np.isfinite(measured_alt).all() and np.isfinite(measured_depth).all()):
+        raise ValueError("alt and depth must be finite where depth isn't missing.")
+    if (measured_alt < 0).any() or (measured_depth < 0).any():
+        raise ValueError("alt and depth must be non-negative.")
+    if (measured_alt > measured_depth).any():
+        raise ValueError("alt must not exceed depth.")
     observed = np.nan_to_num(total) > 0
-    alt_reads = np.where(observed, np.nan_to_num(alt_reads), 0.0)
-    ref_reads = np.where(observed, np.nan_to_num(total) - alt_reads, 0.0)
+    alt_reads = np.where(observed, alt_reads, 0.0)
+    ref_reads = np.where(observed, total - alt_reads, 0.0)
     log_coefficients = float(
         np.where(
             observed,

@@ -228,6 +228,72 @@ def test_from_matrices_accepts_polars_input():
 
 
 # ---------------------------------------------------------------------------
+# Read-count checks, shared by all three subclasses: both count layers finite and
+# non-negative, variant alleles not above total alleles.
+# ---------------------------------------------------------------------------
+
+_MATRIX_FACTORIES = {
+    CappseqData: _capp_matrices,
+    SingleCellData: _single_cell_matrices,
+    ClonalStructure: _clonal_structure_matrices,
+}
+
+
+def _from_matrices_with_entry(cls, layer, value):
+    """`cls` built from its factory matrices, with the first row's `chr1:100:C/T`
+    entry of `layer` ("total" or "variant") set to `value`."""
+    total_alleles, variant_alleles = _MATRIX_FACTORIES[cls]()
+    frame = total_alleles if layer == "total" else variant_alleles
+    frame["chr1:100:C/T"] = frame["chr1:100:C/T"].astype(float)
+    frame.loc[0, "chr1:100:C/T"] = value
+    return cls.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+@pytest.mark.parametrize(
+    "layer, value, match",
+    [
+        ("variant", np.nan, "finite"),
+        ("total", np.nan, "finite"),
+        ("variant", np.inf, "finite"),
+        ("total", np.inf, "finite"),
+        ("variant", -1, "non-negative"),
+        ("total", -1, "non-negative"),
+        ("variant", 1000, "exceed"),
+    ],
+)
+def test_read_counts_must_be_finite_non_negative_and_alt_at_most_total(
+    cls, layer, value, match
+):
+    with pytest.raises(ValueError, match=match):
+        _from_matrices_with_entry(cls, layer, value)
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+def test_read_counts_accept_alt_equal_to_total(cls):
+    total_alleles, _ = _MATRIX_FACTORIES[cls]()
+    data = _from_matrices_with_entry(
+        cls, "variant", total_alleles.loc[0, "chr1:100:C/T"]
+    )
+    assert data.data.X[0, 0] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+def test_read_counts_accept_zero_coverage(cls):
+    """Zero total and zero variant alleles (no coverage, as `reconcile_variants` pads
+    with) pass the checks."""
+    total_alleles, variant_alleles = _MATRIX_FACTORIES[cls]()
+    total_alleles["chr1:100:C/T"] = 0
+    variant_alleles["chr1:100:C/T"] = 0
+    data = cls.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    assert data.data.n_vars == 2
+
+
+# ---------------------------------------------------------------------------
 # CappseqData
 # ---------------------------------------------------------------------------
 
@@ -749,6 +815,8 @@ def test_from_genotypes_renormalizes_proportions_like_from_matrices(caplog):
         ({"clone_ids": ["0", "1", "1"]}, "unique"),
         ({"variant_alleles": np.array([[0, 0], [-1, 0], [1, 1]])}, "non-negative"),
         ({"total_alleles": np.array([[2, 2], [2, -2], [2, 2]])}, "non-negative"),
+        ({"variant_alleles": np.array([[0, 0], [np.nan, 0], [1, 1]])}, "finite"),
+        ({"total_alleles": np.array([[2, 2], [2, np.inf], [2, 2]])}, "finite"),
         ({"relative_proportions": [0.5, -0.1, 0.6]}, "non-negative"),
         ({"variant_alleles": np.array([[0, 0], [3, 0], [1, 1]])}, "exceed"),
     ],

@@ -294,7 +294,7 @@ P_ALT_WT = EPSILON * (1 - DROPOUT**2) + DROPOUT**2 / 2  # = 0.01995 + 0.00125 = 
 P_ALT_HOM = (1 - EPSILON) * (1 - DROPOUT**2) + DROPOUT**2 / 2  # = 0.9788
 
 
-def test_hand_values_have_the_numbers_quoted_in_the_comments():### Values hand verified
+def test_hand_values_have_the_numbers_quoted_in_the_comments():  ### Values hand verified
     """Guards the arithmetic in the comments, so they can be read as the values."""
     assert P_ALT_HET == pytest.approx(0.5, abs=1e-15)
     assert P_ALT_WT == pytest.approx(0.0212, abs=1e-15)
@@ -466,14 +466,6 @@ def test_where_a_missing_variant_sits_in_the_tree_does_not_matter():
     np.testing.assert_allclose(
         likelihood.node_log_lik(on_root), likelihood.node_log_lik(on_leaf)
     )
-
-
-def test_rejects_more_supporting_reads_than_total_reads():
-    alt = ALT.copy()
-    alt[0, 0] = TOTAL[0, 0] + 1
-
-    with pytest.raises(ValueError, match="alt"):
-        _likelihood(data=_sc_data(alt=alt))
 
 
 def test_rejects_a_tree_over_other_variants():

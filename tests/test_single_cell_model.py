@@ -199,14 +199,14 @@ def test_search_tree_runs_the_mcmc_on_the_single_cell_score():
 def _capp_data() -> CappseqData:
     """CAPP-seq reads for NAMES at 2 time points, expected from `_tree()` with clone
     fractions (0.1, 0.2, 0.3, 0.4) and (0.4, 0.3, 0.2, 0.1) at depth 2000 (VAFs
-    0.25/0.15/0.2 and 0.25/0.1/0.05; exact integers)."""
+    0.25/0.15/0.2 and 0.25/0.1/0.05; exact integers). Same (default) reference
+    genome as the single-cell fixtures, as `search_tree` requires."""
     times = {"pseudotime_points": [0.0, 1.0]}
     depth = {name: [2000, 2000] for name in NAMES}
     alt = dict(zip(NAMES, [[500, 500], [300, 200], [400, 100]], strict=True))
     return CappseqData.from_matrices(
         total_alleles=pd.DataFrame({**times, **depth}),
         variant_alleles=pd.DataFrame({**times, **alt}),
-        reference_genome="hg38",
     )
 
 

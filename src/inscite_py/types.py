@@ -129,10 +129,12 @@ class VariantData:
     def __post_init__(self) -> None:
         """Validate and finish setting up `self.data`: expand `var_names` into
         chr/pos/ref/alt columns, check the required layers/`uns` entries are present,
-        compute `X` (VAFs) from them, then run any subclass-specific checks.
+        check the read counts (`_verify_read_counts`), compute `X` (VAFs) from them,
+        then run any subclass-specific checks.
         """
         self._expand_variant_annotation()
         self._verify_ann_data_integrity()
+        self._verify_read_counts()
         self._compute_vafs()
         self._verify_subclass_specific()
 
@@ -195,6 +197,47 @@ class VariantData:
             total_alleles == 0, 1, total_alleles
         )  # avoid division by zero
         self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, np.nan)
+
+    def _verify_read_counts(self) -> None:
+        """Check the `_LAYER_TOTAL_ALLELES` and `_LAYER_VARIANT_ALLELES` values: both
+        finite (no NaN, no inf) and non-negative, and no variant allele count above its
+        total allele count (equal is fine). Zero coverage (0 in both) passes.
+
+        Raises:
+            ValueError: if any of these fails, naming up to five (row, variant) pairs
+                where it does.
+        """
+        variant_alleles = np.asarray(
+            self.data.layers[_LAYER_VARIANT_ALLELES], dtype=float
+        )
+        total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES], dtype=float)
+
+        def examples(mask: np.ndarray) -> list[tuple[str, str]]:
+            rows, columns = np.nonzero(mask)
+            return [
+                (self.data.obs_names[r], self.data.var_names[c])
+                for r, c in zip(rows[:5], columns[:5])
+            ]
+
+        not_finite = ~np.isfinite(variant_alleles) | ~np.isfinite(total_alleles)
+        if not_finite.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' and '{_LAYER_TOTAL_ALLELES}' must be "
+                f"finite; (row, variant) pairs where they aren't: {examples(not_finite)}"
+            )
+        negative = (variant_alleles < 0) | (total_alleles < 0)
+        if negative.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' and '{_LAYER_TOTAL_ALLELES}' must be "
+                f"non-negative; (row, variant) pairs where they aren't: "
+                f"{examples(negative)}"
+            )
+        exceeding = variant_alleles > total_alleles
+        if exceeding.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' must not exceed '{_LAYER_TOTAL_ALLELES}'; "
+                f"(row, variant) pairs where it does: {examples(exceeding)}"
+            )
 
     def _verify_subclass_specific(self) -> None:
         """Hook for subclasses to enforce additional integrity checks on `self.data`."""
@@ -816,29 +859,15 @@ class ClonalStructure(VariantData):
         return self.data.n_obs
 
     def _verify_subclass_specific(self) -> None:
-        """Validate the allele counts and `_OBS_RELATIVE_PROPORTION_COL`: no clone may
-        carry more variant than total allele copies at a variant (equal is fine, e.g.
-        homozygous mutated); every proportion must be non-negative; if the
-        proportions don't sum to 1, warn and renormalize them in place.
+        """Validate `_OBS_RELATIVE_PROPORTION_COL`: every proportion must be
+        non-negative; if the proportions don't sum to 1, warn and renormalize them in
+        place. (The allele counts are checked by `_verify_read_counts`: a clone may
+        carry as many variant as total allele copies, e.g. homozygous mutated, but not
+        more.)
 
         Raises:
-            ValueError: if a variant allele count exceeds its total allele count, or
-                any proportion is negative.
+            ValueError: if any proportion is negative.
         """
-        variant_alleles = np.asarray(self.data.layers[_LAYER_VARIANT_ALLELES])
-        total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES])
-        exceeding = variant_alleles > total_alleles
-        if exceeding.any():
-            clone_idx, variant_idx = np.nonzero(exceeding)
-            examples = [
-                (self.data.obs_names[c], self.data.var_names[v])
-                for c, v in zip(clone_idx[:5], variant_idx[:5])
-            ]
-            raise ValueError(
-                f"'{_LAYER_VARIANT_ALLELES}' must not exceed '{_LAYER_TOTAL_ALLELES}'; "
-                f"(clone, variant) pairs where it does: {examples}"
-            )
-
         relative_proportions = self.data.obs[_OBS_RELATIVE_PROPORTION_COL]
         if (relative_proportions < 0).any():
             raise ValueError(
@@ -1051,7 +1080,7 @@ class ClonalStructure(VariantData):
         `var_names`, checking the layers/`uns` entries exist), which `variants`
         already passed. Still computes `X` and runs the same allele-count and
         proportion checks as `from_matrices` (including the renormalization
-        warning), plus shape, uniqueness and non-negativity checks of the inputs. The
+        warning), plus shape and uniqueness checks of the inputs. The
         result equals `from_matrices` on the same values. The input arrays are
         copied, and `variants` is left unchanged.
 
@@ -1068,8 +1097,9 @@ class ClonalStructure(VariantData):
             A new `ClonalStructure`.
 
         Raises:
-            ValueError: on shape mismatches, duplicate clone IDs, negative allele counts
-                or proportions, or variant allele counts exceeding total allele counts.
+            ValueError: on shape mismatches, duplicate clone IDs, non-finite or
+                negative allele counts, negative proportions, or variant allele
+                counts exceeding total allele counts.
         """
         variant_alleles = np.array(variant_alleles, copy=True)
         total_alleles = np.array(total_alleles, copy=True)
@@ -1100,8 +1130,6 @@ class ClonalStructure(VariantData):
             )
         if len(set(clone_ids)) != n_clones:
             raise ValueError(f"clone_ids must be unique, got {clone_ids}.")
-        if (variant_alleles < 0).any() or (total_alleles < 0).any():
-            raise ValueError("variant_alleles and total_alleles must be non-negative.")
 
         clone_id_values = pd.Series(clone_ids).to_numpy()
         obs = pd.DataFrame(
@@ -1126,6 +1154,7 @@ class ClonalStructure(VariantData):
         # only the parts that depend on the new values.
         result = object.__new__(cls)
         object.__setattr__(result, "data", annotated_data)
+        result._verify_read_counts()
         result._compute_vafs()
         result._verify_subclass_specific()
         return result

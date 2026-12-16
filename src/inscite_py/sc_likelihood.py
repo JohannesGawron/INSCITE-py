@@ -111,17 +111,17 @@ def site_log_lik(
     log_drop, log_keep = math.log(dropout_rate), math.log1p(-dropout_rate)
 
     terms = []
-    for k in range(c_ref + 1):
+    for n_ref in range(c_ref + 1):
         for n_alt in range(c_alt + 1):
-            survivors = k + n_alt
+            survivors = n_ref + n_alt
             if survivors == 0:
                 continue
             log_weight = (
-                math.log(math.comb(c_ref, k) * math.comb(c_alt, n_alt))
+                math.log(math.comb(c_ref, n_ref) * math.comb(c_alt, n_alt))
                 + survivors * log_keep
                 + (c_ref + c_alt - survivors) * log_drop
             )
-            f = (n_alt * (1 - error_rate) + k * error_rate) / survivors
+            f = (n_alt * (1 - error_rate) + n_ref * error_rate) / survivors
             scale = concentration * survivors
             terms.append(
                 log_weight + _betabinom_logpmf(alt, total, scale * f, scale * (1 - f))
@@ -205,7 +205,8 @@ class ReadCountLikelihood(SingleCellLikelihood):
 
     Raises:
         ValueError: if a parameter is out of range, or the counts are negative,
-            non-integer, missing, or have more supporting than total reads.
+            non-integer or missing. (More supporting than total reads can't
+            occur: ``SingleCellData`` rejects them.)
     """
 
     def __init__(
@@ -251,10 +252,6 @@ class ReadCountLikelihood(SingleCellLikelihood):
         alt[:, present] = _counts(
             np.asarray(layers[_LAYER_VARIANT_ALLELES])[:, index[present]], "alt"
         )
-        if (alt > total).any():
-            raise ValueError(
-                "alt (supporting) reads exceed total reads for some entries."
-            )
 
         tables = {
             state: site_log_lik(
