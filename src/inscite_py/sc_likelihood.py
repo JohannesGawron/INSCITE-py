@@ -112,16 +112,16 @@ def site_log_lik(
 
     terms = []
     for k in range(c_ref + 1):
-        for l in range(c_alt + 1):
-            survivors = k + l
+        for n_alt in range(c_alt + 1):
+            survivors = k + n_alt
             if survivors == 0:
                 continue
             log_weight = (
-                math.log(math.comb(c_ref, k) * math.comb(c_alt, l))
+                math.log(math.comb(c_ref, k) * math.comb(c_alt, n_alt))
                 + survivors * log_keep
                 + (c_ref + c_alt - survivors) * log_drop
             )
-            f = (l * (1 - error_rate) + k * error_rate) / survivors
+            f = (n_alt * (1 - error_rate) + k * error_rate) / survivors
             scale = concentration * survivors
             terms.append(
                 log_weight + _betabinom_logpmf(alt, total, scale * f, scale * (1 - f))
