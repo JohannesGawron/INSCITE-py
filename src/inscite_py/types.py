@@ -1242,7 +1242,7 @@ def _padded(data: _D, variants: list[str]) -> _D:
         var=adata.var.reindex(variants),
         layers=layers,
         varm=varm,
-        obsm={name: np.array(values, copy=True) for name, values in adata.obsm.items()},
+        obsm={name: values.copy() for name, values in adata.obsm.items()},
         uns=copy.deepcopy(dict(adata.uns)),
     )
     return type(data)(padded)
