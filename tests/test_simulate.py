@@ -1,4 +1,4 @@
-"""Tests for `SimulationData.simulate_with_single_cells` (src/inscite_py/simulate.py):
+"""Tests for `SingleCellSimulation.simulate_with_single_cells` (src/inscite_py/simulate.py):
 single-cell and CAPP-seq data simulated from one random tree and one set of growth
 dynamics, with the ground truth returned alongside.
 
@@ -23,14 +23,18 @@ import pytest
 from inscite_py import growth
 from inscite_py.model import SingleCellModel
 from inscite_py.sc_likelihood import ReadCountLikelihood, site_log_lik
-from inscite_py.simulate import SimulationData
+from inscite_py.simulate import (
+    SimulationData,
+    SingleCellSimulation,
+    _sample_initial_fractions,
+)
 from inscite_py.tree import Tree
 from inscite_py.types import CappseqData, ClonalStructure, SingleCellData
 
 SITE_PARAMS = {"error_rate": 0.02, "dropout_rate": 0.05}
 
 
-def _simulate(seed=0, **changes) -> SimulationData:
+def _simulate(seed=0, **changes) -> SingleCellSimulation:
     """4 clones with 2 SNVs each, 3 time points of 30 cells, 10% doublets."""
     kwargs = {
         "n_clones": 4,
@@ -47,15 +51,51 @@ def _simulate(seed=0, **changes) -> SimulationData:
         "rng": np.random.default_rng(seed),
         **changes,
     }
-    return SimulationData.simulate_with_single_cells(**kwargs)
+    return SingleCellSimulation.simulate_with_single_cells(**kwargs)
 
 
-def _cell_times(sim: SimulationData) -> np.ndarray:
+def _cell_times(sim: SingleCellSimulation) -> np.ndarray:
     return sim.scDNA_data.data.obs["pseudotime_points"].to_numpy()
 
 
-def _appearance(sim: SimulationData) -> np.ndarray:
+def _appearance(sim: SingleCellSimulation) -> np.ndarray:
     return np.asarray(sim.clonal_evolution.clone_first_appearance)
+
+
+# ---------------------------------------------------------------------------
+# The result types: bulk-only `SimulationData`, and `SingleCellSimulation` with the
+# single-cell data and its ground truth as required fields
+# ---------------------------------------------------------------------------
+
+
+def test_the_result_is_a_single_cell_simulation():
+    sim = _simulate()
+    assert isinstance(sim, SingleCellSimulation)
+    assert isinstance(sim, SimulationData)
+
+
+def test_a_single_cell_simulation_requires_its_single_cell_fields():
+    sim = _simulate()
+    with pytest.raises(TypeError):
+        SingleCellSimulation(
+            clonal_evolution=sim.clonal_evolution,
+            structure=sim.structure,
+            capp_data=sim.capp_data,
+        )
+
+
+def test_a_bulk_simulation_has_no_single_cell_fields():
+    bulk = SimulationData.simulate(
+        relative_fitness=np.array([1.2, 0.8]),
+        n_variants=4,
+        n_pseudotime_points=3,
+        sequencing_depth_n=50.0,
+        sequencing_depth_p=0.05,
+        rng=np.random.default_rng(0),
+    )
+    assert type(bulk) is SimulationData
+    for name in ("scDNA_data", "tree", "cell_ground_truth", "site_parameters"):
+        assert not hasattr(bulk, name)
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +171,21 @@ def test_at_least_min_founding_clones_found_besides_the_root(min_founding_clones
             min_founding_clones=min_founding_clones,
         )
         assert (_appearance(sim)[1:] == 0.0).sum() >= min_founding_clones
+
+
+def test_the_reference_clone_takes_all_initial_mass_when_it_founds_alone():
+    """Regression: with no other founding clone, the Dirichlet over founders got a
+    zero concentration for clone 0 and returned 0, so no clone had any initial mass
+    (and the growth model would predict NaN fractions). Clone 0 now gets fraction 1
+    (shared by `simulate` and `simulate_with_single_cells`)."""
+    initial = _sample_initial_fractions(
+        4,
+        np.array([0, 1, 2, 1]),
+        expected_initial_fraction_clone_0=0.8,
+        dirichlet_concentration_scale=2.0,
+        rng=np.random.default_rng(0),
+    )
+    np.testing.assert_array_equal(np.asarray(initial), [1.0, 0.0, 0.0, 0.0])
 
 
 def test_cells_come_in_the_requested_numbers_per_time_point():
@@ -301,6 +356,8 @@ def test_capp_data_is_valid_cappseq_data():
         ({"snvs_per_clone": [1, 0, 2]}, "snvs_per_clone"),
         ({"cells_per_timepoint": [30, 30]}, "cells_per_timepoint"),
         ({"cells_per_timepoint": [30, -1, 30]}, "cells_per_timepoint"),
+        ({"cells_per_timepoint": [0, 0, 0]}, "cells_per_timepoint"),
+        ({"n_pseudotime_points": 0, "cells_per_timepoint": []}, "n_pseudotime_points"),
         ({"relative_fitness": np.ones(2)}, "relative_fitness"),
         ({"n_clones": 1, "relative_fitness": np.ones(0)}, "n_clones"),
         ({"doublet_rate": -0.1}, "doublet_rate"),
@@ -331,6 +388,7 @@ def test_mcmc_recovers_the_true_genotypes_from_simulated_cells():
         doublet_rate=0.0,
         new_subclones=False,
         expected_initial_fraction_clone_0=0.25,
+        dirichlet_concentration_scale=50.0,
     )
     site = {
         k: sim.site_parameters[k]

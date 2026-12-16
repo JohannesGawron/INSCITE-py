@@ -3,6 +3,14 @@
 math, so simulated data is guaranteed to match what `CappseqModel.fit()` assumes rather
 than risking a parallel reimplementation drifting from it.
 
+Two simulations:
+- `SimulationData.simulate()`: bulk only, from a random genotype matrix (not a tree).
+- `SingleCellSimulation.simulate_with_single_cells()`: one random tree drives both the
+  CAPP-seq data and single cells sampled per time point, whose reads come from the
+  same site model `ReadCountLikelihood` scores (`sc_likelihood.sample_site_alt`); the
+  tree, the cell attachments (with doublets) and the parameters are returned as
+  ground truth.
+
 Conceptually ported from the pre-AnnData-refactor `model_legacy/simulate.py` (see git
 history) — clone-appearance-time sampling, Dirichlet-distributed initial founder
 fractions, and random genotype/allele-count generation are unchanged in spirit.
@@ -32,7 +40,7 @@ import polars as pl
 
 from inscite_py import growth
 from inscite_py.sc_likelihood import sample_site_alt
-from inscite_py.tree import Tree
+from inscite_py.tree import Tree, _random_parent_vector
 from inscite_py.types import (
     CappseqData,
     ClonalEvolution,
@@ -43,37 +51,20 @@ from inscite_py.types import (
 
 @dataclass(frozen=True)
 class SimulationData:
-    """The output of `simulate()` or `simulate_with_single_cells()`: ground-truth
-    `clonal_evolution`/`structure`, and data simulated from them — everything needed
-    to test whether `CappseqModel.fit()` (and, with single cells, the tree search) can
-    recover the ground truth from the simulated observations.
+    """A bulk simulation, the output of `simulate()`: ground-truth
+    `clonal_evolution`/`structure`, and `capp_data` simulated from them — everything
+    needed to test whether `CappseqModel.fit()` can recover the ground truth from the
+    simulated observations. For single cells as well, see `SingleCellSimulation`.
 
     Attributes:
         clonal_evolution: Ground-truth `relative_fitness`/`clone_first_appearance`/`initial_condition`.
         structure: Ground-truth clonal genotype.
         capp_data: Simulated CAPP-seq reads, sampled from `clonal_evolution`/`structure`.
-        scDNA_data: Simulated single-cell reads (`simulate_with_single_cells` only;
-            `None` from `simulate`). Each cell's time point is in
-            `obs["pseudotime_points"]`; the true attachment is deliberately not stored
-            here, only in `cell_ground_truth`.
-        tree: Ground-truth tree (`simulate_with_single_cells` only); node v is clone v.
-        cell_ground_truth: Per cell (index: cell ids, as in `scDNA_data`):
-            `clone_id` (the node's id as a string, the format of
-            `SingleCellModel.assign_cells_by_max_posterior`), `doublet` (bool),
-            `second_clone_id` (a doublet's second cell, missing for singlets) and
-            `pseudotime_points` (`simulate_with_single_cells` only).
-        site_parameters: The single-cell site model's `error_rate`, `concentration`,
-            `dropout_rate`, `background_rate`, plus `doublet_rate`
-            (`simulate_with_single_cells` only).
     """
 
     clonal_evolution: ClonalEvolution
     structure: ClonalStructure
     capp_data: CappseqData
-    scDNA_data: SingleCellData | None = None
-    tree: Tree | None = None
-    cell_ground_truth: pd.DataFrame | None = None
-    site_parameters: dict[str, float] | None = None
 
     @classmethod
     def simulate(
@@ -91,7 +82,7 @@ class SimulationData:
         dirichlet_concentration_scale: float = 2.0,
         mean_allele_count: float = 2.0,
         reference_genome: str = "hg19",
-    ) -> Self:
+    ) -> "SimulationData":
         """Simulate a longitudinal clonal evolution dataset.
 
         Args:
@@ -119,7 +110,8 @@ class SimulationData:
 
         Returns:
             SimulationData: the ground truth (`clonal_evolution`, `structure`) together
-                with the simulated observed data (`capp_data`).
+                with the simulated observed data (`capp_data`). Always a plain
+                `SimulationData`, also when called on a subclass.
         """
         n_clones = int(jnp.asarray(relative_fitness).shape[0]) + 1
         pseudotimes = jnp.arange(n_pseudotime_points, dtype=float)
@@ -167,9 +159,36 @@ class SimulationData:
             reference_genome=reference_genome,
         )
 
-        return cls(
+        # Not `cls(...)`: a subclass may need more fields than this method provides.
+        return SimulationData(
             clonal_evolution=clonal_evolution, structure=structure, capp_data=capp_data
         )
+
+
+@dataclass(frozen=True)
+class SingleCellSimulation(SimulationData):
+    """A simulation of single cells and CAPP-seq data from one tree, the output of
+    `simulate_with_single_cells()`: everything in `SimulationData`, plus the
+    single-cell data and its ground truth (all required).
+
+    Attributes:
+        scDNA_data: Simulated single-cell reads. Each cell's time point is in
+            `obs["pseudotime_points"]`; the true attachment is deliberately not
+            stored here, only in `cell_ground_truth`.
+        tree: Ground-truth tree; node v is clone v.
+        cell_ground_truth: Per cell (index: cell ids, as in `scDNA_data`): `clone_id`
+            (the node's id as a string, the format of
+            `SingleCellModel.assign_cells_by_max_posterior`), `doublet` (bool),
+            `second_clone_id` (a doublet's second cell, missing for singlets) and
+            `pseudotime_points`.
+        site_parameters: The single-cell site model's `error_rate`, `concentration`,
+            `dropout_rate`, `background_rate`, plus `doublet_rate`.
+    """
+
+    scDNA_data: SingleCellData
+    tree: Tree
+    cell_ground_truth: pd.DataFrame
+    site_parameters: dict[str, float]
 
     @classmethod
     def simulate_with_single_cells(
@@ -222,8 +241,9 @@ class SimulationData:
             snvs_per_clone: SNVs unique to each non-root clone: one count for all, or
                 one per clone (length `n_clones - 1`); each at least 1.
             relative_fitness: Fitness of clones 1..n_clones-1 relative to clone 0.
-            n_pseudotime_points: Number of time points.
-            cells_per_timepoint: Cells sampled per time point (non-negative).
+            n_pseudotime_points: Number of time points; at least 1.
+            cells_per_timepoint: Cells sampled per time point (non-negative, at least
+                one cell in total).
             doublet_rate: Probability that a cell is a doublet, in [0, 1).
             error_rate: Site model error rate `e`.
             dropout_rate: Site model per-copy dropout rate `d`.
@@ -258,12 +278,18 @@ class SimulationData:
                 f"got {relative_fitness.shape}."
             )
         snv_counts = _snv_counts(snvs_per_clone, n_clones)
+        if n_pseudotime_points < 1:
+            raise ValueError(
+                f"n_pseudotime_points must be at least 1, got {n_pseudotime_points}."
+            )
         cell_counts = np.asarray(cells_per_timepoint, dtype=int)
         if cell_counts.shape != (n_pseudotime_points,) or (cell_counts < 0).any():
             raise ValueError(
                 "cells_per_timepoint must hold one non-negative count per time point "
                 f"({n_pseudotime_points}), got {list(cells_per_timepoint)}."
             )
+        if cell_counts.sum() < 1:
+            raise ValueError("cells_per_timepoint must ask for at least one cell.")
         if not 0.0 <= doublet_rate < 1.0:
             raise ValueError(f"doublet_rate must lie in [0, 1), got {doublet_rate}.")
         site_parameters = {
@@ -550,14 +576,14 @@ def _snv_counts(snvs_per_clone: int | Sequence[int], n_clones: int) -> np.ndarra
 
 def _random_tree(snv_counts: np.ndarray, rng: np.random.Generator) -> Tree:
     """A tree with a uniformly random topology on `len(snv_counts) + 1` nodes rooted
-    at 0 (from `Tree.random`), whose node v carries `snv_counts[v - 1]` SNVs; the
+    at 0 (the random Prüfer sequence behind `Tree.random`), whose node v carries `snv_counts[v - 1]` SNVs; the
     root carries none. Variants are placed on nodes in random order."""
     n_nodes = len(snv_counts) + 1
     names = _variant_names(int(snv_counts.sum()))
-    topology = Tree.random(names[: n_nodes - 1], rng=rng, n_nodes=n_nodes)
+    parent = _random_parent_vector(n_nodes, rng)
     mutation_node = rng.permutation(np.repeat(np.arange(1, n_nodes), snv_counts))
     return Tree(
-        parent=topology.parent,
+        parent=parent,
         mutation_node=mutation_node,
         variant_names=tuple(names),
     )

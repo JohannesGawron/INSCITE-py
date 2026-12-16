@@ -32,6 +32,10 @@ abundance over pseudotime.
    ground-truth `ClonalEvolution`/`ClonalStructure` and CAPP-seq reads from them,
    using the exact same growth/VAF math the fitting engine uses — for validating
    that fitting recovers a known ground truth.
+   **`SingleCellSimulation.simulate_with_single_cells()`** adds single cells: one
+   random tree drives both the CAPP-seq reads and per-time-point single-cell reads
+   (same site model as `ReadCountLikelihood`, optional doublets), returning the tree
+   and cell attachments as ground truth — for validating the tree search.
 5. Results can be visualized directly: `ClonalEvolution.plot_fish()` (a fish plot of
    clonal fractions over time), and `CappseqData.plot()` / `ClonalStructure.plot()`
    (heatmaps of variant allele frequencies, rows clustered by trajectory similarity).
@@ -40,15 +44,17 @@ abundance over pseudotime.
 
 ```
 src/inscite_py/
-  __init__.py    # package init: enables jax's x64 mode, exposes Inscite/CappseqModel/SimulationData
+  __init__.py    # package init: enables jax's x64 mode, exposes Inscite/CappseqModel/SimulationData/SingleCellSimulation, ...
   types.py       # VariantData (AnnData-backed base) + CappseqData/SingleCellData/ClonalStructure,
                  # and ClonalEvolution (model parameters/results) — the shared data layer;
                  # depends on nothing else in this package
   growth.py      # pure clonal-growth/VAF math (no data-loading, no fitting); depends only on types.py
   model.py       # CappseqModel (the fitting engine) + SingleCellModel (early scaffold);
                  # depends on growth.py + types.py
-  simulate.py    # SimulationData.simulate() — the generative counterpart to model.py's fitting
-                 # engine, calling growth.py directly rather than depending on model.py
+  simulate.py    # SimulationData.simulate() (bulk) and SingleCellSimulation.simulate_with_single_cells()
+                 # (single cells + bulk from one tree) — the generative counterparts to the
+                 # fitting engine and the tree search, calling growth.py directly rather than
+                 # depending on model.py
   cli.py         # Inscite / InsciteResults — the user-facing, statsmodels-style front-end
   data/          # legacy, pre-refactor loaders (cappseq.py, scdna.py) — not migrated to the
                  # current AnnData-based types yet; currently broken if imported (see below)
