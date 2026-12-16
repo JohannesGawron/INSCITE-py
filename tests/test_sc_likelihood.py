@@ -24,7 +24,10 @@ the attachment. Zero-depth entries have probability 1, so they contribute 0.
 proposal's `changed_nodes` and must equal a full recomputation.
 
 The reference computations here use `scipy.stats` directly and derive genotypes
-by walking up the parent links, so they share no code with the package.
+by walking up the parent links, so they share no code with the package. The
+"Hand-checkable cases" section adds values worked out on paper (one or two
+reads, a two-cell tree), so a misreading of the model shared by the package and
+the reference would still be caught.
 """
 
 import math
@@ -250,6 +253,153 @@ def test_site_probabilities_sum_to_one_over_all_alt_counts(state, total):
 def test_zero_depth_has_probability_one_in_every_state():
     for state in [(2, 0), (1, 1), (0, 2), (0, 0)]:
         assert site_log_lik(np.array([0]), np.array([0]), *state, **PARAMS)[0] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Hand-checkable cases
+#
+# Values worked out on paper from the model in the module docstring, not from a
+# second implementation. Each expected value is written as its formula in the
+# model's parameters (below), with the resulting number in a comment.
+# Useful facts: BetaBinomial(1, a, b) puts probability a / (a + b) on 1 read, i.e.
+# its mean f; BetaBinomial(2, a, b) puts a (a + 1) / ((a + b)(a + b + 1)) on 2
+# reads, which with a = w k f, b = w k (1 - f) (k surviving copies) is
+# f (w k f + 1) / (w k + 1).
+# ---------------------------------------------------------------------------
+
+EPSILON = 0.02  # e, error_rate
+OMEGA = 4.0  # w, concentration per surviving copy
+DROPOUT = 0.05  # d, dropout_rate (the main tests above use 0.1)
+BACKGROUND = 0.05  # b, background_rate
+HAND = {
+    "error_rate": EPSILON,
+    "concentration": OMEGA,
+    "dropout_rate": DROPOUT,
+    "background_rate": BACKGROUND,
+}
+
+# P(one alt read | one read), by state. With one read every BetaBinomial term is
+# its mean, so w and b drop out.
+# Heterozygous (1, 1): both copies survive (1-d)^2, mean 1/2; only ref d(1-d),
+# mean e; only alt d(1-d), mean 1-e; none d^2, background mean 1/2. Sums to 1/2.
+P_ALT_HET = (
+    (1 - DROPOUT) ** 2 * 0.5
+    + DROPOUT * (1 - DROPOUT) * (EPSILON + (1 - EPSILON))
+    + DROPOUT**2 * 0.5
+)  # = 0.5 exactly
+# Wild type (2, 0): surviving copies are ref (mean e, total weight 1 - d^2);
+# none d^2, mean 1/2.
+P_ALT_WT = EPSILON * (1 - DROPOUT**2) + DROPOUT**2 / 2  # = 0.01995 + 0.00125 = 0.0212
+# Homozygous mutated (0, 2): surviving copies are alt, mean 1 - e.
+P_ALT_HOM = (1 - EPSILON) * (1 - DROPOUT**2) + DROPOUT**2 / 2  # = 0.9788
+
+
+def test_hand_values_have_the_numbers_quoted_in_the_comments():### Values hand verified
+    """Guards the arithmetic in the comments, so they can be read as the values."""
+    assert P_ALT_HET == pytest.approx(0.5, abs=1e-15)
+    assert P_ALT_WT == pytest.approx(0.0212, abs=1e-15)
+    assert P_ALT_HOM == pytest.approx(0.9788, abs=1e-15)
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [((1, 1), P_ALT_HET), ((2, 0), P_ALT_WT), ((0, 2), P_ALT_HOM)],
+    ids=["heterozygous", "wild type", "homozygous"],
+)
+def test_one_alt_read_has_the_hand_computed_probability(state, expected):
+    result = site_log_lik(np.array([1]), np.array([1]), *state, **HAND)
+
+    assert math.exp(result[0]) == pytest.approx(expected, rel=1e-12)
+
+
+def _p_two_of_two(k: int, f: float) -> float:
+    """P(2 alt reads | 2 reads) for k surviving copies with mean f."""
+    return f * (OMEGA * k * f + 1) / (OMEGA * k + 1)
+
+
+def test_two_alt_reads_in_a_heterozygous_cell_have_the_hand_computed_probability():
+    """Brings in the concentration w and the background rate b."""
+    a = OMEGA * BACKGROUND / 2  # background BetaBinomial(2, a, a), a = 0.1
+    expected = (
+        (1 - DROPOUT) ** 2 * _p_two_of_two(2, 0.5)  # 0.9025 * 5/18 = 0.250694
+        + DROPOUT * (1 - DROPOUT) * _p_two_of_two(1, EPSILON)  # 0.0475 * 0.00432
+        + DROPOUT * (1 - DROPOUT) * _p_two_of_two(1, 1 - EPSILON)  # 0.0475 * 0.96432
+        + DROPOUT**2 * a * (a + 1) / (2 * a * (2 * a + 1))  # 0.0025 * 0.458333
+    )  # = 0.297851
+
+    result = site_log_lik(np.array([2]), np.array([2]), 1, 1, **HAND)
+
+    assert math.exp(result[0]) == pytest.approx(expected, rel=1e-12)
+    assert expected == pytest.approx(0.297851, abs=1e-6)
+
+
+def test_a_cell_with_no_copies_left_sees_only_background():
+    """State (0, 0): always background, BetaBinomial(2, a, a) with a = w b / 2 = 0.1,
+    at 2 alt reads: a (a + 1) / (2a (2a + 1)) = 0.11 / 0.24."""
+    a = OMEGA * BACKGROUND / 2
+    result = site_log_lik(np.array([2]), np.array([2]), 0, 0, **HAND)
+
+    assert math.exp(result[0]) == pytest.approx(
+        a * (a + 1) / (2 * a * (2 * a + 1)), rel=1e-12
+    )
+    assert math.exp(result[0]) == pytest.approx(0.11 / 0.24, rel=1e-12)
+
+
+def _two_cell_likelihood() -> tuple[ReadCountLikelihood, Tree]:
+    """Tree root -> node 1 carrying the only mutation; cell A has one alt read,
+    cell B one ref read; uniform attachment over the 2 nodes."""
+    name = "chr1:100:C/T"
+    data = _sc_data(total=[[1], [1]], alt=[[1], [0]], names=[name], cells=["A", "B"])
+    tree = Tree(parent=[-1, 0], mutation_node=[1], variant_names=(name,))
+    return ReadCountLikelihood(data, variant_names=(name,), **HAND), tree
+
+
+def test_two_cell_tree_has_the_hand_computed_node_log_likelihoods():
+    """Rows: cells A (alt read), B (ref read). Columns: root (wild type), node 1
+    (heterozygous). P(alt) = P_ALT_WT = 0.0212 at the root, P_ALT_HET = 1/2 at
+    node 1; a ref read has the complementary probability."""
+    likelihood, tree = _two_cell_likelihood()
+
+    expected = np.log([[P_ALT_WT, P_ALT_HET], [1 - P_ALT_WT, 1 - P_ALT_HET]])
+    np.testing.assert_allclose(likelihood.node_log_lik(tree), expected, rtol=1e-12)
+
+
+def test_two_cell_tree_has_the_hand_computed_total_log_likelihood():
+    """Each cell averages its two node probabilities (prior 1/2 each):
+    A: (0.0212 + 0.5)/2 = 0.2606, B: (0.9788 + 0.5)/2 = 0.7394;
+    total ln 0.2606 + ln 0.7394 = -1.64668..."""
+    likelihood, tree = _two_cell_likelihood()
+    cell_a = (P_ALT_WT + P_ALT_HET) / 2
+    cell_b = ((1 - P_ALT_WT) + (1 - P_ALT_HET)) / 2
+
+    np.testing.assert_allclose(
+        likelihood.cell_log_lik(tree), np.log([cell_a, cell_b]), rtol=1e-12
+    )
+    assert likelihood.log_lik(tree) == pytest.approx(
+        math.log(cell_a) + math.log(cell_b), rel=1e-12
+    )
+    assert likelihood.log_lik(tree) == pytest.approx(-1.64668, abs=1e-5)
+
+
+def test_two_cell_tree_has_the_hand_computed_attachment_posterior():
+    """Cell A sits on node 1 with probability 0.5 / 0.5212 = 0.95932; cell B on
+    the root with probability 0.9788 / 1.4788 = 0.66189."""
+    likelihood, tree = _two_cell_likelihood()
+    a_total = P_ALT_WT + P_ALT_HET
+    b_total = (1 - P_ALT_WT) + (1 - P_ALT_HET)
+
+    expected = np.array(
+        [
+            [P_ALT_WT / a_total, P_ALT_HET / a_total],
+            [(1 - P_ALT_WT) / b_total, (1 - P_ALT_HET) / b_total],
+        ]
+    )
+    np.testing.assert_allclose(
+        likelihood.attachment_posterior(tree), expected, rtol=1e-12
+    )
+    assert expected[0, 1] == pytest.approx(0.95932, abs=1e-5)
+    assert expected[1, 0] == pytest.approx(0.66189, abs=1e-5)
+    np.testing.assert_array_equal(likelihood.map_attachment(tree), [1, 0])
 
 
 # ---------------------------------------------------------------------------
