@@ -325,10 +325,8 @@ class SingleCellSimulation(SimulationData):
         )
         structure = _structure_from_tree(tree, initial_condition, reference_genome)
 
-        fractions = np.asarray(
-            growth.predict_clonal_fractions_with_appearing_subclones(
-                clonal_evolution, pseudotimes
-            )
+        fractions = growth.predict_clonal_fractions_with_appearing_subclones(
+            clonal_evolution, pseudotimes
         )
         capp_data = _simulate_capp_data(
             structure=structure,
@@ -342,7 +340,7 @@ class SingleCellSimulation(SimulationData):
 
         scDNA_data, cell_ground_truth = _simulate_single_cells(
             tree=tree,
-            fractions=fractions,
+            fractions=np.asarray(fractions),
             pseudotimes=np.asarray(pseudotimes),
             cell_counts=cell_counts,
             doublet_rate=doublet_rate,
