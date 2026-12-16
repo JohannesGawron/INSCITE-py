@@ -181,17 +181,18 @@ class SingleCellModel:
                 raise ValueError(
                     f"cappseq_weight must be finite and non-negative, got {weight}."
                 )
-            if weight > 0 and (
+            if weight > 0:
+                if (
                 capp_data.data.uns["reference_genome"]
                 != self.single_cell_data.data.uns["reference_genome"]
-            ):
-                raise ValueError(
-                    "capp_data and single_cell_data must use the same reference_genome."
+                ):
+                    raise ValueError(
+                        "capp_data and single_cell_data must use the same reference_genome."
+                    )
+                score = CombinedScore(
+                    terms=[score, CappseqTreeScore(capp_data, initial_tree.variant_names)],
+                    weights=[1.0, weight],
                 )
-            score = CombinedScore(
-                terms=[score, CappseqTreeScore(capp_data, initial_tree.variant_names)],
-                weights=[1.0, weight],
-            )
         mcmc = MutationTreeMCMC(
             score=score,
             moves=MoveSet.default() if moves is None else moves,
