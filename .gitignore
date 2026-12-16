@@ -189,4 +189,9 @@ sandbox
 # Snakemake workflow
 workflow/.snakemake/
 workflow/results/
+workflow/slurm-*.out
 src/inscite_py/_version_generated.py
+workflow/config/config_PID*.yaml
+
+# Outputs of the dev/tree_scaffold real-data checks (patient-derived)
+dev/tree_scaffold/out_step4/

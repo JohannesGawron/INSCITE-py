@@ -1,6 +1,8 @@
 """CappseqModel pairs a fixed CappseqData + ClonalStructure and evaluates/fits
 ClonalEvolution candidates against them (`binomial_objective`, `independent_vaf_objective`,
-`fit`). SingleCellModel (scDNA-seq inference/simulation) is still an early scaffold.
+`fit`). SingleCellModel pairs fixed SingleCellData with a single-cell likelihood and
+scores, assigns cells to, and searches trees (a thin facade over `sc_likelihood.py`
+and `tree_search.py`).
 
 `_optimize_parameters` (multi-restart SLSQP) is ported unmodified from the now-retired
 `inscite_py.model_legacy.plot_fish`. The pure growth/VAF math (`predict_clonal_fractions`,
@@ -10,11 +12,11 @@ these same names as thin `staticmethod` aliases, so existing call sites are unaf
 `simulate.py` (the generative counterpart) calls `growth.py` directly instead, without
 depending on any of `CappseqModel`'s fit-only machinery.
 
-Placeholder/scaffolding: `SingleCellModel` is not implemented beyond its constructor
-guard. Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
+Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
 any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
 """
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
@@ -22,9 +24,22 @@ from typing import cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 from scipy.optimize import OptimizeResult, minimize
 
 from inscite_py import growth
+from inscite_py.sc_likelihood import SingleCellLikelihood
+from inscite_py.tree import Tree
+from inscite_py.tree_moves import MoveSet
+from inscite_py.tree_search import (
+    CappseqTreeScore,
+    CombinedScore,
+    MutationTreeMCMC,
+    SingleCellTreeScore,
+    TreePrior,
+    TreeSearchResult,
+    UniformTreePrior,
+)
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
@@ -39,35 +54,157 @@ from inscite_py.types import (
 
 @dataclass(frozen=True)
 class SingleCellModel:
-    """Inference from and simulation of scDNA-seq data"""
+    """Single-cell inference on a tree: the package's entry point, a thin facade.
 
-    single_cell_data: SingleCellData | None = None
-    clonal_structure: ClonalStructure | None = None
+    Pairs fixed single-cell data with a single-cell likelihood built from it
+    (the counterpart of ``CappseqModel``). The likelihood lives in
+    ``sc_likelihood.py`` and the tree search in ``tree_search.py``.
 
-    def __post_init__(self):
-        """Validate that at least one of `single_cell_data`/`clonal_structure` was given.
+    Attributes:
+        single_cell_data: the cells' read counts.
+        likelihood: a ``SingleCellLikelihood`` over the same cells, e.g. a
+            ``ReadCountLikelihood``.
 
-        Raises:
-            ValueError: if both `single_cell_data` and `clonal_structure` are `None`.
-        """
-        if self.single_cell_data is None and self.clonal_structure is None:
+    Raises:
+        TypeError: if ``likelihood`` isn't a ``SingleCellLikelihood``.
+        ValueError: if the likelihood is about other cells than the data.
+    """
+
+    single_cell_data: SingleCellData
+    likelihood: SingleCellLikelihood
+
+    def __post_init__(self) -> None:
+        """Check that the likelihood fits the data."""
+        if not isinstance(self.likelihood, SingleCellLikelihood):
+            raise TypeError(
+                f"likelihood must be a SingleCellLikelihood, got {type(self.likelihood).__name__}."
+            )
+        if list(self.likelihood.cell_ids) != list(self.single_cell_data.cell_ids):
             raise ValueError(
-                "Please provide either single_cell_data or clonal_structure for the SingleCellModel."
+                "The likelihood's cells differ from single_cell_data's cells."
             )
 
-    def assign_cells_by_max_likelihood(
-        self, sc: SingleCellData, structure: ClonalStructure, model
-    ) -> None:
-        """Assign each cell in `sc` to its most likely clone in `structure` under `model`.
+    def log_lik(self, tree: Tree) -> float:
+        """Total log-likelihood of the data given ``tree``."""
+        return self.likelihood.log_lik(tree)
 
-        Not implemented yet — `SingleCellModel` is an early scaffold; this needs a
-        likelihood model for scDNA-seq read counts given a clone's genotype before it
-        can be written.
+    def cell_log_lik(self, tree: Tree) -> np.ndarray:
+        """``(n_cells,)`` log-likelihood of each cell given ``tree``."""
+        return self.likelihood.cell_log_lik(tree)
+
+    def assign_cells_by_max_posterior(
+        self, tree: Tree, *, min_posterior: float = 0.2
+    ) -> pd.Series:
+        """Each cell's most probable node of ``tree``, or unassigned if that node's
+        attachment posterior is below ``min_posterior``.
+
+        Cells without informative reads have a flat posterior (``1/n_nodes`` per
+        node); leaving weakly supported cells unassigned keeps them from being
+        put on the first node (the root) by default.
+
+        Args:
+            tree: the tree to assign cells to.
+            min_posterior: smallest posterior probability, in [0, 1], at which a
+                cell is assigned to its most probable node.
+
+        Returns:
+            Node index (as a string) per cell id, missing (``None``) for unassigned
+            cells; ready for ``SingleCellData.set_cell_assignment``.
 
         Raises:
-            NotImplementedError: always, for now.
+            ValueError: if ``min_posterior`` is not in [0, 1].
         """
-        raise NotImplementedError("Define a likelihood model first, and resolve how .")
+        if not 0.0 <= min_posterior <= 1.0:
+            raise ValueError(f"min_posterior must be in [0, 1], got {min_posterior}.")
+        posterior = self.likelihood.attachment_posterior(tree)
+        nodes = posterior.argmax(axis=1)
+        support = posterior[np.arange(len(nodes)), nodes]
+        return pd.Series(
+            [
+                str(node) if p >= min_posterior else None
+                for node, p in zip(nodes.tolist(), support.tolist(), strict=True)
+            ],
+            index=pd.Index(self.likelihood.cell_ids, name="cell_ids"),
+            dtype=object,
+        )
+
+    def search_tree(
+        self,
+        initial_tree: Tree,
+        *,
+        n_iterations: int,
+        rng: np.random.Generator,
+        moves: MoveSet | None = None,
+        prior: TreePrior | None = None,
+        thin: int = 1,
+        temperature: float = 1.0,
+        capp_data: CappseqData | None = None,
+        cappseq_weight: float | None = None,
+    ) -> TreeSearchResult:
+        """Run ``MutationTreeMCMC`` on this model's single-cell score, or, with
+        ``capp_data``, on the joint single-cell + CAPP-seq score.
+
+        The joint score of a tree is its single-cell log-likelihood plus
+        ``cappseq_weight`` times its ``CappseqTreeScore`` (the CAPP-seq binomial
+        log-likelihood maximised over free clone fractions per time point), evaluated
+        for every proposed tree. The CAPP-seq score is built over the start tree's
+        variants (the tree's variant set is the master; CAPP-seq data it lacks are
+        ignored, tree variants missing from it contribute nothing, with a warning).
+        Fit the growth dynamics afterwards on the chosen tree, e.g. with
+        ``CappseqModel(...).fit(mode="dependent")``.
+
+        Args:
+            initial_tree: the chain's start.
+            n_iterations: number of proposals.
+            rng: random generator.
+            moves: defaults to ``MoveSet.default()``.
+            prior: defaults to ``UniformTreePrior()``.
+            thin: record every ``thin``-th iteration.
+            temperature: divides the score.
+            capp_data: optional CAPP-seq data to score trees on as well.
+            cappseq_weight: weight of the CAPP-seq term (default 1); only with
+                ``capp_data``.
+
+        Raises:
+            ValueError: if ``cappseq_weight`` is given without ``capp_data``, or is
+                negative or not finite.
+        """
+        score: SingleCellTreeScore | CombinedScore = SingleCellTreeScore(
+            self.likelihood
+        )
+        if capp_data is None:
+            if cappseq_weight is not None:
+                raise ValueError("cappseq_weight is only used with capp_data.")
+        else:
+            weight = 1.0 if cappseq_weight is None else float(cappseq_weight)
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(
+                    f"cappseq_weight must be finite and non-negative, got {weight}."
+                )
+            if weight > 0:
+                if (
+                    capp_data.data.uns["reference_genome"]
+                    != self.single_cell_data.data.uns["reference_genome"]
+                ):
+                    raise ValueError(
+                        "capp_data and single_cell_data must use the same reference_genome."
+                    )
+                score = CombinedScore(
+                    terms=[
+                        score,
+                        CappseqTreeScore(capp_data, initial_tree.variant_names),
+                    ],
+                    weights=[1.0, weight],
+                )
+        mcmc = MutationTreeMCMC(
+            score=score,
+            moves=MoveSet.default() if moves is None else moves,
+            n_iterations=n_iterations,
+            prior=UniformTreePrior() if prior is None else prior,
+            thin=thin,
+            temperature=temperature,
+        )
+        return mcmc.run(initial_tree, rng=rng)
 
 
 def _optimize_parameters(
@@ -267,11 +404,14 @@ class CappseqModel:
         Not an optimization/fit — a direct heuristic read off the observed data, meant to
         seed (or stand in for) `clone_first_appearance` without any nested search.
 
-        A clone with no distinguishing variants in `structure` (e.g. the reference clone,
-        clone 0, which by convention carries none), or whose variants are never detected
-        in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
-        (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
-        used throughout this class.
+        Clone 0, the reference clone (healthy tissue), always founds at `capp_data`'s
+        earliest observed pseudotime, whatever its variants: it usually carries none,
+        but a tree from the tree search may give it variants present in healthy tissue
+        (then present in every clone), and dating it by their first detection could
+        leave no founding clone at all. Any other clone with no distinguishing variants
+        in `structure`, or whose variants are never detected in `capp_data` at all,
+        also defaults to that earliest pseudotime (founding) — `capp_data`'s
+        pseudotimes are assumed ascending, same convention used throughout this class.
 
         Args:
             min_vaf: Passed straight through to `capp_data.masked_vaf` — see there for
@@ -315,12 +455,13 @@ class CappseqModel:
         first_appearance = np.where(
             has_detection, pseudotimes[first_indices], pseudotimes[0]
         )
+        first_appearance[0] = pseudotimes[0]  # the reference clone always founds
 
         return jnp.asarray(first_appearance)
 
     def _neg_log_likelihood(self, clonal_fractions: jnp.ndarray) -> jax.Array:
         """Negative log-binomial likelihood of `capp_data`'s observed reads, given
-        `clonal_fractions`. Shared by `binomial_objective`/`independent_vaf_objective` —
+        `clonal_fractions`; entries with zero depth contribute 0. Shared by `binomial_objective`/`independent_vaf_objective` —
         they differ only in how `clonal_fractions` (n_clones, n_timepoints) is derived,
         not in how it's scored against the observed reads.
         """
@@ -337,8 +478,9 @@ class CappseqModel:
         eps = 1e-7
         vafs = vafs * (1 - 2 * eps) + eps
 
-        # Clamp depths to at least 1 to avoid zero-depth instability
-        depths_int = jnp.maximum(cappseq_total_alleles.astype(jnp.int32), 1)
+        # Zero depth is no observation: log_binom scores it as exactly 0 (no clamp to
+        # depth 1, which would count it as one reference read).
+        depths_int = cappseq_total_alleles.astype(jnp.int32)
         supporting_reads_int = cappseq_variant_alleles.astype(jnp.int32)
         log_binomial_probs = self.log_binomial_model(
             supporting_reads_int, depths_int, vafs

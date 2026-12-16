@@ -17,13 +17,17 @@ Usage:
 storing fitted state on `self` (unlike scikit-learn's mutate-in-place/trailing-
 underscore convention) — consistent with every other class in this codebase.
 
-`.fit()` delegates directly to `CappseqModel.fit()` for a *fixed* `structure` — the
-only fitting mode that's actually implemented so far. Searching over `structure` itself
-(Metropolis-Hastings, nested-fitting dynamics at each proposal, using `sc_data` too) is
-future work: `ClonalDynamics`, `CellAssignment`, `StructureSample`, `SingleCellModel`,
-and `ClonalStructureSampler` are all still just designed, not implemented. That future
-capability belongs behind a different method (e.g. a `search_structure`) once it
-exists, rather than overloading `.fit()`'s signature for a mode it can't yet run.
+`.fit()` delegates directly to `CappseqModel.fit()` for a *fixed* `structure`.
+Searching over the structure itself is not part of `Inscite` yet, but it works
+through the lower-level API: `SingleCellModel.search_tree(..., capp_data=...)` runs
+the tree search (`tree_search.MutationTreeMCMC`) on the single-cell and the CAPP-seq
+data jointly. Each proposed tree is scored by its single-cell log-likelihood plus its
+CAPP-seq log-likelihood maximised over free clone fractions per time point
+(`tree_search.CappseqTreeScore`), without a growth model. `tree_structure.TreeToStructure`
+then turns the chosen tree into a `ClonalStructure` whose dynamics `.fit()` (or
+`CappseqModel.fit()`) can fit. A front-end for this belongs behind a separate method
+(e.g. `search_structure`), rather than overloading `.fit()`'s signature for a mode it
+can't run.
 """
 
 from __future__ import annotations
@@ -54,8 +58,9 @@ class Inscite:
     Attributes:
         capp_data: Observed longitudinal CAPP-seq reads.
         structure: The (fixed) clonal genotype to fit dynamics against.
-        sc_data: Optional per-cell scDNA-seq data — not used by `fit()` yet; reserved
-            for the future structure-search capability.
+        sc_data: Optional per-cell scDNA-seq data. Not used by `fit()`; reserved for
+            the planned `search_structure` front-end of the joint tree search
+            (available now as `SingleCellModel.search_tree(..., capp_data=...)`).
         sequencing_depth_n: Negative-binomial `n` parameter for the CAPP-seq depth model
             (for a future `.sample()`, not used by `fit()` — depths are observed).
         sequencing_depth_p: Negative-binomial `p` parameter for the CAPP-seq depth model.

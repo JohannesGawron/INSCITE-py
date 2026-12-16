@@ -130,17 +130,19 @@ running the `docs` task above.
 
 ## Known limitations / good places to pick back up
 
-- **Clonal structure is always fixed input, never searched.** Everything above
-  assumes `ClonalStructure` is given. Searching over candidate clonal structures
-  (e.g. Metropolis-Hastings over mutation trees, refitting `ClonalEvolution` at each
-  proposal) is designed but not built — see `cli.py`'s module docstring for the
-  pieces this would need (`ClonalDynamics`, `CellAssignment`, `StructureSample`,
-  `ClonalStructureSampler`), none of which exist yet.
-- **`SingleCellModel`** (assigning single cells to clones via a likelihood model) is
-  an early scaffold; `assign_cells_by_max_likelihood` raises `NotImplementedError`.
-- **`ClonalStructure.update_allele_counts`** (cheaply mutating one clone's allele
-  counts in place, needed for an eventual structure-search MH loop) is a documented
-  but unimplemented stub.
+- **Tree search is an MVP, reachable through `SingleCellModel`, not `Inscite`.**
+  `SingleCellModel.search_tree(..., capp_data=...)` runs an MCMC over clonal trees
+  scored on single-cell and CAPP-seq data jointly. `assign_cells_by_max_posterior`
+  assigns cells to a tree's nodes, leaving weakly supported cells unassigned, and
+  `tree_structure.TreeToStructure` converts the chosen tree into a `ClonalStructure`
+  for `Inscite`/`CappseqModel`. Not built yet:
+  - a `search_structure` front-end on `Inscite`;
+  - moves that change the number of clones (the start tree fixes it);
+  - learning the single-cell site-model parameters from the data.
+
+  The CAPP-seq term costs ~0.3–0.4 s per iteration at ~180 clones and tends to
+  dominate the joint score (`cappseq_weight` adjusts it). See
+  `dev/tree_scaffold/ROADMAP.md`.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.

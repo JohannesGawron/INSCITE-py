@@ -26,12 +26,13 @@ A draft variant-reconciliation helper remains commented out below for future reu
 in a ``SingleCellData`` integration path that isn't wired up yet.
 """
 
+import copy
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Self, cast
+from typing import TYPE_CHECKING, ClassVar, Self, TypeVar, cast
 
 import anndata as ad
 import jax.numpy as jnp
@@ -128,10 +129,12 @@ class VariantData:
     def __post_init__(self) -> None:
         """Validate and finish setting up `self.data`: expand `var_names` into
         chr/pos/ref/alt columns, check the required layers/`uns` entries are present,
-        compute `X` (VAFs) from them, then run any subclass-specific checks.
+        check the read counts (`_verify_read_counts`), compute `X` (VAFs) from them,
+        then run any subclass-specific checks.
         """
         self._expand_variant_annotation()
         self._verify_ann_data_integrity()
+        self._verify_read_counts()
         self._compute_vafs()
         self._verify_subclass_specific()
 
@@ -194,6 +197,47 @@ class VariantData:
             total_alleles == 0, 1, total_alleles
         )  # avoid division by zero
         self.data.X = np.where(total_alleles > 0, variant_alleles / depths_safe, np.nan)
+
+    def _verify_read_counts(self) -> None:
+        """Check the `_LAYER_TOTAL_ALLELES` and `_LAYER_VARIANT_ALLELES` values: both
+        finite (no NaN, no inf) and non-negative, and no variant allele count above its
+        total allele count (equal is fine). Zero coverage (0 in both) passes.
+
+        Raises:
+            ValueError: if any of these fails, naming up to five (row, variant) pairs
+                where it does.
+        """
+        variant_alleles = np.asarray(
+            self.data.layers[_LAYER_VARIANT_ALLELES], dtype=float
+        )
+        total_alleles = np.asarray(self.data.layers[_LAYER_TOTAL_ALLELES], dtype=float)
+
+        def examples(mask: np.ndarray) -> list[tuple[str, str]]:
+            rows, columns = np.nonzero(mask)
+            return [
+                (self.data.obs_names[r], self.data.var_names[c])
+                for r, c in zip(rows[:5], columns[:5])
+            ]
+
+        not_finite = ~np.isfinite(variant_alleles) | ~np.isfinite(total_alleles)
+        if not_finite.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' and '{_LAYER_TOTAL_ALLELES}' must be "
+                f"finite; (row, variant) pairs where they aren't: {examples(not_finite)}"
+            )
+        negative = (variant_alleles < 0) | (total_alleles < 0)
+        if negative.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' and '{_LAYER_TOTAL_ALLELES}' must be "
+                f"non-negative; (row, variant) pairs where they aren't: "
+                f"{examples(negative)}"
+            )
+        exceeding = variant_alleles > total_alleles
+        if exceeding.any():
+            raise ValueError(
+                f"'{_LAYER_VARIANT_ALLELES}' must not exceed '{_LAYER_TOTAL_ALLELES}'; "
+                f"(row, variant) pairs where it does: {examples(exceeding)}"
+            )
 
     def _verify_subclass_specific(self) -> None:
         """Hook for subclasses to enforce additional integrity checks on `self.data`."""
@@ -486,8 +530,8 @@ class VariantData:
             X=None,
             var=pd.DataFrame(index=total_alleles.columns),
             # .to_numpy().copy() (not just .to_numpy()): pandas may return a read-only,
-            # non-owning view into its internal block manager, which would silently make
-            # in-place mutation (e.g. ClonalStructure.update_allele_counts) fail later.
+            # non-owning view into its internal block manager, which would make any
+            # later in-place edit of the layers fail.
             layers={
                 _LAYER_TOTAL_ALLELES: total_alleles.to_numpy().copy(),
                 _LAYER_VARIANT_ALLELES: variant_alleles.to_numpy().copy(),
@@ -749,11 +793,17 @@ class SingleCellData(VariantData):
         The one place all three assignment strategies converge — each produces a
         mapping, then calls this to apply it, so validation/application exists once.
 
+        Labels are stored as strings. A missing label (`None`/NaN) marks an
+        unassigned cell and is stored as missing, never as the string "None"/"nan",
+        so it can't become a clone of its own.
+
         Raises:
             ValueError: if `assignment` is missing any of this instance's cells, or
                 references cells that aren't in it.
         """
-        assignment = pd.Series(assignment, dtype=str)
+        assignment = pd.Series(assignment, dtype=object)
+        unassigned = assignment.isna()
+        assignment = assignment.astype(str).where(~unassigned, None)
         cell_ids = set(self.data.obs_names)
         if missing := cell_ids - set(assignment.index):
             raise ValueError(
@@ -809,11 +859,14 @@ class ClonalStructure(VariantData):
         return self.data.n_obs
 
     def _verify_subclass_specific(self) -> None:
-        """Validate `_OBS_RELATIVE_PROPORTION_COL`: every value must be non-negative;
-        if the values don't sum to 1, warn and renormalize them in place.
+        """Validate `_OBS_RELATIVE_PROPORTION_COL`: every proportion must be
+        non-negative; if the proportions don't sum to 1, warn and renormalize them in
+        place. (The allele counts are checked by `_verify_read_counts`: a clone may
+        carry as many variant as total allele copies, e.g. homozygous mutated, but not
+        more.)
 
         Raises:
-            ValueError: if any value is negative.
+            ValueError: if any proportion is negative.
         """
         relative_proportions = self.data.obs[_OBS_RELATIVE_PROPORTION_COL]
         if (relative_proportions < 0).any():
@@ -994,7 +1047,7 @@ class ClonalStructure(VariantData):
             summed_total_alleles.select(variant_names)
         )
         variant_alleles_df = with_clone_obs_columns(
-            pl.DataFrame(variant_alleles_arr, schema=variant_names)
+            pl.DataFrame(variant_alleles_arr, schema=variant_names, orient="row")
         )
 
         return cls.from_matrices(
@@ -1003,97 +1056,301 @@ class ClonalStructure(VariantData):
             reference_genome=reference_genome,
         )
 
-    def update_allele_counts(
-        self,
+    @classmethod
+    def from_genotypes(
+        cls,
         *,
-        clone: str,
-        total_alleles: np.ndarray | None = None,
-        variant_alleles: np.ndarray | None = None,
-    ) -> None:
-        """Not implemented yet — stub for the intended design below.
+        variants: VariantData,
+        clone_ids: Sequence[str],
+        variant_alleles: np.ndarray,
+        total_alleles: np.ndarray,
+        relative_proportions: Sequence[float] | np.ndarray,
+    ) -> Self:
+        """A `ClonalStructure` over the variants of `variants`, with the given clones.
 
-        Once built, this should mutate one clone's row of `_LAYER_TOTAL_ALLELES`/
-        `_LAYER_VARIANT_ALLELES` in place, for a hot loop (e.g. an MH clonal-structure
-        proposal) that must not pay `__post_init__`'s full cost every iteration.
+        `variants` is any validated `VariantData` (normally the `CappseqData` the
+        structure will be scored against; a `SingleCellData` or `ClonalStructure`
+        works too). Only its variant order, a copy of its `var` (variant annotation,
+        including any extra columns) and a copy of its `uns` are used; its rows (time
+        points, cells or clones) are not. Meant for building many structures over
+        the same variants cheaply, e.g. one per tree in a tree search
+        (`tree_structure.TreeToStructure`).
 
-        Intended to deliberately NOT call `__post_init__`/`_expand_variant_annotation`/
-        `_verify_ann_data_integrity`: those validate variant *identity* (var_names
-        format, layer/uns presence), which a proposal never changes — only allele
-        counts do. Only the touched row would be re-validated and re-scored (`X`
-        recomputed for that row only), so cost would be O(n_variants) per call, never
-        O(n_clones * n_variants).
-
-        Intended to be the only sanctioned way to mutate a `ClonalStructure`'s layers —
-        proposal code should call this rather than writing to `self.data.layers[...]`
-        directly, once implemented, so a non-negativity check can't be silently bypassed.
-
-        TODO: if proposals touch only a handful of variants per move rather than a whole
-        clone's row, narrow `total_alleles`/`variant_alleles` to take explicit variant indices instead of a full row,
-        to shrink the O(n_variants) cost further.
+        Skips `__post_init__`'s variant-identity work (parsing and expanding
+        `var_names`, checking the layers/`uns` entries exist), which `variants`
+        already passed. Still computes `X` and runs the same allele-count and
+        proportion checks as `from_matrices` (including the renormalization
+        warning), plus shape and uniqueness checks of the inputs. The
+        result equals `from_matrices` on the same values. The input arrays are
+        copied, and `variants` is left unchanged.
 
         Args:
-            clone: A clone ID present in `self.data.obs_names`.
-            total_alleles: New `_LAYER_TOTAL_ALLELES` row for `clone`, shape (n_variants,).
-                `None` leaves the current values untouched.
-            variant_alleles: New `_LAYER_VARIANT_ALLELES` row for `clone`, shape (n_variants,).
-                `None` leaves the current values untouched.
+            variants: The variant source.
+            clone_ids: One unique ID per clone; becomes `obs_names` and
+                `_OBS_CLONE_ID_COL`.
+            variant_alleles: Variant allele copies, shape (n_clones, n_variants), in
+                the variant order of `variants`.
+            total_alleles: Total allele copies, same shape as `variant_alleles`.
+            relative_proportions: One proportion per clone.
+
+        Returns:
+            A new `ClonalStructure`.
 
         Raises:
-            NotImplementedError: always, for now.
+            ValueError: on shape mismatches, duplicate clone IDs, non-finite or
+                negative allele counts, negative proportions, or variant allele
+                counts exceeding total allele counts.
         """
-        raise NotImplementedError(
-            "TO DO: Implement code to mutate the clonal structure, according to tree moves for MH"
+        variant_alleles = np.array(variant_alleles, copy=True)
+        total_alleles = np.array(total_alleles, copy=True)
+        clone_ids = list(clone_ids)
+        relative_proportions = np.array(relative_proportions, dtype=float, copy=True)
+
+        n_variants = variants.data.n_vars
+        if variant_alleles.ndim != 2 or variant_alleles.shape[1] != n_variants:
+            raise ValueError(
+                f"variant_alleles must have shape (n_clones, {n_variants}), "
+                f"got {variant_alleles.shape}."
+            )
+        n_clones = variant_alleles.shape[0]
+        if total_alleles.shape != variant_alleles.shape:
+            raise ValueError(
+                f"total_alleles must have the same shape as variant_alleles "
+                f"{variant_alleles.shape}, got {total_alleles.shape}."
+            )
+        if len(clone_ids) != n_clones:
+            raise ValueError(
+                f"clone_ids must have one entry per clone ({n_clones}), "
+                f"got {len(clone_ids)}."
+            )
+        if relative_proportions.shape != (n_clones,):
+            raise ValueError(
+                f"relative_proportions must have one entry per clone ({n_clones}), "
+                f"got shape {relative_proportions.shape}."
+            )
+        if len(set(clone_ids)) != n_clones:
+            raise ValueError(f"clone_ids must be unique, got {clone_ids}.")
+
+        clone_id_values = pd.Series(clone_ids).to_numpy()
+        obs = pd.DataFrame(
+            {
+                _OBS_CLONE_ID_COL: clone_id_values,
+                _OBS_RELATIVE_PROPORTION_COL: relative_proportions,
+            },
+            index=clone_id_values,
+        )
+        annotated_data = ad.AnnData(
+            X=None,
+            obs=obs,
+            var=variants.data.var.copy(),
+            layers={
+                _LAYER_TOTAL_ALLELES: total_alleles,
+                _LAYER_VARIANT_ALLELES: variant_alleles,
+            },
+            uns=copy.deepcopy(dict(variants.data.uns)),
+        )
+
+        # Bypass __post_init__ (frozen dataclass: set the field directly), then run
+        # only the parts that depend on the new values.
+        result = object.__new__(cls)
+        object.__setattr__(result, "data", annotated_data)
+        result._verify_read_counts()
+        result._compute_vafs()
+        result._verify_subclass_specific()
+        return result
+
+
+_D = TypeVar("_D", bound=VariantData)
+
+_CHROMOSOME_RANK = {
+    **{str(i): i for i in range(1, 23)},
+    "X": 23,
+    "Y": 24,
+    "M": 25,
+    "MT": 25,
+}
+
+
+def _genomic_position_key(variant: str) -> tuple[int, int, str, str]:
+    """Sort key for a variant id: chromosome (1-22, X, Y, M/MT), position, ref, alt."""
+    match = _VARIANT_ID_PATTERN.match(variant)
+    if match is None:  # every VariantData's var_names are validated on construction
+        raise ValueError(f"Not a valid variant id: {variant!r}")
+    return (
+        _CHROMOSOME_RANK[match.group("chr").upper()],
+        int(match.group("pos")),
+        match.group("ref").upper(),
+        match.group("alt").upper(),
+    )
+
+
+def _sorted_variants(variants: set[str]) -> list[str]:
+    """`variants` sorted by genomic position (`_genomic_position_key`)."""
+    return sorted(variants, key=_genomic_position_key)
+
+
+def _restricted(data: _D, variants: list[str]) -> _D:
+    """A copy of `data` over exactly `variants`, which it must all have, in that
+    order; rebuilt through its constructor, so `X` and the checks are redone."""
+    return type(data)(data.data[:, variants].copy())
+
+
+def _padded(data: _D, variants: list[str]) -> _D:
+    """A copy of `data` over `variants`, in that order: its own variants keep their
+    values; the others get zero coverage (0 in `_LAYER_TOTAL_ALLELES` and
+    `_LAYER_VARIANT_ALLELES`) and missing values (NaN) in every other layer, `var`
+    column and `varm` entry. `obs`, `obsm` and `uns` are copied unchanged.
+    """
+    adata = data.data
+    own_index = {name: j for j, name in enumerate(adata.var_names)}
+    source = np.array([own_index.get(name, -1) for name in variants])
+    measured = source >= 0
+
+    def widen(matrix: np.ndarray, fill: float, *, axis: int) -> np.ndarray:
+        """`matrix` with its variant axis (`axis`) laid out as `variants`."""
+        values = np.asarray(matrix)
+        dtype = values.dtype if fill == 0 else np.result_type(values.dtype, np.float64)
+        shape = list(values.shape)
+        shape[axis] = len(variants)
+        out = np.full(shape, fill, dtype=dtype)
+        if axis == 1:
+            out[:, measured] = values[:, source[measured]]
+        else:
+            out[measured] = values[source[measured]]
+        return out
+
+    layers = {
+        name: widen(
+            values,
+            0 if name in (_LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES) else np.nan,
+            axis=1,
+        )
+        for name, values in adata.layers.items()
+    }
+    varm: dict[str, object] = {}
+    for name, values in adata.varm.items():
+        if isinstance(values, pd.DataFrame):
+            table = values.copy()
+            table.index = adata.var_names
+            varm[name] = table.reindex(variants)
+        else:
+            varm[name] = widen(values, np.nan, axis=0)
+
+    padded = ad.AnnData(
+        X=None,
+        obs=adata.obs.copy(),
+        var=adata.var.reindex(variants),
+        layers=layers,
+        varm=varm,
+        obsm={name: values.copy() for name, values in adata.obsm.items()},
+        uns=copy.deepcopy(dict(adata.uns)),
+    )
+    return type(data)(padded)
+
+
+def _log_uncovered(
+    variants: list[str], *, measured_by: str, missing_in: str, action: str
+) -> None:
+    """Warn about the `variants` that `measured_by` has but `missing_in` lacks."""
+    if variants:
+        logger.warning(
+            "%d variant(s) of the %s are not covered by the %s and are %s: %s",
+            len(variants),
+            measured_by,
+            missing_in,
+            action,
+            variants,
         )
 
 
-# NOTE: intentionally commented out for now; kept as draft code for later reuse.
-# def reconcile_variants(
-#     reads: CappseqData, structure: ClonalStructure
-# ) -> tuple[CappseqData, ClonalStructure]:
-#     """Restrict `reads` and `structure` to their shared variants, in a common (sorted) order.
-#
-#     `reads` and `structure` are typically produced independently and may not cover the same
-#     variants; anything not shared by both is dropped, with a warning. Intended as a
-#     one-time setup operation for a not-yet-wired-up `SingleCellData` integration path
-#     (see module docstring) — not something to repeat every time a new `ClonalStructure`
-#     is derived later (e.g. from successive mutation-tree proposals in a search): the
-#     variant panel is meant to be fixed once here, and stay fixed for the life of
-#     whatever holds onto the resulting `CappseqData`.
-#
-#     Raises:
-#         ValueError: if `reads` and `structure` share no variants at all.
-#     """
-#     reads_variants = set(reads.variant_names)
-#     structure_variants = set(structure.variant_names)
-#     shared_variants = reads_variants & structure_variants
-#     if not shared_variants:
-#         raise ValueError(
-#             "no variants are shared between the read-count data and the clonal structure"
-#         )
-#
-#     dropped_variants = (reads_variants | structure_variants) - shared_variants
-#     if dropped_variants:
-#         logger.warning(
-#             "Dropping %d variant(s) not present in both the read-count data and the "
-#             "clonal structure: %s",
-#             len(dropped_variants),
-#             sorted(dropped_variants),
-#         )
-#
-#     keep = pl.col(_VARIANT_COL).is_in(list(shared_variants))
-#     reads = CappseqData(
-#         depths=reads.depths.filter(keep).sort(_VARIANT_COL),
-#         supporting_reads=reads.supporting_reads.filter(keep).sort(_VARIANT_COL),
-#         vafs=reads.vafs.filter(keep).sort(_VARIANT_COL),
-#         pseudotime_points=reads.pseudotime_points,
-#     )
-#     structure = ClonalStructure(
-#         alt_allele_matrix=structure.data.layers[_LAYER_VARIANT_ALLELES].filter(keep).sort(_VARIANT_COL),
-#         allele_count_matrix=structure.data.layers[_LAYER_TOTAL_ALLELES].filter(keep).sort(
-#             _VARIANT_COL
-#         ),
-#     )
-#     return reads, structure
+def reconcile_variants(
+    capp_data: CappseqData, other: "SingleCellData | ClonalStructure"
+) -> "tuple[CappseqData, SingleCellData | ClonalStructure]":
+    """Bring CAPP-seq data and a second object onto one common variant set.
+
+    - **With single-cell data** (two technologies measuring variants): the union of
+      their variants. Each data set is padded with zero coverage (0 total and 0 alt
+      reads) for the variants only the other one measured, so they contribute
+      nothing to its likelihood; other layers, extra `var` columns and `varm`
+      entries get missing values (NaN) there.
+    - **With a clonal structure**: the shared variants only. `CappseqModel` needs
+      both over the same variants, and padding a structure would mean inventing
+      genotypes for variants it doesn't describe.
+
+    Either way the variants come sorted by genomic position (chromosome 1-22, X, Y,
+    M/MT, then position), a warning lists the variants one side doesn't cover, and
+    both results are new objects (the inputs are left unchanged). Matching is by
+    variant id (`chr<chrom>:<pos>:<ref>/<alt>`); differently written ids of the same
+    variant (e.g. indels) are not recognised as equal.
+
+    Args:
+        capp_data: The CAPP-seq data.
+        other: A `SingleCellData` or `ClonalStructure`.
+
+    Returns:
+        `(capp_data, other)` over the common variant set, each of its input's type.
+
+    Raises:
+        TypeError: if `other` is neither a `SingleCellData` nor a `ClonalStructure`.
+        ValueError: if the two have different `uns["reference_genome"]` entries, or
+            share no variant.
+    """
+    if not isinstance(other, (SingleCellData, ClonalStructure)):
+        raise TypeError(
+            "other must be a SingleCellData or ClonalStructure, got "
+            f"{type(other).__name__}."
+        )
+    capp_genome = capp_data.data.uns.get(_UNS_REFERENCE_GENOME)
+    other_genome = other.data.uns.get(_UNS_REFERENCE_GENOME)
+    if capp_genome != other_genome:
+        raise ValueError(
+            f"The two have different {_UNS_REFERENCE_GENOME} entries: CAPP-seq data "
+            f"{capp_genome!r}, {type(other).__name__} {other_genome!r}."
+        )
+
+    capp_variants, other_variants = (
+        set(capp_data.variant_names),
+        set(other.variant_names),
+    )
+    shared = capp_variants & other_variants
+    if not shared:
+        raise ValueError(
+            "No variant is shared between the CAPP-seq data and the "
+            f"{type(other).__name__}."
+        )
+    capp_only = _sorted_variants(capp_variants - other_variants)
+    other_only = _sorted_variants(other_variants - capp_variants)
+
+    if isinstance(other, ClonalStructure):
+        _log_uncovered(
+            capp_only,
+            measured_by="CAPP-seq data",
+            missing_in="clonal structure",
+            action="dropped",
+        )
+        _log_uncovered(
+            other_only,
+            measured_by="clonal structure",
+            missing_in="CAPP-seq data",
+            action="dropped",
+        )
+        variants = _sorted_variants(shared)
+        return _restricted(capp_data, variants), _restricted(other, variants)
+
+    _log_uncovered(
+        capp_only,
+        measured_by="CAPP-seq data",
+        missing_in="single-cell data",
+        action="padded with zero coverage there",
+    )
+    _log_uncovered(
+        other_only,
+        measured_by="single-cell data",
+        missing_in="CAPP-seq data",
+        action="padded with zero coverage there",
+    )
+    variants = _sorted_variants(capp_variants | other_variants)
+    return _padded(capp_data, variants), _padded(other, variants)
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,333 @@
+"""Tests for `inscite_py.model.SingleCellModel`: the package's entry point for
+single-cell inference, a thin facade over a `SingleCellLikelihood` and the MCMC.
+
+`SingleCellModel(single_cell_data, likelihood)` requires both, checks they are
+about the same cells, passes `log_lik`/`cell_log_lik` through to the
+likelihood, assigns cells to tree nodes (`assign_cells_by_max_posterior`,
+directly on a `Tree`), and runs the tree search (`search_tree`). With CAPP-seq
+data, `search_tree` scores every proposed tree on both data sets: single-cell
+log-likelihood + `cappseq_weight` x `CappseqTreeScore`.
+"""
+
+import itertools
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from inscite_py.model import SingleCellModel
+from inscite_py.sc_likelihood import ReadCountLikelihood
+from inscite_py.tree import Tree
+from inscite_py.tree_moves import MoveSet
+from inscite_py.tree_search import (
+    CappseqTreeScore,
+    CombinedScore,
+    MutationTreeMCMC,
+    SingleCellTreeScore,
+    TreeSearchResult,
+)
+from inscite_py.types import CappseqData, SingleCellData
+
+NAMES = ("chr1:100:C/T", "chr1:200:A/G", "chr1:300:G/A")
+PARAMS = {
+    "error_rate": 0.02,
+    "concentration": 4.0,
+    "dropout_rate": 0.05,
+    "background_rate": 0.05,
+}
+
+
+def _tree() -> Tree:
+    """root -> 1 [m0] -> 2 [m1]; 3 [m2] under the root."""
+    return Tree(parent=[-1, 0, 1, 0], mutation_node=[1, 2, 3], variant_names=NAMES)
+
+
+def _data(true_nodes=(0, 1, 2, 3, 2, 1), prefix="cell") -> SingleCellData:
+    genotype = _tree().genotype_alt[list(true_nodes)]
+    cells = [f"{prefix}{i}" for i in range(len(true_nodes))]
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=list(NAMES))
+        df.insert(0, "cell_ids", cells)
+        return df
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(np.full(genotype.shape, 20)),
+        variant_alleles=frame(10 * genotype),
+    )
+
+
+def _model(data=None) -> SingleCellModel:
+    data = _data() if data is None else data
+    return SingleCellModel(
+        data, ReadCountLikelihood(data, variant_names=NAMES, **PARAMS)
+    )
+
+
+def test_requires_a_single_cell_likelihood():
+    with pytest.raises(TypeError, match="likelihood"):
+        SingleCellModel(_data(), likelihood=None)
+
+
+def test_rejects_a_likelihood_built_from_other_cells():
+    other = _data(prefix="other")
+
+    with pytest.raises(ValueError, match="cell"):
+        SingleCellModel(
+            _data(), ReadCountLikelihood(other, variant_names=NAMES, **PARAMS)
+        )
+
+
+def test_passes_log_likelihoods_through_to_the_likelihood():
+    model, tree = _model(), _tree()
+
+    np.testing.assert_allclose(
+        model.cell_log_lik(tree), model.likelihood.cell_log_lik(tree)
+    )
+    assert model.log_lik(tree) == pytest.approx(model.likelihood.log_lik(tree))
+
+
+def test_assigns_each_cell_to_its_most_likely_node():
+    model, tree = _model(), _tree()
+
+    assignment = model.assign_cells_by_max_posterior(tree)
+
+    assert isinstance(assignment, pd.Series)
+    assert assignment.index.tolist() == model.single_cell_data.cell_ids
+    assert assignment.tolist() == ["0", "1", "2", "3", "2", "1"]
+
+
+def _data_with_uninformative_cell() -> SingleCellData:
+    """`_data()` plus a last cell with no reads at all, so its posterior is flat
+    over the 4 nodes (0.25 each)."""
+    data = _data()
+    genotype = _tree().genotype_alt[[0, 1, 2, 3, 2, 1]]
+    cells = [*data.cell_ids, "empty"]
+    total = np.vstack([np.full(genotype.shape, 20), np.zeros((1, 3), dtype=int)])
+    alt = np.vstack([10 * genotype, np.zeros((1, 3), dtype=int)])
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=list(NAMES))
+        df.insert(0, "cell_ids", cells)
+        return df
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(total), variant_alleles=frame(alt)
+    )
+
+
+def test_leaves_cells_below_the_posterior_threshold_unassigned():
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    assignment = model.assign_cells_by_max_posterior(tree, min_posterior=0.3)
+
+    assert assignment.iloc[:-1].tolist() == ["0", "1", "2", "3", "2", "1"]
+    assert pd.isna(assignment.iloc[-1])
+
+
+def test_default_posterior_threshold_is_0_2():
+    """The flat posterior 0.25 of the empty cell is above the default 0.2, so it
+    is assigned (to the first node); just above 0.25 it is not."""
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    assert model.assign_cells_by_max_posterior(tree).iloc[-1] == "0"
+    assert pd.isna(
+        model.assign_cells_by_max_posterior(tree, min_posterior=0.26).iloc[-1]
+    )
+
+
+@pytest.mark.parametrize("min_posterior", [-0.1, 1.1, float("nan")])
+def test_rejects_a_posterior_threshold_outside_0_1(min_posterior):
+    with pytest.raises(ValueError, match="min_posterior"):
+        _model().assign_cells_by_max_posterior(_tree(), min_posterior=min_posterior)
+
+
+def test_unassigned_cells_stay_missing_when_stored_on_the_data():
+    model, tree = _model(_data_with_uninformative_cell()), _tree()
+
+    model.single_cell_data.set_cell_assignment(
+        model.assign_cells_by_max_posterior(tree, min_posterior=0.3)
+    )
+
+    stored = model.single_cell_data.cell_assignment
+    assert stored.iloc[:-1].tolist() == ["0", "1", "2", "3", "2", "1"]
+    assert pd.isna(stored.iloc[-1])
+
+
+def test_the_assignment_can_be_stored_on_the_data():
+    model, tree = _model(), _tree()
+
+    model.single_cell_data.set_cell_assignment(
+        model.assign_cells_by_max_posterior(tree)
+    )
+
+    assert model.single_cell_data.cell_assignment.tolist() == [
+        "0",
+        "1",
+        "2",
+        "3",
+        "2",
+        "1",
+    ]
+
+
+def test_search_tree_runs_the_mcmc_on_the_single_cell_score():
+    """Same seed, same settings: identical to running `MutationTreeMCMC` with a
+    `SingleCellTreeScore` of the model's likelihood and the default moves."""
+    model, start = _model(), Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
+
+    result = model.search_tree(
+        start, n_iterations=200, thin=2, rng=np.random.default_rng(4)
+    )
+    direct = MutationTreeMCMC(
+        score=SingleCellTreeScore(model.likelihood),
+        moves=MoveSet.default(),
+        n_iterations=200,
+        thin=2,
+    ).run(start, rng=np.random.default_rng(4))
+
+    assert isinstance(result, TreeSearchResult)
+    np.testing.assert_array_equal(result.trace, direct.trace)
+    assert result.best_tree.as_key() == direct.best_tree.as_key()
+
+
+# ---------------------------------------------------------------------------
+# Joint search: single-cell + CAPP-seq
+# ---------------------------------------------------------------------------
+
+
+def _capp_data() -> CappseqData:
+    """CAPP-seq reads for NAMES at 2 time points, expected from `_tree()` with clone
+    fractions (0.1, 0.2, 0.3, 0.4) and (0.4, 0.3, 0.2, 0.1) at depth 2000 (VAFs
+    0.25/0.15/0.2 and 0.25/0.1/0.05; exact integers). Same (default) reference
+    genome as the single-cell fixtures, as `search_tree` requires."""
+    times = {"pseudotime_points": [0.0, 1.0]}
+    depth = {name: [2000, 2000] for name in NAMES}
+    alt = dict(zip(NAMES, [[500, 500], [300, 200], [400, 100]], strict=True))
+    return CappseqData.from_matrices(
+        total_alleles=pd.DataFrame({**times, **depth}),
+        variant_alleles=pd.DataFrame({**times, **alt}),
+    )
+
+
+def _uninformative_model() -> SingleCellModel:
+    """Single cells without any reads: every tree with the same node count gets the
+    same single-cell score, so only the CAPP-seq term can tell trees apart."""
+    cells = [f"cell{i}" for i in range(6)]
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=list(NAMES))
+        df.insert(0, "cell_ids", cells)
+        return df
+
+    zeros = np.zeros((len(cells), len(NAMES)), dtype=int)
+    data = SingleCellData.from_matrices(
+        total_alleles=frame(zeros), variant_alleles=frame(zeros)
+    )
+    return SingleCellModel(
+        data, ReadCountLikelihood(data, variant_names=NAMES, **PARAMS)
+    )
+
+
+def _all_four_node_trees() -> list[Tree]:
+    trees = {}
+    for parents in itertools.product(range(4), repeat=3):
+        for mutation_node in itertools.product(range(4), repeat=3):
+            try:
+                tree = Tree(
+                    parent=[-1, *parents],
+                    mutation_node=mutation_node,
+                    variant_names=NAMES,
+                )
+            except ValueError:
+                continue
+            trees[tree.as_key()] = tree
+    return list(trees.values())
+
+
+def test_search_tree_with_cappseq_data_runs_the_mcmc_on_the_joint_score():
+    """Same seed, same settings: identical to running `MutationTreeMCMC` on
+    `CombinedScore` of the single-cell score (weight 1) and a `CappseqTreeScore` over
+    the start tree's variants (weight `cappseq_weight`), with the default moves."""
+    model, capp = _model(), _capp_data()
+    start = Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
+
+    result = model.search_tree(
+        start,
+        n_iterations=200,
+        thin=2,
+        rng=np.random.default_rng(4),
+        capp_data=capp,
+        cappseq_weight=0.5,
+    )
+    direct = MutationTreeMCMC(
+        score=CombinedScore(
+            terms=[
+                SingleCellTreeScore(model.likelihood),
+                CappseqTreeScore(capp, NAMES),
+            ],
+            weights=[1.0, 0.5],
+        ),
+        moves=MoveSet.default(),
+        n_iterations=200,
+        thin=2,
+    ).run(start, rng=np.random.default_rng(4))
+
+    np.testing.assert_allclose(result.trace, direct.trace)
+    assert result.best_tree.as_key() == direct.best_tree.as_key()
+
+
+def test_search_tree_best_score_includes_the_cappseq_term():
+    """The best tree's recorded score is its single-cell log-likelihood plus the
+    weighted CAPP-seq score (uniform prior, temperature 1)."""
+    model, capp = _model(), _capp_data()
+    start = Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
+
+    result = model.search_tree(
+        start,
+        n_iterations=100,
+        rng=np.random.default_rng(5),
+        capp_data=capp,
+        cappseq_weight=2.0,
+    )
+
+    best = result.best_tree
+    expected = model.log_lik(best) + 2.0 * CappseqTreeScore(capp, NAMES)(best)
+    assert result.best_log_posterior == pytest.approx(expected, abs=1e-6)
+
+
+def test_search_tree_is_driven_by_the_cappseq_data_when_cells_carry_no_reads():
+    """Single cells without reads can't tell trees apart, so the chain can only find
+    the best tree through the CAPP-seq term evaluated inside the loop: its best tree
+    reaches the maximum CAPP-seq score over all 4-node trees, which is clearly above
+    the start tree's."""
+    model, capp = _uninformative_model(), _capp_data()
+    cappseq = CappseqTreeScore(capp, NAMES)
+    best_possible = max(cappseq(tree) for tree in _all_four_node_trees())
+    start = Tree(parent=[-1, 0, 1, 2], mutation_node=[3, 2, 1], variant_names=NAMES)
+    assert cappseq(start) < best_possible - 10  # the start is a poor fit
+
+    result = model.search_tree(
+        start, n_iterations=500, rng=np.random.default_rng(6), capp_data=capp
+    )
+
+    assert cappseq(result.best_tree) == pytest.approx(best_possible, abs=1e-6)
+
+
+def test_search_tree_rejects_a_cappseq_weight_without_cappseq_data():
+    with pytest.raises(ValueError, match="capp_data"):
+        _model().search_tree(
+            _tree(), n_iterations=1, rng=np.random.default_rng(0), cappseq_weight=2.0
+        )
+
+
+@pytest.mark.parametrize("weight", [-1.0, float("nan"), float("inf")])
+def test_search_tree_rejects_an_invalid_cappseq_weight(weight):
+    with pytest.raises(ValueError, match="cappseq_weight"):
+        _model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            capp_data=_capp_data(),
+            cappseq_weight=weight,
+        )
