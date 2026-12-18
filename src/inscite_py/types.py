@@ -601,7 +601,7 @@ class CappseqData(VariantData):
         """Check that `self.data` has the expected structure for CappseqData: a
         `_OBS_PSEUDOTIME_COL` column in `obs`, with pseudotimes sorted ascending — many
         downstream computations (`growth.predict_clonal_fractions_with_appearing_subclones`,
-        `CappseqModel._compute_clonal_first_appearance`, ...) assume this and would
+        `tree_structure.variant_first_appearance`, ...) assume this and would
         otherwise silently misbehave rather than error. Rows (`obs`, `X`, and every layer)
         are reordered together in place if they aren't already sorted.
 
@@ -689,7 +689,7 @@ class CappseqData(VariantData):
         A single stray supporting read at high depth can imply a deceptively nonzero
         VAF without being a real detection (sequencing error, index hopping, low-level
         contamination) -- a caller that needs to distinguish a genuine detection from
-        background noise (e.g. `CappseqModel._compute_clonal_first_appearance`) should
+        background noise (e.g. `tree_structure.variant_first_appearance`) should
         read off this instead of `self.data.X`/`self.data.layers[_LAYER_VARIANT_ALLELES]`
         directly.
 

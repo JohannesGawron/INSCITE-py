@@ -437,71 +437,6 @@ class CappseqModel:
 
     # -- Public API: same two objective modes plot_fish.setup_ctDNA_model offers. --
 
-    def _compute_clonal_first_appearance(
-        self, *, min_vaf: float = 0.0, min_reads: int = 0
-    ) -> jnp.ndarray:
-        """A lightweight function that computes when a clone appears for the first time, by looking at the variants that
-        exist in that clone (as defined in clonal structure) and taking the earliest time point at which one of these variants
-        is genuinely detected (see `min_vaf`/`min_reads`).
-
-        Not an optimization/fit — a direct heuristic read off the observed data, meant to
-        seed (or stand in for) `clone_first_appearance` without any nested search.
-
-        Clone 0, the reference clone (healthy tissue), always founds at `capp_data`'s
-        earliest observed pseudotime, whatever its variants: it usually carries none,
-        but a tree from the tree search may give it variants present in healthy tissue
-        (then present in every clone), and dating it by their first detection could
-        leave no founding clone at all. Any other clone with no distinguishing variants
-        in `structure`, or whose variants are never detected in `capp_data` at all,
-        also defaults to that earliest pseudotime (founding) — `capp_data`'s
-        pseudotimes are assumed ascending, same convention used throughout this class.
-
-        Args:
-            min_vaf: Passed straight through to `capp_data.masked_vaf` — see there for
-                what counts as a genuine detection versus background noise (e.g. a
-                single stray supporting read at high depth).
-            min_reads: Passed straight through to `capp_data.masked_vaf`, same as `min_vaf`.
-
-        Returns:
-            `clone_first_appearance`, shape (n_clones,) — one of `capp_data`'s observed
-            pseudotimes per clone, suitable to pass straight into
-            `fit(mode="dependent", clone_first_appearance=...)`.
-
-        Vectorized as a single boolean matrix product across all clones at once (no
-        per-clone Python loop, no `jax.vmap`) — the per-clone variant subset has a
-        different size for each clone, which isn't a fixed shape `jax.vmap` can batch
-        over; and `jax.vmap`'s tracing/dispatch overhead isn't worth paying here anyway,
-        since this is never differentiated and the arrays involved are small.
-        """
-        pseudotimes = np.asarray(
-            self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
-        )
-        clone_variant_mask = (
-            np.asarray(self.structure.data.layers[_LAYER_VARIANT_ALLELES]) > 0
-        )  # (n_clones, n_variants)
-        masked_vaf = self.capp_data.masked_vaf(min_vaf=min_vaf, min_reads=min_reads)
-        detected = ~np.isnan(masked_vaf)  # (n_timepoints, n_variants)
-
-        # clone_detected[c, t] = True iff clone c has >=1 variant detected at timepoint t.
-        clone_detected = (
-            clone_variant_mask.astype(np.int32) @ detected.astype(np.int32).T > 0
-        )  # (n_clones, n_timepoints)
-
-        # Also False for a clone with zero distinguishing variants (its clone_variant_mask
-        # row is all-False, so its clone_detected row is automatically all-False too) —
-        # one check covers both fallback-to-founding cases.
-        has_detection = clone_detected.any(axis=1)
-        first_indices = np.argmax(
-            clone_detected, axis=1
-        )  # first True per row; 0 if never detected
-
-        first_appearance = np.where(
-            has_detection, pseudotimes[first_indices], pseudotimes[0]
-        )
-        first_appearance[0] = pseudotimes[0]  # the reference clone always founds
-
-        return jnp.asarray(first_appearance)
-
     def _neg_log_likelihood(self, clonal_fractions: jnp.ndarray) -> jax.Array:
         """Negative log-binomial likelihood of `capp_data`'s observed reads, given
         `clonal_fractions`; entries with zero depth contribute 0. Shared by `binomial_objective`/`independent_vaf_objective` —
@@ -599,8 +534,7 @@ class CappseqModel:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
-        min_vaf: float = 0.0,
-        min_reads: int = 0,
+        clone_first_appearance: jnp.ndarray | None = None,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.
 
@@ -615,13 +549,11 @@ class CappseqModel:
                 proportions) rather than optimized. If False, they're free parameters too.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
-            min_vaf: `mode="dependent"` only — passed to `_compute_clonal_first_appearance`
-                (see there, and `CappseqData.masked_vaf`) when seeding
-                `clone_first_appearance`. Ignored for `mode="independent"`. Defaults
-                (`min_vaf=0.0`, `min_reads=0`) reproduce the old, pre-`masked_vaf`
-                behavior of treating any nonzero read count as a detection; raise them
-                to require a more confident detection instead.
-            min_reads: `mode="dependent"` only — same as `min_vaf`.
+            clone_first_appearance: `mode="dependent"` only, required there: each
+                clone's first-appearance pseudotime, held fixed during the fit,
+                normally from `tree_structure.clone_first_appearance`. Each value
+                must be one of `capp_data`'s pseudotimes, and clone 0 must appear at
+                the earliest. The fitted `ClonalEvolution` carries it.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -631,17 +563,32 @@ class CappseqModel:
             for diagnostics (`.success`, `.message`, `.nit`, ...).
 
         Raises:
-            ValueError: if `mode` is neither `"independent"` nor `"dependent"`.
+            ValueError: if `mode` is neither `"independent"` nor `"dependent"`; if
+                `clone_first_appearance` is passed with `mode="independent"`; or if it
+                is invalid (see above).
+            NotImplementedError: with `mode="dependent"` and no
+                `clone_first_appearance`; computing it inside `fit` isn't
+                implemented.
         """
         if mode == "independent":
+            if clone_first_appearance is not None:
+                raise ValueError(
+                    'clone_first_appearance is only used with mode="dependent".'
+                )
             return self._fit_independent(
                 fix_initial_timepoint=fix_initial_timepoint,
                 n_restarts=n_restarts,
                 random_seed=random_seed,
             )
         if mode == "dependent":
-            clone_first_appearance = self._compute_clonal_first_appearance(
-                min_vaf=min_vaf, min_reads=min_reads
+            if clone_first_appearance is None:
+                raise NotImplementedError(
+                    'fit(mode="dependent") needs clone_first_appearance; compute it '
+                    "with tree_structure.variant_first_appearance and "
+                    "clone_first_appearance."
+                )
+            clone_first_appearance = self._checked_first_appearance(
+                clone_first_appearance
             )
             return self._fit_dependent(
                 fix_initial_timepoint=fix_initial_timepoint,
@@ -650,6 +597,35 @@ class CappseqModel:
                 random_seed=random_seed,
             )
         raise ValueError(f"mode must be 'independent' or 'dependent', got {mode!r}.")
+
+    def _checked_first_appearance(self, appearance: jnp.ndarray) -> jnp.ndarray:
+        """``appearance`` as a float array, after checking it has one entry per clone,
+        only observed pseudotimes, and clone 0 at the earliest one.
+
+        Raises:
+            ValueError: naming ``clone_first_appearance``, if any check fails.
+        """
+        values = np.asarray(appearance, dtype=float)
+        pseudotimes = np.asarray(
+            self.capp_data.data.obs[_OBS_PSEUDOTIME_COL], dtype=float
+        )
+        if values.shape != (self.structure.n_clones,):
+            raise ValueError(
+                f"clone_first_appearance must have one entry per clone "
+                f"({self.structure.n_clones}), got shape {values.shape}."
+            )
+        unobserved = sorted(set(values.tolist()) - set(pseudotimes.tolist()))
+        if unobserved:
+            raise ValueError(
+                f"clone_first_appearance must use observed pseudotimes; {unobserved} "
+                f"are not among {pseudotimes.tolist()}."
+            )
+        if values[0] != pseudotimes[0]:
+            raise ValueError(
+                "clone_first_appearance must put clone 0 (the reference clone) at the "
+                f"earliest pseudotime {pseudotimes[0]}, got {values[0]}."
+            )
+        return jnp.asarray(values)
 
     @staticmethod
     def _simplex_constraint(start: int, end: int) -> dict:
@@ -690,7 +666,7 @@ class CappseqModel:
                 own `relative_proportions` and only `relative_fitness` is optimized. If
                 False, both are free parameters.
             clone_first_appearance: Fixed (not fit) per-clone first-appearance pseudotimes,
-                normally from `_compute_clonal_first_appearance`.
+                normally from `tree_structure.clone_first_appearance`.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
 
@@ -727,6 +703,7 @@ class CappseqModel:
                 return ClonalEvolution(
                     relative_fitness=params,
                     initial_condition=fixed_ic,
+                    clone_first_appearance=clone_first_appearance,
                     pseudotime_points=pseudotimes,
                 )
 
@@ -753,6 +730,7 @@ class CappseqModel:
                 return ClonalEvolution(
                     relative_fitness=params[: n_clones - 1],
                     initial_condition=params[n_clones - 1 :],
+                    clone_first_appearance=clone_first_appearance,
                     pseudotime_points=pseudotimes,
                 )
 

@@ -114,57 +114,75 @@ def _independent_evolution(clonal_fractions):
     return ClonalEvolution(clonal_fractions=jnp.array(clonal_fractions))
 
 
-def _model_with_stray_early_detection():
-    """clone1's distinguishing variant (VARIANTS[0]) shows a single stray read at
-    t=0.0 (VAF 1/500 = 0.002 -- background noise), no reads at t=1.0, and a genuine
-    detection only at t=2.0 (VAF 50/500 = 0.1). VARIANTS[1] (shared by no clone) is
-    kept at a flat, uninformative depth throughout."""
-    capp = CappseqData.from_matrices(
-        total_alleles=pl.DataFrame(
-            {
-                "pseudotime_points": [0.0, 1.0, 2.0],
-                VARIANTS[0]: [500, 500, 500],
-                VARIANTS[1]: [100, 100, 100],
-            }
-        ),
-        variant_alleles=pl.DataFrame(
-            {
-                "pseudotime_points": [0.0, 1.0, 2.0],
-                VARIANTS[0]: [1, 0, 50],
-                VARIANTS[1]: [0, 0, 0],
-            }
-        ),
+# ---------------------------------------------------------------------------
+# fit(mode="dependent", clone_first_appearance=...)
+#
+# The appearance times are an input, normally from tree_structure's
+# variant_first_appearance + clone_first_appearance. fit no longer derives them from
+# the structure's genotypes; computing them inside fit is not implemented yet.
+# ---------------------------------------------------------------------------
+
+
+def _fit_dependent(model, appearance, **kwargs):
+    return model.fit(
+        mode="dependent",
+        clone_first_appearance=jnp.asarray(appearance),
+        fix_initial_timepoint=True,
+        n_restarts=3,
+        random_seed=0,
+        **kwargs,
     )
-    return CappseqModel(capp_data=capp, structure=_structure(n_clones=2))
 
 
-# ---------------------------------------------------------------------------
-# _compute_clonal_first_appearance / min_vaf, min_reads (fit(mode="dependent"))
-# ---------------------------------------------------------------------------
+def test_fit_dependent_without_clone_first_appearance_is_not_implemented():
+    with pytest.raises(NotImplementedError, match="variant_first_appearance"):
+        _model().fit(mode="dependent", n_restarts=1, random_seed=0)
 
 
-def test_compute_clonal_first_appearance_defaults_treat_a_stray_read_as_detected():
-    """Defaults (min_vaf=0.0, min_reads=0) reproduce the old, pre-masked_vaf
-    behavior: any nonzero read count counts, so the lone stray read at t=0.0 seeds
-    clone1's first appearance far too early."""
-    model = _model_with_stray_early_detection()
-    first_appearance = model._compute_clonal_first_appearance()
-    assert first_appearance[1] == pytest.approx(0.0)
+@pytest.mark.parametrize(
+    "appearance",
+    [
+        [0.0],  # one entry for two clones
+        [0.0, 1.5],  # 1.5 is not an observed pseudotime
+        [1.0, 1.0],  # clone 0 must appear at the earliest pseudotime
+    ],
+)
+def test_fit_dependent_rejects_invalid_clone_first_appearance(appearance):
+    with pytest.raises(ValueError, match="clone_first_appearance"):
+        _fit_dependent(_model(), appearance)
 
 
-def test_compute_clonal_first_appearance_min_vaf_ignores_a_stray_read():
-    """Regression test for the reported bug: with min_vaf excluding the stray read,
-    clone1's first appearance must move to the genuinely detected timepoint."""
-    model = _model_with_stray_early_detection()
-    first_appearance = model._compute_clonal_first_appearance(min_vaf=0.01)
-    assert first_appearance[1] == pytest.approx(2.0)
+def test_fit_independent_rejects_clone_first_appearance():
+    """Independent fractions per time point have no appearance times; passing them
+    is a mistake, not something to ignore silently."""
+    with pytest.raises(ValueError, match="clone_first_appearance"):
+        _model().fit(
+            mode="independent",
+            clone_first_appearance=jnp.array([0.0, 0.0]),
+            n_restarts=1,
+            random_seed=0,
+        )
+
+
+def test_fit_dependent_uses_the_given_appearance_times():
+    """The fitted evolution carries the appearance times it was fitted with, and
+    its objective value is binomial_objective at the fitted parameters with those
+    times; different times give a different fit."""
+    model = _model()
+    early, result_early = _fit_dependent(model, [0.0, 0.0])
+    late, result_late = _fit_dependent(model, [0.0, 2.0])
+
+    np.testing.assert_array_equal(np.asarray(early.clone_first_appearance), [0, 0])
+    np.testing.assert_array_equal(np.asarray(late.clone_first_appearance), [0, 2])
+    for evolution, result in ((early, result_early), (late, result_late)):
+        assert float(model.binomial_objective(evolution)) == pytest.approx(result.fun)
+    assert not np.isclose(result_early.fun, result_late.fun)
 
 
 def _model_with_a_mutated_root():
     """A structure as the tree search can produce it: clone 0 (the root, healthy
     tissue) carries VARIANTS[0], so every clone does; clone 1 also carries
-    VARIANTS[1]. VARIANTS[0] is first detected at t=2.0, VARIANTS[1] never, so no
-    variant of either clone is detected at the earliest time point."""
+    VARIANTS[1]."""
     capp = CappseqData.from_matrices(
         total_alleles=pl.DataFrame(
             {
@@ -193,21 +211,13 @@ def _model_with_a_mutated_root():
     return CappseqModel(capp_data=capp, structure=structure)
 
 
-def test_compute_clonal_first_appearance_keeps_clone_0_founding_with_a_mutated_root():
-    """Clone 0 is the reference clone and always founds at the earliest pseudotime,
-    even if its variants are first detected later; other clones are unaffected."""
-    first_appearance = _model_with_a_mutated_root()._compute_clonal_first_appearance()
-    np.testing.assert_allclose(first_appearance, [0.0, 2.0])
-
-
-def test_mutated_root_first_appearance_gives_finite_predicted_fractions():
-    """Without a founding clone the growth model starts from zero mass and predicts
-    NaN fractions; with clone 0 founding they are finite and sum to 1."""
-    first_appearance = _model_with_a_mutated_root()._compute_clonal_first_appearance()
+def test_mutated_root_with_clone_0_founding_gives_a_finite_fit():
+    """With clone 0 founding, a mutated root still gives finite predicted fractions
+    that sum to 1, and a finite fit."""
     evolution = ClonalEvolution(
         relative_fitness=jnp.array([1.2]),
         initial_condition=jnp.array([1.0, 0.0]),
-        clone_first_appearance=first_appearance,
+        clone_first_appearance=jnp.array([0.0, 2.0]),
     )
     fractions = np.asarray(
         predict_clonal_fractions_with_appearing_subclones(
@@ -217,27 +227,8 @@ def test_mutated_root_first_appearance_gives_finite_predicted_fractions():
     assert np.isfinite(fractions).all()
     np.testing.assert_allclose(fractions.sum(axis=0), 1.0, atol=1e-6)
 
-
-def test_fit_dependent_forwards_min_vaf_and_changes_the_fit():
-    """min_vaf/min_reads must actually reach fit(mode="dependent")'s internal
-    clone_first_appearance seed, not just exist as unused parameters. fit() doesn't
-    expose that internal seed on its returned ClonalEvolution (_fit_dependent's
-    `unpack` doesn't carry it through), so forwarding is verified indirectly: a
-    different seed constrains binomial_objective differently, so the two fits'
-    achieved negative log-likelihoods must differ.
-    """
-    model = _model_with_stray_early_detection()
-    _, result_default = model.fit(
-        mode="dependent", fix_initial_timepoint=True, n_restarts=3, random_seed=0
-    )
-    _, result_thresholded = model.fit(
-        mode="dependent",
-        fix_initial_timepoint=True,
-        n_restarts=3,
-        random_seed=0,
-        min_vaf=0.01,
-    )
-    assert not np.isclose(result_default.fun, result_thresholded.fun)
+    _, result = _fit_dependent(_model_with_a_mutated_root(), [0.0, 2.0])
+    assert np.isfinite(result.fun)
 
 
 # ---------------------------------------------------------------------------
@@ -881,7 +872,11 @@ def test_fit_dependent_free_initial_condition_recovers_parameters():
         true_relative_fitness=[1.5], true_initial_condition=[0.7, 0.3]
     )
     evolution, result = model.fit(
-        mode="dependent", fix_initial_timepoint=False, n_restarts=8, random_seed=1
+        mode="dependent",
+        clone_first_appearance=jnp.array([0.0, 0.0]),
+        fix_initial_timepoint=False,
+        n_restarts=8,
+        random_seed=1,
     )
     assert result.success
     assert evolution.clonal_fractions is None  # irrelevant to dependent mode
@@ -895,7 +890,11 @@ def test_fit_dependent_fix_initial_timepoint_recovers_relative_fitness():
         true_relative_fitness=[1.5], true_initial_condition=[0.7, 0.3]
     )
     evolution, result = model.fit(
-        mode="dependent", fix_initial_timepoint=True, n_restarts=8, random_seed=1
+        mode="dependent",
+        clone_first_appearance=jnp.array([0.0, 0.0]),
+        fix_initial_timepoint=True,
+        n_restarts=8,
+        random_seed=1,
     )
     assert result.success
     assert evolution.relative_fitness.shape == (1,)  # only relative_fitness is free
