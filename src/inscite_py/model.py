@@ -19,7 +19,7 @@ any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import jax
@@ -42,6 +42,8 @@ from inscite_py.tree_search import (
     TreeSizePrior,
     UniformTreePrior,
 )
+from inscite_py.tree_structure import clone_first_appearance as clone_dates_of
+from inscite_py.tree_structure import variant_first_appearance
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
@@ -304,6 +306,14 @@ class CappseqModel:
     Attributes:
         capp_data: Observed longitudinal CAPP-seq reads.
         structure: The (fixed) clonal genotype to evaluate dynamics against.
+        single_cell_data: Optional single-cell data, sampled at time 0. With it, every
+            variant (CAPP-seq or single-cell) is dated once, at construction
+            (`tree_structure.variant_first_appearance`), so `fit(mode="dependent",
+            tree=...)` only has to group the dates by node; that keeps a fit per tree
+            cheap enough for an MCMC.
+        min_vaf: CAPP-seq detection threshold for that dating (see
+            `CappseqData.masked_vaf`).
+        min_reads: Likewise, the minimum number of supporting reads.
 
     `capp_data` and `structure` must already share the exact same variants, in the exact
     same order — checked at construction. Reconciling two independently-produced variant
@@ -318,13 +328,23 @@ class CappseqModel:
 
     capp_data: CappseqData
     structure: ClonalStructure
+    single_cell_data: SingleCellData | None = None
+    min_vaf: float = 0.0
+    min_reads: int = 0
+    _variant_dates: dict[str, float] | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
+    _dates_by_variant_set: dict[tuple[str, ...], np.ndarray] = field(
+        init=False, default_factory=dict, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate that `capp_data` and `structure` share the exact same variants, in
-        the exact same order.
+        the exact same order, and, given `single_cell_data`, date every variant.
 
         Raises:
-            ValueError: if the two variant lists differ, whether in membership or order.
+            ValueError: if the two variant lists differ, whether in membership or
+                order; or, given `single_cell_data`, if 0 is not a CAPP-seq time point.
         """
         capp_variants = list(self.capp_data.variant_names)
         structure_variants = list(self.structure.variant_names)
@@ -334,6 +354,23 @@ class CappseqModel:
                 "same order — got "
                 f"{len(capp_variants)} vs. {len(structure_variants)} variants, "
                 f"{'same set, different order' if set(capp_variants) == set(structure_variants) else 'different sets'}."
+            )
+        if self.single_cell_data is not None:
+            in_capp = set(capp_variants)
+            names = capp_variants + [
+                name
+                for name in self.single_cell_data.variant_names
+                if name not in in_capp
+            ]
+            dates = variant_first_appearance(
+                self.capp_data,
+                self.single_cell_data,
+                names,
+                min_vaf=self.min_vaf,
+                min_reads=self.min_reads,
+            )
+            object.__setattr__(
+                self, "_variant_dates", dict(zip(names, dates.tolist(), strict=True))
             )
 
     def check_compatible_independent(self, evolution: ClonalEvolution) -> None:
@@ -535,6 +572,7 @@ class CappseqModel:
         n_restarts: int = 10,
         random_seed: int | None = None,
         clone_first_appearance: jnp.ndarray | None = None,
+        tree: Tree | None = None,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.
 
@@ -554,6 +592,11 @@ class CappseqModel:
                 normally from `tree_structure.clone_first_appearance`. Each value
                 must be one of `capp_data`'s pseudotimes, and clone 0 must appear at
                 the earliest. The fitted `ClonalEvolution` carries it.
+            tree: `mode="dependent"` only, instead of `clone_first_appearance`: the
+                tree `structure` was converted from (node ``v`` is clone ``v``, not
+                checked). Its clones are dated with `tree_structure.clone_first_appearance`
+                from the dates computed at construction, which needs
+                `single_cell_data`.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -564,16 +607,18 @@ class CappseqModel:
 
         Raises:
             ValueError: if `mode` is neither `"independent"` nor `"dependent"`; if
-                `clone_first_appearance` is passed with `mode="independent"`; or if it
-                is invalid (see above).
-            NotImplementedError: with `mode="dependent"` and no
-                `clone_first_appearance`; computing it inside `fit` isn't
-                implemented.
+                `clone_first_appearance` or `tree` is passed with `mode="independent"`;
+                if both are passed; if `tree` is passed without `single_cell_data`; if
+                a tree variant is unsupported by data; or if the dates are invalid
+                (see above).
+            NotImplementedError: with `mode="dependent"` and neither
+                `clone_first_appearance` nor `tree`; dating the clones of a structure
+                without a tree isn't implemented.
         """
         if mode == "independent":
-            if clone_first_appearance is not None:
+            if clone_first_appearance is not None or tree is not None:
                 raise ValueError(
-                    'clone_first_appearance is only used with mode="dependent".'
+                    'clone_first_appearance and tree are only used with mode="dependent".'
                 )
             return self._fit_independent(
                 fix_initial_timepoint=fix_initial_timepoint,
@@ -581,24 +626,48 @@ class CappseqModel:
                 random_seed=random_seed,
             )
         if mode == "dependent":
-            if clone_first_appearance is None:
+            appearance: jnp.ndarray | np.ndarray
+            if tree is not None:
+                if clone_first_appearance is not None:
+                    raise ValueError("Pass either clone_first_appearance or tree.")
+                appearance = clone_dates_of(tree, self._tree_variant_dates(tree))
+            elif clone_first_appearance is not None:
+                appearance = clone_first_appearance
+            else:
                 raise NotImplementedError(
-                    'fit(mode="dependent") needs clone_first_appearance; compute it '
-                    "with tree_structure.variant_first_appearance and "
-                    "clone_first_appearance."
+                    'fit(mode="dependent") needs a tree (or clone_first_appearance); '
+                    "dating the clones of a structure without a tree isn't implemented."
                 )
-            clone_first_appearance = self._checked_first_appearance(
-                clone_first_appearance
-            )
             return self._fit_dependent(
                 fix_initial_timepoint=fix_initial_timepoint,
-                clone_first_appearance=clone_first_appearance,
+                clone_first_appearance=self._checked_first_appearance(appearance),
                 n_restarts=n_restarts,
                 random_seed=random_seed,
             )
         raise ValueError(f"mode must be 'independent' or 'dependent', got {mode!r}.")
 
-    def _checked_first_appearance(self, appearance: jnp.ndarray) -> jnp.ndarray:
+    def _tree_variant_dates(self, tree: Tree) -> np.ndarray:
+        """The construction-time dates of ``tree``'s variants (NaN if the data don't
+        support one), cached per variant set, which a tree search keeps fixed.
+
+        Raises:
+            ValueError: if the model has no `single_cell_data`.
+        """
+        if self._variant_dates is None:
+            raise ValueError(
+                "Dating a tree's clones needs single_cell_data (the time-0 sample); "
+                "create the CappseqModel with it."
+            )
+        names = tuple(tree.variant_names)
+        dates = self._dates_by_variant_set.get(names)
+        if dates is None:
+            dates = np.array([self._variant_dates.get(n, np.nan) for n in names])
+            self._dates_by_variant_set[names] = dates
+        return dates
+
+    def _checked_first_appearance(
+        self, appearance: jnp.ndarray | np.ndarray
+    ) -> jnp.ndarray:
         """``appearance`` as a float array, after checking it has one entry per clone,
         only observed pseudotimes, and clone 0 at the earliest one.
 

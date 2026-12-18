@@ -125,7 +125,7 @@ def test_fit_dependent_forwards_clone_first_appearance_to_the_model():
 
 
 def test_fit_dependent_without_clone_first_appearance_is_not_implemented():
-    with pytest.raises(NotImplementedError, match="variant_first_appearance"):
+    with pytest.raises(NotImplementedError, match="tree"):
         _model().fit(mode="dependent", n_restarts=1, random_seed=0)
 
 

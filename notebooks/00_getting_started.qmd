@@ -110,9 +110,9 @@ Now we pretend we only observed `simulation.capp_data` (the simulated reads) and
 `simulation.structure` (the clonal genotype), and try to recover the clonal dynamics with
 `CappseqModel.fit(mode="dependent")` — the growth-rate model, the same one used to
 simulate the ground truth. The dependent fit takes each clone's first appearance as an
-input (`clone_first_appearance`). For a tree, `tree_structure.variant_first_appearance`
-and `clone_first_appearance` compute it from the data; a simulation has no tree, so we
-pass its ground truth.
+input (`clone_first_appearance`). For a tree, the model computes it from the data
+(`CappseqModel(..., single_cell_data=...).fit(mode="dependent", tree=...)`); a
+simulation has no tree, so we pass its ground truth.
 
 ```{python}
 #| label: fit

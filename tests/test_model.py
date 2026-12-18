@@ -29,6 +29,7 @@ from scipy.stats import binom as scipy_binom
 
 from inscite_py.growth import predict_clonal_fractions_with_appearing_subclones
 from inscite_py.model import CappseqModel
+from inscite_py.tree import Tree
 from inscite_py.types import (
     CappseqData,
     ClonalEvolution,
@@ -117,9 +118,9 @@ def _independent_evolution(clonal_fractions):
 # ---------------------------------------------------------------------------
 # fit(mode="dependent", clone_first_appearance=...)
 #
-# The appearance times are an input, normally from tree_structure's
-# variant_first_appearance + clone_first_appearance. fit no longer derives them from
-# the structure's genotypes; computing them inside fit is not implemented yet.
+# The appearance times are passed in, or computed from a tree (next section). fit
+# no longer derives them from the structure's genotypes; a structure without a tree
+# can't be dated yet.
 # ---------------------------------------------------------------------------
 
 
@@ -135,7 +136,8 @@ def _fit_dependent(model, appearance, **kwargs):
 
 
 def test_fit_dependent_without_clone_first_appearance_is_not_implemented():
-    with pytest.raises(NotImplementedError, match="variant_first_appearance"):
+    """A structure without a tree (e.g. from B-SCITE) can't be dated yet."""
+    with pytest.raises(NotImplementedError, match="tree"):
         _model().fit(mode="dependent", n_restarts=1, random_seed=0)
 
 
@@ -229,6 +231,162 @@ def test_mutated_root_with_clone_0_founding_gives_a_finite_fit():
 
     _, result = _fit_dependent(_model_with_a_mutated_root(), [0.0, 2.0])
     assert np.isfinite(result.fun)
+
+
+# ---------------------------------------------------------------------------
+# fit(mode="dependent", tree=...): dates computed by the model
+#
+# With single_cell_data, CappseqModel dates every variant once, at creation
+# (tree_structure.variant_first_appearance, with the model's min_vaf/min_reads).
+# fit(mode="dependent", tree=...) then only calls clone_first_appearance, so it can
+# run once per tree inside an MCMC.
+# ---------------------------------------------------------------------------
+
+OTHER_SC_VARIANT = "chr9:900:T/C"
+TREE = Tree(parent=[-1, 0], mutation_node=[1, -1], variant_names=VARIANTS)
+
+
+def _sc_naming(*variants) -> SingleCellData:
+    """Single-cell data naming `variants` (plus an unrelated one), all covered."""
+    names = [*variants, OTHER_SC_VARIANT]
+
+    def frame(value):
+        return pl.DataFrame(
+            {"cell_ids": ["cell0", "cell1"], **{n: [value, value] for n in names}}
+        )
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(20), variant_alleles=frame(0)
+    )
+
+
+def _stray_read_capp(pseudotimes=(0.0, 1.0, 2.0)) -> CappseqData:
+    """VARIANTS[0] (clone 1's own variant in TREE) has one stray read at t=0
+    (1/500 = 0.002) and a real detection at t=2."""
+    n = len(pseudotimes)
+    return CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(pseudotimes),
+                VARIANTS[0]: [500] * n,
+                VARIANTS[1]: [100] * n,
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(pseudotimes),
+                VARIANTS[0]: [1, 0, 50][:n],
+                VARIANTS[1]: [0] * n,
+            }
+        ),
+    )
+
+
+def _dated_model(sc=None, **fields) -> CappseqModel:
+    return CappseqModel(
+        capp_data=_stray_read_capp(),
+        structure=_structure(n_clones=2),
+        single_cell_data=_sc_naming() if sc is None else sc,
+        **fields,
+    )
+
+
+def _fit_tree(model, tree=TREE, **kwargs):
+    return model.fit(
+        mode="dependent",
+        tree=tree,
+        fix_initial_timepoint=True,
+        n_restarts=3,
+        random_seed=0,
+        **kwargs,
+    )
+
+
+def test_fit_dependent_dates_the_clones_from_the_tree():
+    """Clone 1 introduces VARIANTS[0], first detected at t=2 (with min_vaf above the
+    stray read). The fit uses exactly those dates: same result as passing them."""
+    model = _dated_model(min_vaf=0.01)
+    evolution, result = _fit_tree(model)
+    _, explicit = _fit_dependent(model, [0.0, 2.0])
+
+    np.testing.assert_array_equal(
+        np.asarray(evolution.clone_first_appearance), [0.0, 2.0]
+    )
+    assert result.fun == pytest.approx(explicit.fun)
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [({}, [0.0, 0.0]), ({"min_vaf": 0.01}, [0.0, 2.0]), ({"min_reads": 2}, [0.0, 2.0])],
+)
+def test_detection_thresholds_are_model_fields(fields, expected):
+    evolution, _ = _fit_tree(_dated_model(**fields))
+    np.testing.assert_array_equal(
+        np.asarray(evolution.clone_first_appearance), expected
+    )
+
+
+def test_a_variant_covered_in_the_single_cells_dates_its_clone_to_time_zero():
+    """The single-cell sample is time 0, whatever CAPP-seq detects later."""
+    model = _dated_model(sc=_sc_naming(VARIANTS[0]), min_vaf=0.01)
+    evolution, _ = _fit_tree(model)
+    np.testing.assert_array_equal(
+        np.asarray(evolution.clone_first_appearance), [0.0, 0.0]
+    )
+
+
+def test_variant_dates_are_computed_once_at_creation_not_per_fit(monkeypatch):
+    """The per-variant dating runs once, when the model is created; fits (one per
+    tree in an MCMC) only group the dates by node."""
+    import inscite_py.model as model_module
+
+    calls = []
+    original = model_module.variant_first_appearance
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model_module, "variant_first_appearance", counting)
+    model = _dated_model(min_vaf=0.01)
+    assert len(calls) == 1
+
+    _fit_tree(model)
+    _fit_tree(model)
+    assert len(calls) == 1
+
+
+def test_creation_with_single_cell_data_needs_capp_seq_time_zero():
+    with pytest.raises(ValueError, match="0"):
+        CappseqModel(
+            capp_data=_capp_data(pseudotimes=(1.0, 2.0, 3.0)),
+            structure=_structure(n_clones=2),
+            single_cell_data=_sc_naming(),
+        )
+
+
+def test_fit_with_a_tree_needs_single_cell_data():
+    model = CappseqModel(capp_data=_stray_read_capp(), structure=_structure(2))
+    with pytest.raises(ValueError, match="single_cell_data"):
+        _fit_tree(model)
+
+
+def test_fit_rejects_both_a_tree_and_clone_first_appearance():
+    with pytest.raises(ValueError, match="clone_first_appearance"):
+        _fit_tree(_dated_model(), clone_first_appearance=jnp.array([0.0, 0.0]))
+
+
+def test_fit_independent_rejects_a_tree():
+    with pytest.raises(ValueError, match="tree"):
+        _dated_model().fit(mode="independent", tree=TREE, n_restarts=1, random_seed=0)
+
+
+def test_fit_with_a_tree_variant_unsupported_by_data_raises():
+    """VARIANTS[1] is included in this tree but never detected by CAPP-seq and not
+    in the single-cell data."""
+    tree = Tree(parent=[-1, 0], mutation_node=[1, 1], variant_names=VARIANTS)
+    with pytest.raises(ValueError, match=VARIANTS[1]):
+        _fit_tree(_dated_model(), tree=tree)
 
 
 # ---------------------------------------------------------------------------

@@ -152,14 +152,30 @@ running the `docs` task above.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
-- **`fit(mode="dependent")` needs `clone_first_appearance` as input**; computing it
-  inside the fit raises `NotImplementedError`. For a tree,
-  `tree_structure.variant_first_appearance` dates each variant once: 0 (the
-  single-cell sample) if the single-cell data covers it, otherwise its first CAPP-seq
-  detection (`min_vaf`/`min_reads` filter stray reads, both 0 by default). Then
-  `clone_first_appearance` dates each clone by the variants it introduces, cheaply
-  enough for every tree of an MCMC. A child may come out earlier than its parent;
+- **`CappseqModel.fit(mode="dependent")` dates the clones only for a tree.** Create
+  the model with `single_cell_data` (and optionally `min_vaf`/`min_reads`, the
+  CAPP-seq detection thresholds, both 0 by default). It then dates every variant
+  once, at construction (`tree_structure.variant_first_appearance`): 0 (the
+  single-cell sample) if the single-cell data covers it, otherwise its first
+  CAPP-seq detection. `fit(mode="dependent", tree=...)` dates each clone by the
+  variants it introduces (`tree_structure.clone_first_appearance`, ~10 µs), cheap
+  enough for a fit per tree in an MCMC. Dates can also be passed directly
+  (`clone_first_appearance=...`). A child may come out earlier than its parent;
   the tree search doesn't account for that yet.
+
+  Possible follow-ups, not built:
+  - dating the clones of a fixed `ClonalStructure` without a tree (e.g. from
+    B-SCITE in the workflow; `fit` raises `NotImplementedError`): rebuild the tree
+    from the structure's nested genotypes (each clone's parent is the clone with the
+    largest proper subset of its variants), or load B-SCITE's `clonal_tree.*.tsv`,
+    or let `Inscite` take a tree. Until then `workflow/scripts/run_inscite.py`'s
+    dependent fit raises `NotImplementedError`;
+  - dating a tree without single-cell data (now an error). The tree search lives on
+    `SingleCellModel.search_tree`, so it always has single-cell data; once it is
+    refactored to run without them (e.g. on CAPP-seq alone), a tree should be dated
+    from CAPP-seq alone instead of being rejected;
+  - using the growth model inside the tree search, so the dependent fit (and its
+    dates) enters every proposed tree's score.
 - **Clones founded by losing a variant** (deletion or loss of heterozygosity) can't
   be dated by detecting new reads: a loss only lowers a variant's VAF. Possible
   follow-up: date them by the first significant drop of the variant's VAF relative
