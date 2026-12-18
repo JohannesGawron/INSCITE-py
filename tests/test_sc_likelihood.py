@@ -49,7 +49,7 @@ from inscite_py.sc_likelihood import (
     site_log_lik,
 )
 from inscite_py.tree import Tree
-from inscite_py.tree_moves import MoveSet
+from inscite_py.tree_moves import MergeNodes, MoveSet, SplitNode
 from inscite_py.types import SingleCellData
 
 PARAMS = {
@@ -712,11 +712,12 @@ def test_update_does_not_build_the_proposed_trees_whole_tree_caches():
 # ---------------------------------------------------------------------------
 
 
-def _chain_of_states(likelihood, tree, n, seed, accept_every=1):
+def _chain_of_states(likelihood, tree, n, seed, accept_every=1, moves=None):
     """Walk a chain, checking every proposal's and every accepted state's
     log-likelihood against a full evaluation. Accept every `accept_every`-th
     proposal; return the final state and tree."""
-    moves, rng = MoveSet.default(), np.random.default_rng(seed)
+    moves = MoveSet.default() if moves is None else moves
+    rng = np.random.default_rng(seed)
     state = likelihood.initial_state(tree)
     for i in range(n):
         proposal = moves.propose(tree, rng)
@@ -745,6 +746,20 @@ def test_initial_state_has_the_full_log_likelihood():
 @pytest.mark.parametrize("accept_every", [1, 3])
 def test_proposed_and_accepted_states_match_full_evaluations(tree, accept_every):
     _chain_of_states(_likelihood(), tree, n=300, seed=5, accept_every=accept_every)
+
+
+@pytest.mark.parametrize("tree", _update_trees())
+def test_states_stay_exact_when_the_node_count_changes(tree):
+    """With split and merge in the move set, the number of nodes goes up and
+    down along the chain; every proposed and accepted state still equals a full
+    evaluation."""
+    default = MoveSet.default()
+    moves = MoveSet(
+        moves=[*default.moves, SplitNode(), MergeNodes()],
+        weights=[*default.weights, 1.0, 1.0],
+    )
+
+    _chain_of_states(_likelihood(), tree, n=300, seed=9, moves=moves)
 
 
 def test_a_rejected_proposal_leaves_the_state_unchanged():

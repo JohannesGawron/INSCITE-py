@@ -16,6 +16,7 @@ Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) p
 any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
 """
 
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from inscite_py.tree_search import (
     SingleCellTreeScore,
     TreePrior,
     TreeSearchResult,
+    TreeSizePrior,
     UniformTreePrior,
 )
 from inscite_py.types import (
@@ -50,6 +52,8 @@ from inscite_py.types import (
     ClonalStructure,
     SingleCellData,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -140,6 +144,7 @@ class SingleCellModel:
         temperature: float = 1.0,
         capp_data: CappseqData | None = None,
         cappseq_weight: float | None = None,
+        max_subclones: int | None = None,
     ) -> TreeSearchResult:
         """Run ``MutationTreeMCMC`` on this model's single-cell score, or, with
         ``capp_data``, on the joint single-cell + CAPP-seq score.
@@ -153,6 +158,18 @@ class SingleCellModel:
         Fit the growth dynamics afterwards on the chosen tree, e.g. with
         ``CappseqModel(...).fit(mode="dependent")``.
 
+        By default the number of nodes stays that of ``initial_tree``. With
+        ``max_subclones`` it varies: the split and merge moves are added
+        (``MoveSet.default(split_merge=True)``) and the prior is
+        ``TreeSizePrior(max_subclones)``, uniform over 1..max_subclones subclones.
+        Read the number of subclones from the samples (the share of samples per
+        size), not from ``best_tree``: single trees of larger sizes carry less
+        prior mass each, so the best single tree is biased towards smaller trees.
+        For other move weights or another prior on the size, pass ``moves`` and a
+        ``TreeSizePrior`` yourself instead. Moves that change the number of nodes
+        with the uniform tree prior give a warning: larger trees would be
+        favoured simply because there are more of them.
+
         Args:
             initial_tree: the chain's start.
             n_iterations: number of proposals.
@@ -164,11 +181,33 @@ class SingleCellModel:
             capp_data: optional CAPP-seq data to score trees on as well.
             cappseq_weight: weight of the CAPP-seq term (default 1); only with
                 ``capp_data``.
+            max_subclones: let the number of nodes vary, up to this many
+                subclones (see above); not together with ``moves`` or ``prior``.
 
         Raises:
             ValueError: if ``cappseq_weight`` is given without ``capp_data``, or is
-                negative or not finite.
+                negative or not finite; if ``max_subclones`` is given together with
+                ``moves`` or ``prior``, or is below 1; if the prior rules out
+                ``initial_tree`` (e.g. more subclones than ``max_subclones``).
         """
+        if max_subclones is not None:
+            if moves is not None or prior is not None:
+                raise ValueError(
+                    "max_subclones sets the moves and the prior; pass either "
+                    "max_subclones, or moves and prior yourself."
+                )
+            prior = TreeSizePrior(max_subclones)
+            moves = MoveSet.default(split_merge=True)
+        moves = MoveSet.default() if moves is None else moves
+        prior = UniformTreePrior() if prior is None else prior
+        if isinstance(prior, UniformTreePrior) and any(
+            move.name in _SIZE_CHANGING_MOVES for move in moves.moves
+        ):
+            logger.warning(
+                "The moves change the number of nodes, but the prior is uniform over "
+                "trees: larger trees will be favoured simply because there are more "
+                "of them. Use a TreeSizePrior (or max_subclones)."
+            )
         score: SingleCellTreeScore | CombinedScore = SingleCellTreeScore(
             self.likelihood
         )
@@ -198,13 +237,17 @@ class SingleCellModel:
                 )
         mcmc = MutationTreeMCMC(
             score=score,
-            moves=MoveSet.default() if moves is None else moves,
+            moves=moves,
             n_iterations=n_iterations,
-            prior=UniformTreePrior() if prior is None else prior,
+            prior=prior,
             thin=thin,
             temperature=temperature,
         )
         return mcmc.run(initial_tree, rng=rng)
+
+
+# Moves that change the number of nodes (by name, so custom moves can opt in).
+_SIZE_CHANGING_MOVES = frozenset({"split_node", "merge_nodes"})
 
 
 def _optimize_parameters(

@@ -3,6 +3,8 @@
 A move decides *how* to change a tree at random and with what probability. *What*
 a tree may become is defined by the deterministic edit primitives on ``Tree``
 (``reattach``, ``swap_mutation_sets``, ``move_mutation``, ...), which moves call.
+The dimension-changing pair ``SplitNode``/``MergeNodes`` edits the arrays
+directly instead (see their section).
 
 Every move inherits from the ``TreeMove`` abstract base class. A move is defined
 together with its own proposal probabilities (``log_q`` terms); the probability of
@@ -19,10 +21,12 @@ import numpy as np
 from inscite_py.tree import Tree
 
 __all__ = [
+    "MergeNodes",
     "MoveMutation",
     "MoveSet",
     "Proposal",
     "PruneReattach",
+    "SplitNode",
     "SwapNodeLabels",
     "SwapSubtrees",
     "TreeMove",
@@ -395,6 +399,193 @@ def _movable_on(node: int, count: int) -> int:
     return count if node == 0 or count >= 2 else 0
 
 
+# ---------------------------------------------------------------------------
+# Dimension-changing moves: split and merge
+#
+# After SCATI's ``split_merge_node`` (cbg-ethz/SCATI, ``src/Tree_moves.cpp``),
+# with mutation *sets* instead of ordered event lists, so a split chooses a
+# subset instead of a cut point. Unlike SCATI, the root takes part: it can be
+# split (and may be left empty) and merged into. INSCITE allows mutations on
+# the root, and simulation-based calibration showed that without these moves a
+# chain that has put the root's mutations on an extra subclone below it can
+# hardly get back.
+#
+# A merge gives the last node the merged node's index, and a split appends its
+# new node, so a merge followed by a split restores the tree only up to
+# renumbering of the non-root nodes. Both moves therefore count their choices on
+# trees up to renumbering: every choice leads to a different biological tree,
+# and exactly one choice of the reverse move leads back. The target (score and
+# prior) doesn't depend on the numbering, so the chain samples biological trees
+# and the tree prior needs no correction for the (n - 1)! numberings.
+#
+# ``changed_nodes`` is every node of the proposed tree: the node count changes,
+# so no column of the current tree's likelihood can be reused by index.
+# ---------------------------------------------------------------------------
+
+# Above this many options, draws fall back to per-element bits (see below).
+_MAX_MASK_BITS = 62
+
+
+def _mutation_counts(tree: Tree) -> np.ndarray:
+    """Number of included mutations on each node."""
+    mutation_node = tree.mutation_node
+    return np.bincount(mutation_node[mutation_node >= 0], minlength=tree.n_nodes)
+
+
+def _is_splittable(node: int, n_mutations: int) -> bool:
+    """A node can be split if the new node gets a mutation and a non-root node
+    keeps one: the root needs 1 mutation, any other node 2."""
+    return n_mutations >= (1 if node == 0 else 2)
+
+
+def _splittable_nodes(counts: np.ndarray) -> np.ndarray:
+    """The splittable nodes, given each node's mutation count."""
+    splittable = counts >= 2
+    splittable[0] = counts[0] >= 1
+    return np.flatnonzero(splittable)
+
+
+def _n_subsets(node: int, n_mutations: int) -> int:
+    """Number of mutation subsets a split of ``node`` can give the new node:
+    non-empty, and proper unless ``node`` is the root (which may be left
+    empty)."""
+    return 2**n_mutations - (1 if node == 0 else 2)
+
+
+def _log_split_choices(node: int, n_mutations: int, n_children: int) -> float:
+    """log of the number of ways to split ``node`` with these counts: a
+    mutation subset (``_n_subsets``), and a subset of its children."""
+    return math.log(_n_subsets(node, n_mutations)) + n_children * math.log(2.0)
+
+
+def _random_bits(n: int, rng: np.random.Generator) -> np.ndarray:
+    """``n`` independent fair bits, as a bool array.
+
+    One discrete draw over all ``2**n`` patterns when that fits in an integer
+    (so the exact enumeration tests can run the move along every choice), else
+    one draw per bit. Both give the same distribution.
+    """
+    if n <= _MAX_MASK_BITS:
+        mask = int(rng.integers(2**n))
+        return np.array([(mask >> b) & 1 for b in range(n)], dtype=bool)
+    return rng.integers(0, 2, size=n).astype(bool)
+
+
+def _random_subset(n: int, rng: np.random.Generator, *, proper: bool) -> np.ndarray:
+    """A uniform non-empty subset of ``n`` items (also not all of them if
+    ``proper``), as a bool array.
+
+    One discrete draw over the ``2**n - 2`` (proper) or ``2**n - 1`` subsets
+    when that fits in an integer, else uniform bits redrawn until the subset is
+    allowed (a redraw has probability at most ``2**(1 - n)``, negligible there).
+    """
+    if n <= _MAX_MASK_BITS:
+        mask = int(rng.integers(2**n - (2 if proper else 1))) + 1
+        return np.array([(mask >> b) & 1 for b in range(n)], dtype=bool)
+    while True:
+        bits = rng.integers(0, 2, size=n).astype(bool)
+        size = int(bits.sum())
+        if size > 0 and not (proper and size == n):
+            return bits
+
+
+class SplitNode(TreeMove):
+    """Split a node in two: the new node becomes its child.
+
+    Choices: a splittable node v, uniformly (the root if it carries a mutation,
+    any other node if it carries at least 2); a subset of v's mutations for the
+    new node, uniformly among the ``_n_subsets``: non-empty, and leaving v at
+    least one unless v is the root (which may be left empty); and each child of
+    v moves to the new node with probability 1/2. The new node is appended
+    (index ``n``). Reverse: ``MergeNodes`` choosing the new node, one of the
+    proposed tree's ``n`` non-root nodes.
+    """
+
+    name = "split_node"
+    reverse_name = "merge_nodes"
+
+    def is_applicable(self, tree: Tree) -> bool:
+        """The root carries a mutation, or another node carries at least 2."""
+        return len(_splittable_nodes(_mutation_counts(tree))) > 0
+
+    def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
+        """Split a random splittable node."""
+        n = tree.n_nodes
+        splittable = _splittable_nodes(_mutation_counts(tree))
+        v = int(splittable[int(rng.integers(len(splittable)))])
+        mutations = np.flatnonzero(tree.mutation_node == v)
+        to_new = mutations[_random_subset(len(mutations), rng, proper=v != 0)]
+        children = np.flatnonzero(tree.parent == v)
+        moved = children[_random_bits(len(children), rng)]
+
+        parent = np.append(tree.parent, v)
+        parent[moved] = n
+        mutation_node = tree.mutation_node.copy()
+        mutation_node[to_new] = n
+        new_tree = Tree._trusted(parent, mutation_node, tree.variant_names)
+
+        return Proposal(
+            tree=new_tree,
+            log_q_forward=-math.log(len(splittable))
+            - _log_split_choices(v, len(mutations), len(children)),
+            log_q_reverse=-math.log(n),  # every non-root node can be merged
+            changed_nodes=np.arange(n + 1),
+        )
+
+
+class MergeNodes(TreeMove):
+    """Merge a non-root node into its parent, which may be the root.
+
+    Choices: a non-root node u, uniformly. u's mutations and children go to its
+    parent p, u is removed, and the last node takes u's index. Reverse:
+    ``SplitNode`` choosing p, the subset of u's mutations and exactly u's
+    children.
+    """
+
+    name = "merge_nodes"
+    reverse_name = "split_node"
+
+    def is_applicable(self, tree: Tree) -> bool:
+        """The tree has a non-root node."""
+        return tree.n_nodes >= 2
+
+    def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
+        """Merge a random non-root node into its parent."""
+        last = tree.n_nodes - 1
+        u = int(rng.integers(last)) + 1
+        p = int(tree.parent[u])
+        counts = _mutation_counts(tree)
+        n_children_p = int((tree.parent == p).sum())
+        n_children_u = int((tree.parent == u).sum())
+
+        parent = tree.parent.copy()
+        mutation_node = tree.mutation_node.copy()
+        parent[parent == u] = p
+        mutation_node[mutation_node == u] = p
+        if u != last:  # the last node takes u's index
+            parent[u] = parent[last]
+            parent[parent == last] = u
+            mutation_node[mutation_node == last] = u
+        new_tree = Tree._trusted(parent[:last], mutation_node, tree.variant_names)
+
+        # Reverse split of p, with its mutations and children after the merge.
+        # Only u and p change splittability: u is gone, p has u's mutations too.
+        cu, cp = int(counts[u]), int(counts[p])
+        splittable_new = (
+            len(_splittable_nodes(counts))
+            - _is_splittable(u, cu)
+            - _is_splittable(p, cp)
+            + _is_splittable(p, cp + cu)
+        )
+        return Proposal(
+            tree=new_tree,
+            log_q_forward=-math.log(last),
+            log_q_reverse=-math.log(splittable_new)
+            - _log_split_choices(p, cp + cu, n_children_p - 1 + n_children_u),
+            changed_nodes=np.arange(last),
+        )
+
+
 @dataclass(frozen=True)
 class MoveSet:
     """Weighted moves: the single entry point for proposals and their complete
@@ -473,14 +664,20 @@ class MoveSet:
         return self._log_selection_prob(index, self._applicable_weights(tree))
 
     @classmethod
-    def default(cls, *, debug: bool = False) -> "MoveSet":
+    def default(cls, *, debug: bool = False, split_merge: bool = False) -> "MoveSet":
         """The fixed-dimension moves with equal weights: ``PruneReattach``,
-        ``SwapNodeLabels``, ``SwapSubtrees`` and ``MoveMutation``."""
-        return cls(
-            moves=(PruneReattach(), SwapNodeLabels(), SwapSubtrees(), MoveMutation()),
-            weights=(1.0, 1.0, 1.0, 1.0),
-            debug=debug,
+        ``SwapNodeLabels``, ``SwapSubtrees`` and ``MoveMutation``. With
+        ``split_merge``, also ``SplitNode`` and ``MergeNodes`` (same weight), so
+        the number of nodes varies; pair them with a ``TreeSizePrior``."""
+        moves: tuple[TreeMove, ...] = (
+            PruneReattach(),
+            SwapNodeLabels(),
+            SwapSubtrees(),
+            MoveMutation(),
         )
+        if split_merge:
+            moves = (*moves, SplitNode(), MergeNodes())
+        return cls(moves=moves, weights=(1.0,) * len(moves), debug=debug)
 
     def propose(self, tree: Tree, rng: np.random.Generator) -> Proposal:
         """Pick an applicable move, let it propose, and complete the proposal.

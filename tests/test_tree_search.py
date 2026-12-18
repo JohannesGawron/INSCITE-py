@@ -1,6 +1,13 @@
 """Tests for `inscite_py.tree_search`: tree priors, tree scores and the MCMC.
 
 - `TreePrior` (`UniformTreePrior`: 0) and `TreeScore` are abstract base classes.
+- `TreeSizePrior(max_subclones, size_weights=None)`: an explicit prior on the
+  number of subclones k = n_nodes - 1, P(k) proportional to `size_weights[k - 1]`
+  on 1..max_subclones (uniform by default), spread evenly over the trees of
+  that size: `log P(k) - log_tree_count(n_nodes, n_mutations)`.
+  `log_tree_count` is the log of the number of trees up to renumbering of the
+  non-root nodes, n ** (n - 2) * S(M + 1, n) (root may carry mutations,
+  non-root nodes non-empty), with M the tree's included mutations.
   A score can keep state for incremental updates: `initial(tree)` returns
   `(score, state)`, `updated(state, proposal)` returns the proposed tree's
   `(score, state)`; by default both just call the score on the tree.
@@ -35,7 +42,7 @@ from scipy.stats import binom
 from inscite_py.model import CappseqModel
 from inscite_py.sc_likelihood import ReadCountLikelihood
 from inscite_py.tree import Tree
-from inscite_py.tree_moves import MoveSet, Proposal
+from inscite_py.tree_moves import MergeNodes, MoveSet, Proposal, SplitNode
 from inscite_py.tree_search import (
     CappseqTreeScore,
     CombinedScore,
@@ -44,7 +51,9 @@ from inscite_py.tree_search import (
     TreePrior,
     TreeScore,
     TreeSearchResult,
+    TreeSizePrior,
     UniformTreePrior,
+    log_tree_count,
     profile_clone_fractions,
 )
 from inscite_py.tree_structure import TreeToStructure
@@ -510,6 +519,33 @@ def test_cappseq_score_updates_along_a_chain_agree_with_cold_evaluations():
         tree = proposal.tree
 
 
+def _with_split_merge() -> MoveSet:
+    default = MoveSet.default()
+    return MoveSet(
+        moves=[*default.moves, SplitNode(), MergeNodes()],
+        weights=[*default.weights, 1.0, 1.0],
+    )
+
+
+def test_cappseq_score_updates_agree_with_cold_evaluations_when_the_node_count_changes():
+    """As above, with split and merge in the move set: a warm start from a tree
+    with another number of nodes must not leak into the proposed tree's score."""
+    score, cold = _cappseq_score(), _cappseq_score(cache_size=0)
+    tree = _true_tree()
+    _, state = score.initial(tree)
+
+    moves, rng = _with_split_merge(), np.random.default_rng(5)
+    sizes = {tree.n_nodes}
+    for _ in range(100):
+        proposal = moves.propose(tree, rng)
+        value, pending = score.updated(state, proposal)
+        assert value == pytest.approx(cold(proposal.tree), abs=1e-6)
+        state = score.accept(state, pending)
+        tree = proposal.tree
+        sizes.add(tree.n_nodes)
+    assert len(sizes) > 1
+
+
 def test_cappseq_score_returns_the_cached_value_for_a_revisited_tree():
     """Revisiting a tree gives exactly the same value, whatever the warm start,
     so a tree's score doesn't depend on the path the chain took to it."""
@@ -660,6 +696,235 @@ def test_detailed_balance_for_a_non_flat_target(n_nodes, temperature):
 
 
 # ---------------------------------------------------------------------------
+# TreeSizePrior
+# ---------------------------------------------------------------------------
+
+
+def _n_biological_trees(n_nodes: int, n_mutations: int) -> int:
+    """Brute force: valid `Tree` arrays with these sizes, divided by the
+    (n_nodes - 1)! numberings of the non-root nodes."""
+    names = tuple(f"chr2:{i + 1}:C/T" for i in range(n_mutations))
+    count = 0
+    for parents in itertools.product(range(n_nodes), repeat=n_nodes - 1):
+        for mutation_node in itertools.product(range(n_nodes), repeat=n_mutations):
+            try:
+                Tree(
+                    parent=[-1, *parents],
+                    mutation_node=mutation_node,
+                    variant_names=names,
+                )
+            except ValueError:
+                continue
+            count += 1
+    assert count % math.factorial(n_nodes - 1) == 0
+    return count // math.factorial(n_nodes - 1)
+
+
+def _stirling2(n: int, k: int) -> int:
+    """Stirling number of the second kind, exactly (inclusion-exclusion)."""
+    return sum(
+        (-1) ** (k - j) * math.comb(k, j) * j**n for j in range(k + 1)
+    ) // math.factorial(k)
+
+
+@pytest.mark.parametrize(
+    ("n_nodes", "n_mutations"),
+    [(1, 1), (1, 3), (2, 1), (2, 3), (3, 2), (3, 3), (4, 3), (3, 4), (4, 4)],
+)
+def test_log_tree_count_matches_brute_force_enumeration(n_nodes, n_mutations):
+    assert log_tree_count(n_nodes, n_mutations) == pytest.approx(
+        math.log(_n_biological_trees(n_nodes, n_mutations))
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_nodes", "n_mutations"), [(2, 250), (10, 250), (60, 250), (251, 250), (40, 100)]
+)
+def test_log_tree_count_matches_the_closed_form_at_realistic_sizes(
+    n_nodes, n_mutations
+):
+    exact = n_nodes ** (n_nodes - 2) * _stirling2(n_mutations + 1, n_nodes)
+
+    assert log_tree_count(n_nodes, n_mutations) == pytest.approx(
+        math.log(exact), rel=1e-12
+    )
+
+
+def test_log_tree_count_is_minus_infinity_without_room_for_non_empty_nodes():
+    """More non-root nodes than mutations: no valid tree."""
+    assert log_tree_count(5, 3) == -math.inf
+
+
+def _tree_with(n_nodes: int) -> Tree:
+    """A chain over the 3 test mutations with `n_nodes` nodes (1-4); the
+    mutations not needed for the non-root nodes sit on the root."""
+    return Tree(
+        parent=[-1, *range(n_nodes - 1)],
+        mutation_node=[
+            min(i + 1, n_nodes - 1) if i < n_nodes - 1 else 0 for i in range(3)
+        ],
+        variant_names=NAMES,
+    )
+
+
+@pytest.mark.parametrize("n_nodes", [2, 3, 4])
+def test_uniform_size_prior_is_minus_the_log_tree_count_up_to_a_constant(n_nodes):
+    prior = TreeSizePrior(max_subclones=3)
+
+    assert prior.log_prior(_tree_with(n_nodes)) == pytest.approx(
+        -math.log(3) - log_tree_count(n_nodes, 3)
+    )
+
+
+def test_size_weights_set_the_prior_on_the_number_of_subclones():
+    prior = TreeSizePrior(max_subclones=3, size_weights=[1.0, 3.0, 0.5])
+
+    for n_nodes, weight in [(2, 1.0), (3, 3.0), (4, 0.5)]:
+        assert prior.log_prior(_tree_with(n_nodes)) == pytest.approx(
+            math.log(weight / 4.5) - log_tree_count(n_nodes, 3)
+        )
+
+
+def test_trees_above_the_maximal_size_or_without_subclones_are_impossible():
+    prior = TreeSizePrior(max_subclones=2)
+
+    assert prior.log_prior(_tree_with(4)) == -math.inf
+    assert prior.log_prior(_tree_with(1)) == -math.inf
+    assert math.isfinite(prior.log_prior(_tree_with(3)))
+
+
+def test_a_zero_weight_makes_that_size_impossible():
+    prior = TreeSizePrior(max_subclones=3, size_weights=[1.0, 0.0, 1.0])
+
+    assert prior.log_prior(_tree_with(3)) == -math.inf
+
+
+def test_excluded_mutations_are_not_counted():
+    """The count uses the tree's included mutations only."""
+    tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 2, -1], variant_names=NAMES)
+
+    assert TreeSizePrior(max_subclones=3).log_prior(tree) == pytest.approx(
+        -math.log(3) - log_tree_count(3, 2)
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"max_subclones": 0}, "max_subclones"),
+        ({"max_subclones": 2, "size_weights": [1.0]}, "size_weights"),
+        ({"max_subclones": 2, "size_weights": [1.0, -1.0]}, "size_weights"),
+        ({"max_subclones": 2, "size_weights": [0.0, 0.0]}, "size_weights"),
+        ({"max_subclones": 2, "size_weights": [1.0, math.nan]}, "size_weights"),
+        ({"max_subclones": 2, "size_weights": [1.0, math.inf]}, "size_weights"),
+    ],
+)
+def test_tree_size_prior_rejects_invalid_settings(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        TreeSizePrior(**kwargs)
+
+
+class _FlatScore(TreeScore):
+    """No data: every tree scores 0."""
+
+    def __call__(self, tree: Tree) -> float:
+        return 0.0
+
+
+def _with_split_merge_moves() -> MoveSet:
+    default = MoveSet.default()
+    return MoveSet(
+        moves=[*default.moves, SplitNode(), MergeNodes()],
+        weights=[*default.weights, 1.0, 1.0],
+    )
+
+
+def _stationary_size_distribution(prior: TreePrior) -> dict[int, float]:
+    """Exact: the sampler's transition matrix over all trees with 1-4 nodes and
+    3 mutations (flat score, `prior`, split and merge included), its stationary
+    distribution, summed by number of subclones."""
+    mcmc = MutationTreeMCMC(
+        score=_FlatScore(), moves=_with_split_merge_moves(), n_iterations=1, prior=prior
+    )
+    moves = mcmc.moves
+    states = [tree for n in (1, 2, 3, 4) for tree in _all_trees(n)]
+    index = {tree.as_key(): i for i, tree in enumerate(states)}
+    log_prior = [prior.log_prior(tree) for tree in states]
+
+    matrix = np.zeros((len(states), len(states)))
+    for i, tree in enumerate(states):
+        if log_prior[i] == -math.inf:
+            continue  # never visited; its row doesn't matter
+        for move in moves.moves:
+            if not move.is_applicable(tree):
+                continue
+            pick = math.exp(moves.log_selection_prob(move.name, tree))
+            for key, (probability, proposal) in _enumerate(move, tree).items():
+                completed = moves.complete(tree, move.name, proposal)
+                log_alpha = mcmc.log_acceptance_ratio(
+                    score_old=0.0,
+                    score_new=0.0,
+                    log_prior_old=log_prior[i],
+                    log_prior_new=log_prior[index[key]],
+                    log_hastings=completed.log_hastings,
+                )
+                matrix[i, index[key]] += (
+                    pick * probability * min(1.0, math.exp(log_alpha))
+                )
+    matrix[np.diag_indices_from(matrix)] = 1.0 - matrix.sum(axis=1)
+
+    start = np.array([0.0 if lp == -math.inf else 1.0 for lp in log_prior])
+    pi = start / start.sum()
+    for _ in range(20_000):  # power iteration from the allowed trees
+        pi = pi @ matrix
+    sizes: dict[int, float] = {}
+    for tree, mass in zip(states, pi, strict=True):
+        sizes[tree.n_nodes - 1] = sizes.get(tree.n_nodes - 1, 0.0) + mass
+    return sizes
+
+
+@pytest.mark.parametrize(
+    ("prior", "expected"),
+    [
+        (TreeSizePrior(max_subclones=3), {1: 1 / 3, 2: 1 / 3, 3: 1 / 3}),
+        (
+            TreeSizePrior(max_subclones=3, size_weights=[1.0, 3.0, 0.5]),
+            {1: 1 / 4.5, 2: 3 / 4.5, 3: 0.5 / 4.5},
+        ),
+        (TreeSizePrior(max_subclones=2), {0: 0.0, 1: 0.5, 2: 0.5, 3: 0.0}),
+    ],
+    ids=["uniform", "weighted", "capped"],
+)
+def test_without_data_the_sampler_visits_each_size_with_its_prior_probability(
+    prior, expected
+):
+    """The counting correction removes the excess of larger trees exactly: with
+    a flat score, split and merge, the chain's stationary distribution over the
+    number of subclones is P(k)."""
+    sizes = _stationary_size_distribution(prior)
+
+    for k, probability in expected.items():
+        assert sizes[k] == pytest.approx(probability, abs=1e-9)
+
+
+def test_without_the_counting_correction_larger_trees_dominate():
+    """For contrast, a flat prior over trees: sizes are visited in proportion to
+    their number of trees (1, 7, 18 and 16 for 0, 1, 2 and 3 subclones)."""
+    sizes = _stationary_size_distribution(UniformTreePrior())
+
+    for k, count in [(0, 1), (1, 7), (2, 18), (3, 16)]:
+        assert sizes[k] == pytest.approx(count / 42, abs=1e-9)
+
+
+def test_run_rejects_a_start_tree_the_prior_rules_out():
+    """A start tree with log prior -inf would never be left correctly."""
+    mcmc = _mcmc(prior=TreeSizePrior(max_subclones=1))
+
+    with pytest.raises(ValueError, match="initial"):
+        mcmc.run(_true_tree(), rng=np.random.default_rng(0))
+
+
+# ---------------------------------------------------------------------------
 # MutationTreeMCMC.run
 # ---------------------------------------------------------------------------
 
@@ -704,6 +969,26 @@ def test_run_keeps_its_incremental_state_consistent():
         assert value == pytest.approx(score(tree) + prior.log_prior(tree))
     assert result.trace[-1] == pytest.approx(result.final_log_posterior)
     assert result.best_log_posterior >= result.trace.max() - 1e-9
+
+
+def test_run_with_split_and_merge_keeps_its_incremental_state_consistent():
+    """As above, with a move set that changes the number of nodes."""
+    mcmc = MutationTreeMCMC(
+        score=_single_cell_score(),
+        moves=_with_split_merge(),
+        n_iterations=400,
+        prior=_ToyPrior(),
+    )
+    start = Tree.random(NAMES, rng=np.random.default_rng(99), n_nodes=3)
+    result = mcmc.run(start, rng=np.random.default_rng(1))
+    score, prior = _single_cell_score(), _ToyPrior()
+
+    assert result.proposed["split_node"] > 0 and result.proposed["merge_nodes"] > 0
+    for tree, value in [
+        (result.final_tree, result.final_log_posterior),
+        (result.best_tree, result.best_log_posterior),
+    ]:
+        assert value == pytest.approx(score(tree) + prior.log_prior(tree))
 
 
 def test_samples_rebuild_to_valid_trees_in_trace_order():

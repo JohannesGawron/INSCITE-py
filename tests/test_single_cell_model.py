@@ -7,9 +7,17 @@ likelihood, assigns cells to tree nodes (`assign_cells_by_max_posterior`,
 directly on a `Tree`), and runs the tree search (`search_tree`). With CAPP-seq
 data, `search_tree` scores every proposed tree on both data sets: single-cell
 log-likelihood + `cappseq_weight` x `CappseqTreeScore`.
+
+With `max_subclones`, `search_tree` lets the number of nodes vary: it adds the
+split and merge moves (`MoveSet.default(split_merge=True)`) and uses
+`TreeSizePrior(max_subclones)` (uniform over 1..max_subclones subclones, with
+the counting correction). It can't be combined with custom `moves` or `prior`
+(pass both yourself instead). Moves that change the number of nodes with the
+uniform tree prior get a warning: larger trees would be favoured.
 """
 
 import itertools
+import logging
 
 import numpy as np
 import pandas as pd
@@ -25,6 +33,7 @@ from inscite_py.tree_search import (
     MutationTreeMCMC,
     SingleCellTreeScore,
     TreeSearchResult,
+    TreeSizePrior,
 )
 from inscite_py.types import CappseqData, SingleCellData
 
@@ -331,3 +340,155 @@ def test_search_tree_rejects_an_invalid_cappseq_weight(weight):
             capp_data=_capp_data(),
             cappseq_weight=weight,
         )
+
+
+# ---------------------------------------------------------------------------
+# Search over the number of nodes: max_subclones
+# ---------------------------------------------------------------------------
+
+
+def _three_node_start() -> Tree:
+    """root -> 1 [m0, m1] -> 2 [m2]: splittable and mergeable."""
+    return Tree(parent=[-1, 0, 1], mutation_node=[1, 1, 2], variant_names=NAMES)
+
+
+def test_search_tree_with_max_subclones_runs_the_mcmc_with_split_merge_and_size_prior():
+    """Same seed, same settings: identical to running `MutationTreeMCMC` with
+    the split and merge moves and `TreeSizePrior(max_subclones)`."""
+    model, start = _model(), _three_node_start()
+
+    result = model.search_tree(
+        start, n_iterations=200, thin=2, rng=np.random.default_rng(4), max_subclones=3
+    )
+    direct = MutationTreeMCMC(
+        score=SingleCellTreeScore(model.likelihood),
+        moves=MoveSet.default(split_merge=True),
+        prior=TreeSizePrior(max_subclones=3),
+        n_iterations=200,
+        thin=2,
+    ).run(start, rng=np.random.default_rng(4))
+
+    np.testing.assert_array_equal(result.trace, direct.trace)
+    assert result.best_tree.as_key() == direct.best_tree.as_key()
+    assert result.proposed["split_node"] > 0
+    assert result.proposed["merge_nodes"] > 0
+
+
+def test_search_tree_with_max_subclones_and_cappseq_data_uses_the_joint_score():
+    model, capp, start = _model(), _capp_data(), _three_node_start()
+
+    result = model.search_tree(
+        start,
+        n_iterations=100,
+        rng=np.random.default_rng(5),
+        capp_data=capp,
+        max_subclones=3,
+    )
+    direct = MutationTreeMCMC(
+        score=CombinedScore(
+            terms=[
+                SingleCellTreeScore(model.likelihood),
+                CappseqTreeScore(capp, NAMES),
+            ],
+            weights=[1.0, 1.0],
+        ),
+        moves=MoveSet.default(split_merge=True),
+        prior=TreeSizePrior(max_subclones=3),
+        n_iterations=100,
+    ).run(start, rng=np.random.default_rng(5))
+
+    np.testing.assert_allclose(result.trace, direct.trace)
+    assert result.best_tree.as_key() == direct.best_tree.as_key()
+
+
+def test_search_tree_varies_the_number_of_nodes_up_to_max_subclones():
+    """Cells without reads leave the size to the prior: the chain visits both
+    allowed sizes and never exceeds max_subclones + 1 nodes (2 subclones here,
+    although 3 mutations would allow 3)."""
+    result = _uninformative_model().search_tree(
+        _three_node_start(),
+        n_iterations=400,
+        rng=np.random.default_rng(6),
+        max_subclones=2,
+    )
+
+    sizes = {tree.n_nodes for tree in result.sample_trees()}
+    assert sizes == {2, 3}
+
+
+def test_search_tree_best_score_includes_the_size_prior():
+    model = _model()
+
+    result = model.search_tree(
+        _three_node_start(),
+        n_iterations=100,
+        rng=np.random.default_rng(7),
+        max_subclones=3,
+    )
+
+    best = result.best_tree
+    expected = model.log_lik(best) + TreeSizePrior(max_subclones=3).log_prior(best)
+    assert result.best_log_posterior == pytest.approx(expected)
+
+
+def test_search_tree_rejects_a_start_tree_larger_than_max_subclones():
+    with pytest.raises(ValueError, match="initial"):
+        _model().search_tree(
+            _tree(), n_iterations=1, rng=np.random.default_rng(0), max_subclones=2
+        )
+
+
+def test_search_tree_rejects_an_invalid_max_subclones():
+    with pytest.raises(ValueError, match="max_subclones"):
+        _model().search_tree(
+            _tree(), n_iterations=1, rng=np.random.default_rng(0), max_subclones=0
+        )
+
+
+@pytest.mark.parametrize(
+    "custom",
+    [{"moves": MoveSet.default()}, {"prior": TreeSizePrior(max_subclones=3)}],
+    ids=["moves", "prior"],
+)
+def test_search_tree_rejects_max_subclones_together_with_custom_moves_or_prior(
+    custom,
+):
+    with pytest.raises(ValueError, match="max_subclones"):
+        _model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            max_subclones=3,
+            **custom,
+        )
+
+
+def test_search_tree_warns_about_size_changing_moves_with_the_uniform_prior(caplog):
+    with caplog.at_level(logging.WARNING, logger="inscite_py"):
+        _model().search_tree(
+            _three_node_start(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            moves=MoveSet.default(split_merge=True),
+        )
+
+    assert "TreeSizePrior" in caplog.text
+
+
+def test_search_tree_does_not_warn_with_a_size_prior_or_fixed_size_moves(caplog):
+    model, start = _model(), _three_node_start()
+
+    with caplog.at_level(logging.WARNING, logger="inscite_py"):
+        model.search_tree(start, n_iterations=1, rng=np.random.default_rng(0))
+        model.search_tree(
+            start, n_iterations=1, rng=np.random.default_rng(0), max_subclones=3
+        )
+        model.search_tree(
+            start,
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            moves=MoveSet.default(split_merge=True),
+            prior=TreeSizePrior(max_subclones=3),
+        )
+
+    assert "TreeSizePrior" not in caplog.text
