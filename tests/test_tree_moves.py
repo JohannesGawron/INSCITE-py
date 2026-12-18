@@ -55,6 +55,25 @@ contract allows any draws; a future move with continuous draws would need
 other tests.) The detailed-balance test builds the exact
 Metropolis-Hastings transition matrix over all trees with a fixed number of
 nodes and checks detailed balance and connectivity directly.
+
+The dimension-changing pair `SplitNode` <-> `MergeNodes` (after SCATI's
+`split_merge_node`, with mutation *sets* instead of ordered event lists):
+- split: a node v gets a new child w (index n, appended); w takes a non-empty
+  subset of v's mutations, chosen uniformly, and each child of v moves to w
+  with probability 1/2. A non-root node must keep a mutation (a proper subset,
+  2 ** m - 2 options, so it needs m >= 2); the root may be left empty (any
+  non-empty subset, 2 ** m - 1 options, so it needs m >= 1);
+- merge: any non-root node u is merged into its parent, the root included
+  (mutations and children); the last node then takes u's index.
+Unlike SCATI, the root takes part: INSCITE allows mutations on the root, and
+without these moves a chain that has put the root's mutations on an extra
+subclone below it can hardly get back (found by simulation-based calibration).
+Because a merge renumbers the last node, a merge followed by a split doesn't
+restore the same arrays, only the same tree up to renumbering of the non-root
+nodes. Their `log_q` terms therefore count trees up to renumbering
+(`_canonical`), and their detailed-balance test works on those classes: with a
+flat target over biological trees, the chain must move between any two classes
+equally often in both directions, across node counts.
 """
 
 import dataclasses
@@ -63,14 +82,16 @@ import math
 
 import numpy as np
 import pytest
-from _enumeration import _all_proposals, _enumerate
+from _enumeration import _all_proposals, _enumerate, _walk
 
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import (
+    MergeNodes,
     MoveMutation,
     MoveSet,
     Proposal,
     PruneReattach,
+    SplitNode,
     SwapNodeLabels,
     SwapSubtrees,
     TreeMove,
@@ -905,21 +926,42 @@ def test_default_move_set_passes_on_debug():
     assert MoveSet.default(debug=True).debug is True
 
 
+def test_default_move_set_adds_split_and_merge_on_request():
+    """The four fixed-dimension moves, then split and merge, all with equal
+    weights."""
+    moves = MoveSet.default(split_merge=True, debug=True)
+
+    assert [move.name for move in moves.moves] == [
+        "prune_reattach",
+        "swap_node_labels",
+        "swap_subtrees",
+        "move_mutation",
+        "split_node",
+        "merge_nodes",
+    ]
+    assert len(set(moves.weights)) == 1
+    assert moves.debug is True
+
+
 # ---------------------------------------------------------------------------
 # Detailed balance
 # ---------------------------------------------------------------------------
 
 
-def _transition_matrix(moves: MoveSet, states: list[Tree]) -> np.ndarray:
-    """The exact Metropolis-Hastings transition matrix for a flat target
-    (log alpha = log_hastings) over `states`, off the diagonal.
+def _transition_matrix(
+    moves: MoveSet, states: list[Tree], log_target=None
+) -> np.ndarray:
+    """The exact Metropolis-Hastings transition matrix over `states`, off the
+    diagonal, for the target `log_target(tree)` (flat if None).
 
     P[i, j] = sum over moves m applicable in state i of
-        P(MoveSet picks m | i) * P(m proposes j | i) * min(1, exp(log_hastings)),
+        P(MoveSet picks m | i) * P(m proposes j | i)
+        * min(1, exp(log_target(j) - log_target(i) + log_hastings)),
     with the pick probability from `moves.log_selection_prob`, the move's
     probability from `_enumerate`, and `log_hastings` from `moves.complete`, the
     same completion `MoveSet.propose` uses.
     """
+    target = [0.0 if log_target is None else log_target(tree) for tree in states]
     index = {tree.as_key(): i for i, tree in enumerate(states)}
     matrix = np.zeros((len(states), len(states)))
     for i, tree in enumerate(states):
@@ -930,7 +972,8 @@ def _transition_matrix(moves: MoveSet, states: list[Tree]) -> np.ndarray:
             for key, (probability, proposal) in _enumerate(move, tree).items():
                 assert key in index, "a move left the enumerated tree space"
                 completed = moves.complete(tree, move.name, proposal)
-                accept = min(1.0, math.exp(completed.log_hastings))
+                log_alpha = target[index[key]] - target[i] + completed.log_hastings
+                accept = min(1.0, math.exp(log_alpha))
                 matrix[i, index[key]] += pick * probability * accept
     return matrix
 
@@ -957,3 +1000,333 @@ def test_default_moves_satisfy_detailed_balance_for_a_flat_target(n_nodes):
                 reached.add(int(j))
                 frontier.append(int(j))
     assert len(reached) == len(states), "some trees can't be reached"
+
+
+# ---------------------------------------------------------------------------
+# Split and merge (dimension-changing)
+# ---------------------------------------------------------------------------
+
+
+def _canonical(tree: Tree):
+    """The tree up to renumbering of its non-root nodes: the root's mutation set,
+    and each non-root node's mutation set paired with its parent's (None for the
+    root's children). Non-root nodes carry distinct, non-empty sets, so this
+    identifies the biological tree."""
+    sets = [
+        frozenset(np.flatnonzero(tree.mutation_node == v).tolist())
+        for v in range(tree.n_nodes)
+    ]
+    parent = tree.parent.tolist()
+    return (
+        sets[0],
+        frozenset(
+            (sets[v], None if parent[v] == 0 else sets[parent[v]])
+            for v in range(1, tree.n_nodes)
+        ),
+    )
+
+
+def _mutations_of(tree: Tree, node: int) -> list[int]:
+    return np.flatnonzero(tree.mutation_node == node).tolist()
+
+
+def _split_outcomes(tree: Tree) -> set:
+    """Structural reference for a split: for every node v, every non-empty
+    subset S of its mutations (proper unless v is the root) and every subset C
+    of its children, append node n under v, carrying S, with C moved under it."""
+    n = tree.n_nodes
+    candidates = []
+    for v in range(n):
+        mutations = _mutations_of(tree, v)
+        children = np.flatnonzero(tree.parent == v).tolist()
+        largest = len(mutations) if v == 0 else len(mutations) - 1
+        for size in range(1, largest + 1):
+            for subset in itertools.combinations(mutations, size):
+                for k in range(len(children) + 1):
+                    for moved in itertools.combinations(children, k):
+                        parent = np.append(tree.parent, v)
+                        parent[list(moved)] = n
+                        mutation_node = tree.mutation_node.copy()
+                        mutation_node[list(subset)] = n
+                        candidates.append((parent, mutation_node))
+    return _outcomes(tree, candidates)
+
+
+def _merged(tree: Tree, u: int) -> tuple[np.ndarray, np.ndarray]:
+    """Arrays after merging non-root node u into its parent, SCATI-style: u's
+    mutations and children go to its parent, then the last node takes u's index
+    (nothing moves if u is the last node)."""
+    n, last = tree.n_nodes, tree.n_nodes - 1
+    parent, mutation_node = tree.parent.copy(), tree.mutation_node.copy()
+    p = parent[u]
+    parent[parent == u] = p
+    parent[u] = -2  # u is gone; never read below
+    mutation_node[mutation_node == u] = p
+    relabel = np.arange(n)
+    relabel[last] = u
+    order = [last if i == u else i for i in range(n - 1)]
+    new_parent = np.array(
+        [-1 if parent[o] == -1 else relabel[parent[o]] for o in order]
+    )
+    new_mutation_node = np.where(mutation_node == -1, -1, relabel[mutation_node])
+    return new_parent, new_mutation_node
+
+
+def _merge_outcomes(tree: Tree) -> set:
+    """Structural reference for a merge: every non-root node, merged into its
+    parent (`_merged`), the root included."""
+    candidates = [_merged(tree, u) for u in range(1, tree.n_nodes)]
+    return _outcomes(tree, candidates)
+
+
+def _class_distribution(move: TreeMove, tree: Tree) -> dict:
+    """The exact distribution of the move's proposals, by tree up to renumbering:
+    canonical key -> total probability."""
+    distribution: dict = {}
+    for proposal, probability in _walk(move, tree):
+        key = _canonical(proposal.tree)
+        distribution[key] = distribution.get(key, 0.0) + probability
+    return distribution
+
+
+def _wide_node() -> Tree:
+    """root -> 1 [m0, m1, m2]; 2 [m3] and 3 [m4] under 1; m5 excluded."""
+    return Tree(
+        parent=[-1, 0, 1, 1], mutation_node=[1, 1, 1, 2, 3, -1], variant_names=NAMES
+    )
+
+
+SPLIT_MERGE = {"split_node": SplitNode(), "merge_nodes": MergeNodes()}
+SPLIT_MERGE_ORACLES = {"split_node": _split_outcomes, "merge_nodes": _merge_outcomes}
+
+# (move, tree) pairs where the move applies.
+SPLIT_MERGE_CASES = [
+    pytest.param("split_node", _two_per_node, id="split-two_per_node"),
+    pytest.param("split_node", _wide_node, id="split-wide_node"),
+    pytest.param("split_node", _branching, id="split-branching_root"),
+    pytest.param("split_node", _two_nodes, id="split-two_nodes_root"),
+    pytest.param("merge_nodes", _chain, id="merge-chain"),
+    pytest.param("merge_nodes", _branching, id="merge-branching"),
+    pytest.param("merge_nodes", _wide_node, id="merge-wide_node"),
+    pytest.param("merge_nodes", _two_per_node, id="merge-two_per_node_root"),
+    pytest.param("merge_nodes", _two_nodes, id="merge-two_nodes_root"),
+]
+
+
+def test_split_and_merge_are_each_others_reverse():
+    split, merge = SplitNode(), MergeNodes()
+
+    assert isinstance(split, TreeMove) and isinstance(merge, TreeMove)
+    assert (split.name, split.reverse_name) == ("split_node", "merge_nodes")
+    assert (merge.name, merge.reverse_name) == ("merge_nodes", "split_node")
+
+
+@pytest.mark.parametrize("name", list(SPLIT_MERGE))
+@pytest.mark.parametrize("n_nodes", [1, 2, 3, 4])
+def test_split_merge_applicable_exactly_when_the_reference_has_an_outcome(
+    name, n_nodes
+):
+    """Split: the root carries a mutation, or some non-root node carries at
+    least 2. Merge: the tree has a non-root node. Checked on every tree with
+    `n_nodes` nodes and 3 mutations, including mutated roots and excluded
+    mutations."""
+    move, oracle = SPLIT_MERGE[name], SPLIT_MERGE_ORACLES[name]
+
+    for tree in _all_trees(n_nodes, exclusion=True):
+        assert move.is_applicable(tree) == bool(oracle(tree)), (
+            tree.parent.tolist(),
+            tree.mutation_node.tolist(),
+        )
+
+
+@pytest.mark.parametrize(("name", "make_tree"), SPLIT_MERGE_CASES)
+def test_split_merge_propose_exactly_the_reference_trees(name, make_tree):
+    """Exact arrays, so the numbering is pinned too: a split appends the new
+    node, a merge gives the last node the merged node's index."""
+    tree = make_tree()
+
+    distribution = _enumerate(SPLIT_MERGE[name], tree)
+
+    assert set(distribution) == SPLIT_MERGE_ORACLES[name](tree)
+    assert sum(prob for prob, _ in distribution.values()) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("name", "make_tree"), SPLIT_MERGE_CASES)
+def test_split_merge_log_q_forward_is_the_exact_probability_of_the_tree(
+    name, make_tree
+):
+    """The total probability of proposing that tree up to renumbering."""
+    move, tree = SPLIT_MERGE[name], make_tree()
+    distribution = _class_distribution(move, tree)
+
+    for proposal in _all_proposals(move, tree):
+        probability = distribution[_canonical(proposal.tree)]
+        assert proposal.log_q_forward == pytest.approx(math.log(probability))
+
+
+@pytest.mark.parametrize(("name", "make_tree"), SPLIT_MERGE_CASES)
+def test_split_merge_log_q_reverse_is_the_exact_probability_of_going_back(
+    name, make_tree
+):
+    """The reverse move's total probability of proposing the input tree, up to
+    renumbering, from the proposed tree."""
+    move, tree = SPLIT_MERGE[name], make_tree()
+    reverse = SPLIT_MERGE[move.reverse_name]
+
+    for proposal in _all_proposals(move, tree):
+        back = _class_distribution(reverse, proposal.tree)
+        assert _canonical(tree) in back, "the reverse move can't go back"
+        assert proposal.log_q_reverse == pytest.approx(math.log(back[_canonical(tree)]))
+
+
+def test_split_probabilities_on_a_hand_computed_example():
+    """root -> 1 [m0, m1], root -> 2 [m2, m3]. Split: 2 splittable nodes (the
+    root carries nothing), then 2 ** 2 - 2 = 2 subsets, no children: 1/4 per
+    tree. The result has 3 non-root nodes, each mergeable: the reverse merge
+    has probability 1/3."""
+    proposals = _all_proposals(SplitNode(), _two_per_node())
+
+    assert len(proposals) == 4
+    for proposal in proposals:
+        assert proposal.log_q_forward == pytest.approx(math.log(1 / 4))
+        assert proposal.log_q_reverse == pytest.approx(math.log(1 / 3))
+
+
+def test_root_split_counts_subsets_that_empty_the_root():
+    """_branching: root [m4] with children 1 and 2, every non-root node with a
+    single mutation, so only the root is splittable. Its one mutation can only
+    go to the new node (2 ** 1 - 1 = 1 subset, leaving the root empty), and its
+    2 children each move or not: 1/4 per tree. The result has 5 non-root nodes:
+    the reverse merge has probability 1/5."""
+    tree = _branching()
+    proposals = _all_proposals(SplitNode(), tree)
+
+    assert len(proposals) == 4
+    for proposal in proposals:
+        assert not (proposal.tree.mutation_node == 0).any()
+        assert proposal.log_q_forward == pytest.approx(math.log(1 / 4))
+        assert proposal.log_q_reverse == pytest.approx(math.log(1 / 5))
+
+
+def test_merge_into_the_root_moves_the_mutations_onto_the_root():
+    """root [m0] -> 1 [m1]: the only merge gives the root-only tree with both
+    mutations on the root. Reverse: the root is the only splittable node, with
+    2 ** 2 - 1 = 3 subsets."""
+    proposals = _all_proposals(MergeNodes(), _two_nodes())
+
+    assert len(proposals) == 1
+    (proposal,) = proposals
+    assert proposal.tree.parent.tolist() == [-1]
+    assert proposal.tree.mutation_node.tolist() == [0, 0]
+    assert proposal.log_q_forward == pytest.approx(0.0)
+    assert proposal.log_q_reverse == pytest.approx(math.log(1 / 3))
+
+
+def test_split_counts_subsets_and_children_exactly():
+    """_wide_node: node 1 is the only splittable node (3 mutations, 2
+    children): 1 / (2 ** 3 - 2) * 1 / 2 ** 2 = 1/24 per tree. This is where
+    COMPASS's 2 ** m factor for the mutations would be wrong."""
+    proposals = _all_proposals(SplitNode(), _wide_node())
+
+    assert len(proposals) == 24
+    for proposal in proposals:
+        assert proposal.log_q_forward == pytest.approx(math.log(1 / 24))
+
+
+@pytest.mark.parametrize(("name", "make_tree"), SPLIT_MERGE_CASES)
+def test_split_merge_report_every_node_as_changed(name, make_tree):
+    """The node count changes, so no column of the current tree's likelihood
+    can be reused by index: every node of the proposed tree is reported."""
+    tree = make_tree()
+
+    for proposal in _all_proposals(SPLIT_MERGE[name], tree):
+        assert proposal.changed_nodes.tolist() == list(range(proposal.tree.n_nodes))
+
+
+@pytest.mark.parametrize(("name", "make_tree"), SPLIT_MERGE_CASES)
+def test_split_merge_do_not_build_the_full_ancestor_matrix(name, make_tree):
+    move, tree = SPLIT_MERGE[name], make_tree()
+
+    move.is_applicable(tree)
+    proposal = move.propose(tree, np.random.default_rng(4))
+    move.is_applicable(proposal.tree)
+
+    assert "node_ancestor_matrix" not in vars(tree)
+    assert "node_ancestor_matrix" not in vars(proposal.tree)
+
+
+def _with_split_merge(*, debug: bool = False) -> MoveSet:
+    default = MoveSet.default()
+    return MoveSet(
+        moves=[*default.moves, SplitNode(), MergeNodes()],
+        weights=[*default.weights, 1.0, 1.0],
+        debug=debug,
+    )
+
+
+@pytest.mark.parametrize("make_tree", [_wide_node, _two_per_node, _chain, _branching])
+def test_split_merge_pass_the_debug_checks_along_a_chain(make_tree):
+    """Every proposal of a move set with split and merge passes the debug checks
+    (finite log terms, well-formed changed nodes, valid trees, no no-ops) along
+    a chain that accepts everything, so the node count goes up and down."""
+    moves, tree, rng = (
+        _with_split_merge(debug=True),
+        make_tree(),
+        np.random.default_rng(3),
+    )
+    sizes = set()
+
+    for _ in range(300):
+        tree = moves.propose(tree, rng).tree
+        sizes.add(tree.n_nodes)
+
+    assert len(sizes) > 1
+
+
+def test_moves_with_split_and_merge_satisfy_detailed_balance_across_node_counts():
+    """All trees with 1-4 nodes and 3 mutations, mutated roots and the
+    root-only tree included. The target gives each biological tree a random log weight (fixed
+    seed, spread of several log units): with a flat target, splits would almost
+    always be accepted, and an underestimated split probability would go
+    unnoticed. Up to renumbering:
+    - every numbering of the same tree has the same transition probabilities
+      to every other tree (the moves don't depend on the numbering);
+    - pi[I] P[I, J] == pi[J] P[J, I] for every pair of trees, so the target over
+      biological trees is stationary;
+    - every tree reaches every other, across node counts."""
+    states = [tree for n in (1, 2, 3, 4) for tree in _all_trees(n)]
+    keys = sorted({_canonical(tree) for tree in states}, key=repr)
+    weights = dict(zip(keys, np.random.default_rng(0).normal(0.0, 2.0, len(keys))))
+    matrix = _transition_matrix(
+        _with_split_merge(), states, log_target=lambda tree: weights[_canonical(tree)]
+    )
+
+    classes: dict = {}
+    for i, tree in enumerate(states):
+        classes.setdefault(_canonical(tree), []).append(i)
+    members = list(classes.values())
+    by_class = np.stack(
+        [matrix[:, indices].sum(axis=1) for indices in members], axis=1
+    )  # (array, class)
+    for indices in members:
+        np.testing.assert_allclose(
+            by_class[indices],
+            by_class[indices[:1]].repeat(len(indices), axis=0),
+            rtol=1e-12,
+            atol=1e-15,
+        )
+    class_matrix = by_class[[indices[0] for indices in members]]
+    pi = np.exp([weights[_canonical(states[indices[0]])] for indices in members])
+    flow = pi[:, None] * class_matrix
+
+    np.testing.assert_allclose(flow, flow.T, rtol=1e-12, atol=1e-15)
+    assert (class_matrix.sum(axis=1) <= 1.0 + 1e-12).all()
+    assert {tree.n_nodes for tree in states} == {1, 2, 3, 4}
+    reached, frontier = {0}, [0]
+    while frontier:
+        i = frontier.pop()
+        for j in np.flatnonzero(class_matrix[i] > 0):
+            if j not in reached:
+                reached.add(int(j))
+                frontier.append(int(j))
+    assert len(reached) == len(members), "some trees can't be reached"

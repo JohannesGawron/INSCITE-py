@@ -11,7 +11,8 @@ so the chain's stationary distribution is proportional to
 (``SingleCellTreeScore``; ``CappseqTreeScore`` for CAPP-seq data, profiled over
 free clone fractions;
 ``CombinedScore`` adds weighted terms); the prior is a ``TreePrior``
-(``UniformTreePrior`` for now). Scores may keep state for incremental updates.
+(``UniformTreePrior``, or ``TreeSizePrior`` once moves change the number of
+nodes). Scores may keep state for incremental updates.
 """
 
 import logging
@@ -43,7 +44,9 @@ __all__ = [
     "TreePrior",
     "TreeScore",
     "TreeSearchResult",
+    "TreeSizePrior",
     "UniformTreePrior",
+    "log_tree_count",
     "profile_clone_fractions",
 ]
 
@@ -59,12 +62,127 @@ class TreePrior(ABC):
 
 
 class UniformTreePrior(TreePrior):
-    """All trees equally likely: 0. With dimension-changing moves a node-count
-    term (including the label-multiplicity correction) becomes necessary."""
+    """All trees equally likely: 0.
+
+    Fine while the number of nodes is fixed. With moves that change it
+    (``SplitNode``/``MergeNodes``), every biological tree gets the same weight,
+    so the number of nodes is drawn towards the sizes with the most trees (see
+    ``log_tree_count``); use ``TreeSizePrior`` instead.
+    """
 
     def log_prior(self, tree: Tree) -> float:
         """Always 0."""
         return 0.0
+
+
+def _log_tree_counts(max_nodes: int, n_mutations: int) -> np.ndarray:
+    """``log_tree_count(n, n_mutations)`` for n = 0..max_nodes (index n; -inf
+    for n = 0 and wherever no tree exists).
+
+    Builds log S(r, k) row by row for r = 1..n_mutations + 1 with the recurrence
+    S(r, k) = k S(r - 1, k) + S(r - 1, k - 1), in log space:
+    O(n_mutations * max_nodes).
+    """
+    log_k = np.log(np.arange(1, max_nodes + 1))
+    log_stirling = np.full(max_nodes + 1, -np.inf)
+    log_stirling[0] = 0.0  # S(0, 0) = 1
+    for _ in range(n_mutations + 1):
+        nxt = np.full(max_nodes + 1, -np.inf)
+        nxt[1:] = np.logaddexp(log_k + log_stirling[1:], log_stirling[:-1])
+        log_stirling = nxt
+    n = np.arange(max_nodes + 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_topologies = np.where(n >= 1, (n - 2) * np.log(np.maximum(n, 1)), -np.inf)
+    return log_topologies + log_stirling
+
+
+def log_tree_count(n_nodes: int, n_mutations: int) -> float:
+    """Log of the number of trees with ``n_nodes`` nodes over ``n_mutations``
+    mutations, up to renumbering of the non-root nodes.
+
+    Under ``Tree``'s rules (the root may carry mutations, every non-root node
+    carries at least one, every mutation sits on one node) this is
+    ``n ** (n - 2) * S(M + 1, n)``: ``n ** (n - 2)`` labelled topologies rooted
+    at node 0 (Cayley), and ``(n - 1)! * S(M + 1, n)`` ways to place the
+    mutations with non-empty non-root nodes, divided by the ``(n - 1)!``
+    numberings. S is the Stirling number of the second kind. ``-inf`` if no such
+    tree exists (more non-root nodes than mutations).
+
+    Raises:
+        ValueError: if ``n_nodes < 1`` or ``n_mutations < 0``.
+    """
+    if n_nodes < 1 or n_mutations < 0:
+        raise ValueError(
+            f"Need n_nodes >= 1 and n_mutations >= 0, got {n_nodes}, {n_mutations}."
+        )
+    return float(_log_tree_counts(n_nodes, n_mutations)[n_nodes])
+
+
+class TreeSizePrior(TreePrior):
+    """An explicit prior on the number of subclones k = n_nodes - 1, spread
+    evenly over the trees of each size:
+
+    ``log P(tree) = log P(k) - log_tree_count(n_nodes, M)``,
+
+    with M the tree's included mutations. Without the second term, larger
+    sizes would be favoured simply because there are more trees of that size.
+    With it, P(k) is exactly the prior probability of k subclones: a chain
+    without data spends a fraction P(k) of its time at size k.
+
+    P(k) is proportional to ``size_weights[k - 1]`` for k = 1..max_subclones
+    (uniform by default) and 0 elsewhere, including the root-only tree. Any
+    family (e.g. a truncated negative binomial) can be passed as weights. The
+    prior doesn't depend on the data or the number of cells.
+
+    Args:
+        max_subclones: Largest number of subclones allowed, at least 1.
+        size_weights: Non-negative relative weights for k = 1..max_subclones,
+            with a positive sum. A zero weight rules that size out.
+
+    Raises:
+        ValueError: on an invalid ``max_subclones`` or ``size_weights``.
+    """
+
+    def __init__(
+        self, max_subclones: int, size_weights: Sequence[float] | None = None
+    ) -> None:
+        if max_subclones < 1:
+            raise ValueError(f"max_subclones must be at least 1, got {max_subclones}.")
+        weights = (
+            np.ones(max_subclones)
+            if size_weights is None
+            else np.asarray(size_weights, dtype=float)
+        )
+        if (
+            weights.shape != (max_subclones,)
+            or not np.isfinite(weights).all()
+            or (weights < 0).any()
+            or weights.sum() <= 0
+        ):
+            raise ValueError(
+                f"size_weights must be {max_subclones} finite, non-negative values "
+                "with a positive sum."
+            )
+        self.max_subclones = max_subclones
+        with np.errstate(divide="ignore"):
+            self._log_size_probs = np.log(weights / weights.sum())
+        self._log_counts: dict[int, np.ndarray] = {}  # by number of mutations
+
+    def log_prior(self, tree: Tree) -> float:
+        """``log P(k) - log_tree_count(n_nodes, M)``; -inf outside
+        1..max_subclones."""
+        k = tree.n_nodes - 1
+        if not 1 <= k <= self.max_subclones:
+            return -math.inf
+        log_size = float(self._log_size_probs[k - 1])
+        if log_size == -math.inf:
+            return -math.inf
+        n_mutations = int((tree.mutation_node >= 0).sum())
+        counts = self._log_counts.get(n_mutations)
+        if counts is None:
+            counts = _log_tree_counts(self.max_subclones + 1, n_mutations)
+            self._log_counts[n_mutations] = counts
+        return log_size - float(counts[tree.n_nodes])
 
 
 class TreeScore(ABC):
@@ -532,10 +650,20 @@ class MutationTreeMCMC:
         )
 
     def run(self, initial_tree: Tree, *, rng: np.random.Generator) -> TreeSearchResult:
-        """Run the chain from ``initial_tree``."""
+        """Run the chain from ``initial_tree``.
+
+        Raises:
+            ValueError: if the prior rules out ``initial_tree`` (log prior not
+                finite), since the chain couldn't leave it correctly.
+        """
         tree = initial_tree
-        score, state = self.score.initial(tree)
         log_prior = self.prior.log_prior(tree)
+        if not math.isfinite(log_prior):
+            raise ValueError(
+                f"The prior rules out the initial tree (log prior {log_prior}); "
+                "start from a tree it allows."
+            )
+        score, state = self.score.initial(tree)
         best_tree, best = tree, score + log_prior
         trace: list[float] = []
         samples: list[tuple[np.ndarray, np.ndarray]] = []
