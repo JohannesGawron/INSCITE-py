@@ -77,7 +77,7 @@ interrogate = ">=1.7"
 #### Define docs environment #####
 ##################################
 [tool.pixi.feature.docs.tasks]
-docs = "quarto render notebooks/ && rm -rf docs/tutorials && mv notebooks/_site docs/tutorials"
+docs = "quarto render notebooks/ && rm -rf docs/tutorials && mkdir -p docs && mv notebooks/_site docs/tutorials"
 
 
 
