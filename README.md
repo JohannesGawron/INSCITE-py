@@ -112,9 +112,15 @@ simulation = SimulationData.simulate(
     rng=np.random.default_rng(42),
 )
 
-# Fit clonal dynamics back to the simulated reads.
+# Fit clonal dynamics back to the simulated reads. The dependent fit needs each
+# clone's first appearance; a simulation has no tree, so pass its ground truth.
 model = Inscite(capp_data=simulation.capp_data, structure=simulation.structure)
-results = model.fit(mode="dependent", n_restarts=10, random_seed=42)
+results = model.fit(
+    mode="dependent",
+    clone_first_appearance=simulation.clonal_evolution.clone_first_appearance,
+    n_restarts=10,
+    random_seed=42,
+)
 
 print(results.clonal_evolution.relative_fitness)
 print(results.neg_log_likelihood)
@@ -170,6 +176,9 @@ running the `docs` task above.
     largest proper subset of its variants), or load B-SCITE's `clonal_tree.*.tsv`,
     or let `Inscite` take a tree. Until then `workflow/scripts/run_inscite.py`'s
     dependent fit raises `NotImplementedError`;
+  - exposing the detection thresholds `min_vaf`/`min_reads` in the CLI
+    (`Inscite`). They are `CappseqModel` constructor fields now; `Inscite` doesn't
+    pass them on, so through `Inscite` the dates can only be passed in;
   - dating a tree without single-cell data (now an error). The tree search lives on
     `SingleCellModel.search_tree`, so it always has single-cell data; once it is
     refactored to run without them (e.g. on CAPP-seq alone), a tree should be dated
