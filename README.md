@@ -60,7 +60,7 @@ src/inscite_py/
                  # current AnnData-based types yet; currently broken if imported (see below)
 tests/
   test_types.py             # VariantData subclasses, ClonalEvolution
-  test_model.py             # CappseqModel: both fit modes, likelihood, appearance heuristic
+  test_model.py             # CappseqModel: both fit modes, likelihood, appearance input
   test_cli.py               # Inscite / InsciteResults
   test_plot_fish_coverage.py  # plot_fish / CappseqData.plot / ClonalStructure.plot,
                               # including lazy-loading of matplotlib/scipy
@@ -112,9 +112,15 @@ simulation = SimulationData.simulate(
     rng=np.random.default_rng(42),
 )
 
-# Fit clonal dynamics back to the simulated reads.
+# Fit clonal dynamics back to the simulated reads. The dependent fit needs each
+# clone's first appearance; a simulation has no tree, so pass its ground truth.
 model = Inscite(capp_data=simulation.capp_data, structure=simulation.structure)
-results = model.fit(mode="dependent", n_restarts=10, random_seed=42)
+results = model.fit(
+    mode="dependent",
+    clone_first_appearance=simulation.clonal_evolution.clone_first_appearance,
+    n_restarts=10,
+    random_seed=42,
+)
 
 print(results.clonal_evolution.relative_fitness)
 print(results.neg_log_likelihood)
@@ -152,11 +158,41 @@ running the `docs` task above.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
-- **`CappseqModel._compute_clonal_first_appearance`** (the heuristic that seeds
-  `clone_first_appearance` for `mode="dependent"`) calls a variant "detected" from a
-  bare nonzero-read-count check, with no VAF or significance threshold — a single
-  spurious read can bias its appearance-time estimate too early. See the tracked
-  enhancement idea for a VAF-aware detection threshold instead.
+- **`CappseqModel.fit(mode="dependent")` dates the clones only for a tree.** Create
+  the model with `single_cell_data` (and optionally `min_vaf`/`min_reads`, the
+  CAPP-seq detection thresholds, both 0 by default). It then dates every variant
+  once, at construction (`tree_structure.variant_first_appearance`): 0 (the
+  single-cell sample) if the single-cell data covers it, otherwise its first
+  CAPP-seq detection. `fit(mode="dependent", tree=...)` dates each clone by the
+  variants it introduces (`tree_structure.clone_first_appearance`, ~10 µs), cheap
+  enough for a fit per tree in an MCMC. Dates can also be passed directly
+  (`clone_first_appearance=...`). A child may come out earlier than its parent;
+  the tree search doesn't account for that yet.
+
+  Possible follow-ups, not built:
+  - dating the clones of a fixed `ClonalStructure` without a tree (e.g. from
+    B-SCITE in the workflow; `fit` raises `NotImplementedError`): rebuild the tree
+    from the structure's nested genotypes (each clone's parent is the clone with the
+    largest proper subset of its variants), or load B-SCITE's `clonal_tree.*.tsv`,
+    or let `Inscite` take a tree. Until then `workflow/scripts/run_inscite.py`'s
+    dependent fit raises `NotImplementedError`;
+  - exposing the detection thresholds `min_vaf`/`min_reads` in the CLI
+    (`Inscite`). They are `CappseqModel` constructor fields now; `Inscite` doesn't
+    pass them on, so through `Inscite` the dates can only be passed in;
+  - dating a tree without single-cell data (now an error). The tree search lives on
+    `SingleCellModel.search_tree`, so it always has single-cell data; once it is
+    refactored to run without them (e.g. on CAPP-seq alone), a tree should be dated
+    from CAPP-seq alone instead of being rejected;
+  - using the growth model inside the tree search, so the dependent fit (and its
+    dates) enters every proposed tree's score.
+- **Clones founded by losing a variant** (deletion or loss of heterozygosity) can't
+  be dated by detecting new reads: a loss only lowers a variant's VAF. Possible
+  follow-up: date them by the first significant drop of the variant's VAF relative
+  to variants every carrier shares (cancels burden changes), by the allele balance
+  of nearby germline heterozygous SNPs and read depth, or by a profile likelihood
+  over candidate appearance times. Losses are detectable only once the clone is a
+  few percent of the tumour, so their dates would be later than for clones founded
+  by a gain.
 - **`data/cappseq.py` / `data/scdna.py`** are legacy, pre-refactor loaders, not
   migrated to the current AnnData-based types and not part of the primary
   AnnData-based workflow.

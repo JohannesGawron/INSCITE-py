@@ -1,13 +1,16 @@
 """Tests for the Inscite/InsciteResults front-end (src/inscite_py/cli.py)."""
 
+import jax.numpy as jnp
 import numpy as np
 import polars as pl
 import pytest
 
 from inscite_py.cli import Inscite, InsciteResults
+from inscite_py.model import CappseqModel
 from inscite_py.types import CappseqData, ClonalStructure
 
 VARIANTS = ["chr1:100:A/G", "chr1:200:C/T"]
+FOUNDING = jnp.array([0.0, 0.0])  # both clones present from the first time point
 
 
 def _capp_matrices():
@@ -69,7 +72,11 @@ def _model():
 def test_fit_returns_inscite_results():
     model = _model()
     results = model.fit(
-        mode="dependent", fix_initial_timepoint=False, n_restarts=3, random_seed=0
+        mode="dependent",
+        clone_first_appearance=FOUNDING,
+        fix_initial_timepoint=False,
+        n_restarts=3,
+        random_seed=0,
     )
     assert isinstance(results, InsciteResults)
     assert results.model is model
@@ -80,7 +87,11 @@ def test_fit_returns_inscite_results():
 def test_fit_dependent_populates_relative_fitness_and_initial_condition():
     model = _model()
     results = model.fit(
-        mode="dependent", fix_initial_timepoint=False, n_restarts=3, random_seed=0
+        mode="dependent",
+        clone_first_appearance=FOUNDING,
+        fix_initial_timepoint=False,
+        n_restarts=3,
+        random_seed=0,
     )
     evolution = results.clonal_evolution
     assert evolution.relative_fitness is not None
@@ -88,49 +99,34 @@ def test_fit_dependent_populates_relative_fitness_and_initial_condition():
     assert evolution.clonal_fractions is None  # irrelevant to dependent mode
 
 
-def test_fit_dependent_forwards_min_vaf_to_the_model():
-    """Inscite.fit must forward min_vaf/min_reads to CappseqModel.fit, not just
-    accept and drop them. Verified indirectly (fit() doesn't expose its internal
-    clone_first_appearance seed on the returned evolution): a scenario with a single
-    stray read at high depth, early in the series, must produce a measurably
-    different fit once that stray read is excluded via min_vaf.
-    """
-    capp_data = CappseqData.from_matrices(
-        total_alleles=pl.DataFrame(
-            {
-                "pseudotime_points": [0.0, 1.0, 2.0],
-                VARIANTS[0]: [500, 500, 500],
-                VARIANTS[1]: [100, 100, 100],
-            }
-        ),
-        variant_alleles=pl.DataFrame(
-            {
-                "pseudotime_points": [0.0, 1.0, 2.0],
-                VARIANTS[0]: [1, 0, 50],
-                VARIANTS[1]: [0, 0, 0],
-            }
-        ),
-    )
-    structure_total, structure_variant = _structure_matrices()
-    model = Inscite(
-        capp_data=capp_data,
-        structure=ClonalStructure.from_matrices(
-            total_alleles=structure_total, variant_alleles=structure_variant
-        ),
-    )
-    default_results = model.fit(
-        mode="dependent", fix_initial_timepoint=True, n_restarts=3, random_seed=0
-    )
-    thresholded_results = model.fit(
+def test_fit_dependent_forwards_clone_first_appearance_to_the_model():
+    """Inscite.fit must pass clone_first_appearance on to CappseqModel.fit: same
+    objective value as the direct call, and the times on the returned evolution."""
+    model = _model()
+    appearance = jnp.array([0.0, 1.0])
+    results = model.fit(
         mode="dependent",
+        clone_first_appearance=appearance,
         fix_initial_timepoint=True,
         n_restarts=3,
         random_seed=0,
-        min_vaf=0.01,
     )
-    assert not np.isclose(
-        default_results.neg_log_likelihood, thresholded_results.neg_log_likelihood
+    _, direct = CappseqModel(model.capp_data, model.structure).fit(
+        mode="dependent",
+        clone_first_appearance=appearance,
+        fix_initial_timepoint=True,
+        n_restarts=3,
+        random_seed=0,
     )
+    assert results.neg_log_likelihood == pytest.approx(direct.fun)
+    np.testing.assert_array_equal(
+        np.asarray(results.clonal_evolution.clone_first_appearance), [0.0, 1.0]
+    )
+
+
+def test_fit_dependent_without_clone_first_appearance_is_not_implemented():
+    with pytest.raises(NotImplementedError, match="tree"):
+        _model().fit(mode="dependent", n_restarts=1, random_seed=0)
 
 
 def test_fit_independent_populates_clonal_fractions():
@@ -151,14 +147,18 @@ def test_fit_rejects_unknown_mode():
 
 def test_results_summary_not_yet_implemented():
     model = _model()
-    results = model.fit(mode="dependent", n_restarts=2, random_seed=0)
+    results = model.fit(
+        mode="dependent", clone_first_appearance=FOUNDING, n_restarts=2, random_seed=0
+    )
     with pytest.raises(NotImplementedError):
         results.summary()
 
 
 def test_results_plot_not_yet_implemented():
     model = _model()
-    results = model.fit(mode="dependent", n_restarts=2, random_seed=0)
+    results = model.fit(
+        mode="dependent", clone_first_appearance=FOUNDING, n_restarts=2, random_seed=0
+    )
     with pytest.raises(NotImplementedError):
         results.plot()
 

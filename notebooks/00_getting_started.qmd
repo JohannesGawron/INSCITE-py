@@ -109,14 +109,22 @@ simulation.clonal_evolution.plot_fish(title="Ground Truth")
 Now we pretend we only observed `simulation.capp_data` (the simulated reads) and
 `simulation.structure` (the clonal genotype), and try to recover the clonal dynamics with
 `CappseqModel.fit(mode="dependent")` — the growth-rate model, the same one used to
-simulate the ground truth.
+simulate the ground truth. The dependent fit takes each clone's first appearance as an
+input (`clone_first_appearance`). For a tree, the model computes it from the data
+(`CappseqModel(..., single_cell_data=...).fit(mode="dependent", tree=...)`); a
+simulation has no tree, so we pass its ground truth.
 
 ```{python}
 #| label: fit
 #| echo: true
 
 model = CappseqModel(simulation.capp_data, simulation.structure)
-fitted_evolution, optimize_result = model.fit(mode="dependent", n_restarts=10, random_seed=42)
+fitted_evolution, optimize_result = model.fit(
+    mode="dependent",
+    clone_first_appearance=simulation.clonal_evolution.clone_first_appearance,
+    n_restarts=10,
+    random_seed=42,
+)
 
 print("Fit succeeded:", optimize_result.success)
 print("Fitted relative fitness:", fitted_evolution.relative_fitness)
@@ -241,19 +249,17 @@ Same recipe as before — `CappseqModel.fit()` with `mode="dependent"` and
 
 appearing_model = CappseqModel(appearing_simulation.capp_data, appearing_simulation.structure)
 appearing_fitted_dependent, appearing_dependent_result = appearing_model.fit(
-    mode="dependent", n_restarts=10, random_seed=42
+    mode="dependent",
+    clone_first_appearance=appearing_simulation.clonal_evolution.clone_first_appearance,
+    n_restarts=10,
+    random_seed=42,
 )
 
 print("Fit succeeded:", appearing_dependent_result.success)
 ```
 
-`CappseqModel._compute_clonal_first_appearance` is a heuristic, not a fit — it reads off
-the earliest pseudotime at which any of a clone's distinguishing variants have nonzero
-observed VAF. It can misfire when a variant happens to be shared with an
-already-present clone, since it can't tell which clone's presence is responsible for an
-observed read (see the comparison below). The growth-rate fit itself is still
-reasonable regardless (see the fitness values printed below vs. the true `[2.5, 1.0,
-0.7]`); it's specifically the appearance-time detection that's fooled here.
+The appearance times are again the ground truth, passed in, so this fit tests the
+fitness estimates alone (compare with the true `[2.5, 1.0, 0.7]`):
 
 ```{python}
 #| label: print-appearing-dependent-fitness
@@ -285,7 +291,7 @@ has no growth-rate model and thus no concept of an appearance time at all;
 #| echo: true
 
 print("Ground truth:            ", appearing_simulation.clonal_evolution.clone_first_appearance)
-print("Dependent-mode recovered: ", appearing_fitted_dependent.clone_first_appearance)
+print("Dependent-mode (input):   ", appearing_fitted_dependent.clone_first_appearance)
 print("Independent-mode (n/a):   ", appearing_fitted_independent.clone_first_appearance)
 ```
 

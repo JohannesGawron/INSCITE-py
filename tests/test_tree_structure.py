@@ -12,6 +12,19 @@ assignment, the share of assigned cells per clone.
 Variant sets (see the roadmap's "Variant sets"): the output has the variants that
 the tree and the source share, in the source's order. Tree variants the source
 lacks are dropped with a warning; source variants the tree lacks are left out.
+
+Clone first appearances for `fit(mode="dependent")` come in two steps, so an MCMC
+can do the expensive part once. `variant_first_appearance(capp_data,
+single_cell_data, variant_names, *, min_vaf=0.0, min_reads=0)` dates each variant,
+independent of any tree: 0 (the single-cell sample) if the single-cell data names
+it with coverage in at least one cell (so zero-coverage stubs from
+`reconcile_variants` don't count), else its first CAPP-seq detection
+(`CappseqData.masked_vaf`), else NaN (unsupported). `clone_first_appearance(tree,
+variant_dates)` then dates each node, in node order: the earliest date among the
+variants it introduces (`mutation_node == v`); inherited variants don't count. The
+root appears at 0. An unsupported variant in the tree is an error; excluded
+mutations are ignored. There is no parent constraint: a child may be dated before
+its parent.
 """
 
 import logging
@@ -24,12 +37,17 @@ import pytest
 from inscite_py.model import CappseqModel, SingleCellModel
 from inscite_py.sc_likelihood import ReadCountLikelihood
 from inscite_py.tree import Tree
-from inscite_py.tree_structure import TreeToStructure
+from inscite_py.tree_structure import (
+    TreeToStructure,
+    clone_first_appearance,
+    variant_first_appearance,
+)
 from inscite_py.types import (
     CappseqData,
     ClonalEvolution,
     ClonalStructure,
     SingleCellData,
+    reconcile_variants,
 )
 
 NAMES = ("chr1:100:C/T", "chr1:200:A/G", "chr1:300:G/A")
@@ -384,3 +402,252 @@ def test_the_structure_scores_like_one_built_from_matrices_in_cappseq_model():
 
     assert np.isfinite(float(result))
     assert float(result) == pytest.approx(float(expected))
+
+
+# ---------------------------------------------------------------------------
+# variant_first_appearance / clone_first_appearance: dating each clone by the
+# variants it introduces
+# ---------------------------------------------------------------------------
+
+TIMES = (0.0, 1.0, 2.0)
+OTHER = "chr9:900:T/C"  # a single-cell variant that isn't in the tree
+
+
+def _capp_reads(variant_alleles, pseudotimes=TIMES, depth=500) -> CappseqData:
+    """CAPP-seq data with the given supporting reads per variant (one value per
+    time point) and a constant depth. Variants are taken in the dict's order."""
+    times = {"pseudotime_points": list(pseudotimes)}
+    total = pd.DataFrame(
+        {**times, **{v: [depth] * len(pseudotimes) for v in variant_alleles}}
+    )
+    alt = pd.DataFrame({**times, **{v: list(r) for v, r in variant_alleles.items()}})
+    return CappseqData.from_matrices(total_alleles=total, variant_alleles=alt)
+
+
+def _sc_named(*variants, uncovered=()) -> SingleCellData:
+    """Single-cell data naming `variants` with coverage and `uncovered` with zero
+    depth in every cell (plus OTHER, so it is never empty). A variant counts as
+    present at time 0 if it is named and covered in at least one cell; the reads
+    themselves don't matter."""
+    names = [*variants, *uncovered, OTHER]
+    depth = [0 if name in uncovered else 20 for name in names]
+
+    def frame(row):
+        df = pd.DataFrame([row, row], columns=names)
+        df.insert(0, "cell_ids", ["cell0", "cell1"])
+        return df
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(depth), variant_alleles=frame([0] * len(names))
+    )
+
+
+def _appearance(tree, capp, sc=None, **kwargs) -> list[float]:
+    """Both steps: per-variant dates over the tree's variants, then per node."""
+    sc = _sc_named() if sc is None else sc
+    dates = variant_first_appearance(capp, sc, tree.variant_names, **kwargs)
+    return np.asarray(clone_first_appearance(tree, dates)).tolist()
+
+
+def test_variant_dates_come_from_single_cell_coverage_then_capp_seq():
+    """Per variant, independent of any tree: m0 is covered in the single cells (0,
+    although CAPP-seq first detects it at t=2), m1 is first detected by CAPP-seq at
+    t=1, m2 has neither (NaN)."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 0, 50], NAMES[1]: [0, 50, 50], NAMES[2]: [0, 0, 0]}
+    )
+    dates = variant_first_appearance(capp, _sc_named(NAMES[0]), NAMES)
+    np.testing.assert_array_equal(np.asarray(dates), [0.0, 1.0, np.nan])
+
+
+def test_variant_dates_computed_once_serve_every_tree():
+    """The per-variant dates don't depend on the tree, so one computation gives the
+    same clone dates as a fresh one for each of two different trees."""
+    capp = _capp_reads(
+        {NAMES[0]: [50, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 50, 50]}
+    )
+    sc = _sc_named()
+    dates = variant_first_appearance(capp, sc, NAMES)
+    other = Tree(parent=[-1, 0, 0], mutation_node=[1, 2, 2], variant_names=NAMES)
+
+    for tree in (_tree(), other):
+        assert np.asarray(clone_first_appearance(tree, dates)).tolist() == (
+            _appearance(tree, capp, sc)
+        )
+    assert _appearance(other, capp, sc) == [0.0, 0.0, 1.0]
+
+
+def test_a_clone_is_dated_by_its_own_variants_not_by_inherited_ones():
+    """The reported bug: node 2 inherits m0, detected from t=0, but its own m1 is
+    first detected at t=2. Dating by every carried variant gives 0; dating by the
+    variants node 2 introduces gives 2."""
+    capp = _capp_reads(
+        {NAMES[0]: [50, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 50, 50]}
+    )
+    assert _appearance(_tree(), capp) == [0.0, 0.0, 2.0, 1.0]
+
+
+def test_a_clone_with_several_own_variants_takes_the_earliest_detection():
+    """root -> 1 [m0, m1] -> 2 [m2]: m0 first at t=2, m1 first at t=1."""
+    tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 1, 2], variant_names=NAMES)
+    capp = _capp_reads(
+        {NAMES[0]: [0, 0, 50], NAMES[1]: [0, 50, 50], NAMES[2]: [0, 0, 50]}
+    )
+    assert _appearance(tree, capp) == [0.0, 1.0, 2.0]
+
+
+def test_a_child_detected_before_its_parent_keeps_its_own_date():
+    """No parent constraint (user decision, 2026-12-18; to be handled in the tree
+    search later): node 1's m0 first at t=2, its child node 2's m1 first at t=1."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 0, 50], NAMES[1]: [0, 50, 50], NAMES[2]: [50, 50, 50]}
+    )
+    assert _appearance(_tree(), capp) == [0.0, 2.0, 1.0, 0.0]
+
+
+def test_a_variant_named_in_the_single_cell_data_dates_its_clone_to_time_zero():
+    """The single-cell sample is time 0 (user decision, 2026-12-18). m1 is named in
+    the single-cell data, so node 2 appears at 0, although CAPP-seq first detects
+    m1 at t=2. Its parent node 1 (m0, CAPP-seq only, t=1) is unaffected."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 0, 50]}
+    )
+    assert _appearance(_tree(), capp, _sc_named(NAMES[1])) == [0.0, 1.0, 0.0, 2.0]
+
+
+def test_a_variant_only_in_the_single_cell_data_dates_its_clone_to_time_zero():
+    """m1 (node 2's only variant) is not on the CAPP-seq panel but is named in the
+    single-cell data."""
+    capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[2]: [0, 0, 50]})
+    assert _appearance(_tree(), capp, _sc_named(NAMES[1])) == [0.0, 1.0, 0.0, 2.0]
+
+
+def test_a_single_cell_variant_without_coverage_does_not_count():
+    """m1 is named in the single-cell data but has zero depth in every cell (as
+    after padding by reconcile_variants), so it neither dates node 2 to time 0 nor
+    supports it: node 2 keeps its CAPP-seq date (t=2)."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 0, 50]}
+    )
+    sc = _sc_named(uncovered=[NAMES[1]])
+    assert _appearance(_tree(), capp, sc) == [0.0, 1.0, 2.0, 2.0]
+
+
+def test_an_uncovered_single_cell_variant_is_no_support():
+    """m1: on the CAPP-seq panel but never detected, and named in the single-cell
+    data without coverage. That is no support, so it is an error."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 0], NAMES[2]: [0, 0, 50]}
+    )
+    with pytest.raises(ValueError, match=NAMES[1]):
+        _appearance(_tree(), capp, _sc_named(uncovered=[NAMES[1]]))
+
+
+def test_reconcile_variants_does_not_change_the_dates():
+    """reconcile_variants pads the single-cell data with zero-coverage stubs for
+    the CAPP-seq-only variants (m1, m2) and CAPP-seq with zero depth for the
+    single-cell-only one (OTHER). The dates must be the same as without it."""
+    capp = _capp_reads(
+        {NAMES[0]: [50, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 50, 50]}
+    )
+    sc = _sc_named(NAMES[0])
+    expected = _appearance(_tree(), capp, sc)
+
+    reconciled_capp, reconciled_sc = reconcile_variants(capp, sc)
+
+    assert set(reconciled_sc.variant_names) >= set(NAMES)  # the stubs are there
+    assert _appearance(_tree(), reconciled_capp, reconciled_sc) == expected
+    assert expected == [0.0, 0.0, 2.0, 1.0]
+
+
+def test_rejects_a_tree_variant_on_the_capp_seq_panel_but_never_detected():
+    """Every tree variant must be supported by data (user decision, 2026-12-18):
+    m1 is on the CAPP-seq panel, never detected there, and not in the single-cell
+    data."""
+    capp = _capp_reads(
+        {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 0], NAMES[2]: [0, 0, 50]}
+    )
+    with pytest.raises(ValueError, match=NAMES[1]):
+        _appearance(_tree(), capp, _sc_named())
+
+
+def test_rejects_a_tree_variant_on_neither_panel():
+    capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[2]: [0, 0, 50]})
+    with pytest.raises(ValueError, match=NAMES[1]):
+        _appearance(_tree(), capp, _sc_named())
+
+
+def test_the_root_appears_at_time_zero_even_if_its_variants_are_detected_later():
+    """The root is healthy tissue and the reference clone; a mutated root's
+    variants (here m2, first detected at t=2) don't date it."""
+    tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 2, 0], variant_names=NAMES)
+    capp = _capp_reads(
+        {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 0, 50]}
+    )
+    assert _appearance(tree, capp) == [0.0, 1.0, 2.0]
+
+
+def test_an_excluded_mutation_dates_no_clone_and_needs_no_support():
+    """m2 is excluded (-1): it must not date any node, in particular not the last
+    one (index -1), and it is not part of the tree, so it needs no support (it is
+    on neither panel here)."""
+    tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 2, -1], variant_names=NAMES)
+    capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 50]})
+    assert _appearance(tree, capp) == [0.0, 1.0, 2.0]
+
+
+def test_the_result_does_not_depend_on_the_capp_seq_variant_order():
+    reads = {NAMES[0]: [50, 50, 50], NAMES[1]: [0, 0, 50], NAMES[2]: [0, 50, 50]}
+    reordered = {name: reads[name] for name in reversed(NAMES)}
+    assert _appearance(_tree(), _capp_reads(reordered)) == [0.0, 0.0, 2.0, 1.0]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_node_2"),
+    [({}, 0.0), ({"min_vaf": 0.01}, 2.0), ({"min_reads": 2}, 2.0)],
+)
+def test_detection_thresholds_decide_whether_a_stray_read_counts(
+    kwargs, expected_node_2
+):
+    """m1 has one stray read at t=0 (1/500 = 0.002) and a real detection at t=2.
+    The thresholds go to CappseqData.masked_vaf."""
+    capp = _capp_reads(
+        {NAMES[0]: [50, 50, 50], NAMES[1]: [1, 0, 50], NAMES[2]: [0, 50, 50]}
+    )
+    assert _appearance(_tree(), capp, **kwargs)[2] == expected_node_2
+
+
+def test_rejects_capp_seq_data_without_time_zero():
+    """Time 0 (the single-cell sample) must be a CAPP-seq time point, because the
+    growth model only lets clones appear at observed pseudotimes."""
+    capp = _capp_reads(
+        {NAMES[0]: [50, 50], NAMES[1]: [0, 50], NAMES[2]: [0, 50]},
+        pseudotimes=(1.0, 2.0),
+    )
+    with pytest.raises(ValueError, match="0"):
+        variant_first_appearance(capp, _sc_named(), NAMES)
+
+
+def test_the_dates_line_up_with_the_converted_structures_clones():
+    """One date per node, in node order, so it can go straight into
+    fit(mode="dependent") on TreeToStructure's output (node v is row v)."""
+    capp = _capp_reads(
+        {NAMES[0]: [20, 60, 120], NAMES[1]: [0, 0, 40], NAMES[2]: [0, 30, 30]}
+    )
+    tree = _tree()
+    appearance = clone_first_appearance(
+        tree, variant_first_appearance(capp, _sc_named(), tree.variant_names)
+    )
+    model = CappseqModel(capp_data=capp, structure=TreeToStructure(capp)(tree))
+
+    evolution, result = model.fit(
+        mode="dependent",
+        clone_first_appearance=appearance,
+        n_restarts=2,
+        random_seed=0,
+    )
+
+    assert np.isfinite(result.fun)
+    np.testing.assert_array_equal(
+        np.asarray(evolution.clone_first_appearance), [0.0, 0.0, 2.0, 1.0]
+    )

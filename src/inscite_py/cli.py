@@ -8,7 +8,9 @@ Usage:
         capp_total_alleles_path=..., capp_variant_alleles_path=...,
         structure_total_alleles_path=..., structure_variant_alleles_path=...,
     )
-    results = model.fit(mode="dependent", fix_initial_timepoint=True)
+    results = model.fit(
+        mode="dependent", fix_initial_timepoint=True, clone_first_appearance=...
+    )
     results.clonal_evolution.relative_fitness
     results.neg_log_likelihood
 
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import jax.numpy as jnp
 import pandas as pd
 import polars as pl
 from scipy.optimize import OptimizeResult
@@ -168,8 +171,7 @@ class Inscite:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
-        min_vaf: float = 0.0,
-        min_reads: int = 0,
+        clone_first_appearance: jnp.ndarray | None = None,
     ) -> InsciteResults:
         """Fit clonal dynamics to `capp_data`'s observed reads, against `structure`
         (fixed). Delegates to `CappseqModel.fit` — see its docstring for `mode`/
@@ -180,8 +182,11 @@ class Inscite:
             fix_initial_timepoint: See `CappseqModel.fit`.
             n_restarts: Number of random restarts (see `CappseqModel.fit`).
             random_seed: Random seed for the restarts.
-            min_vaf: `mode="dependent"` only (see `CappseqModel.fit`).
-            min_reads: `mode="dependent"` only (see `CappseqModel.fit`).
+            clone_first_appearance: `mode="dependent"` only, required there: each
+                clone's first-appearance pseudotime (see `CappseqModel.fit`).
+                Computing it here for a structure without a tree isn't
+                implemented; without it the dependent fit raises
+                `NotImplementedError`.
 
         Returns:
             An immutable `InsciteResults` snapshot of this fit.
@@ -193,8 +198,7 @@ class Inscite:
             fix_initial_timepoint=fix_initial_timepoint,
             n_restarts=n_restarts,
             random_seed=random_seed,
-            min_vaf=min_vaf,
-            min_reads=min_reads,
+            clone_first_appearance=clone_first_appearance,
         )
         return InsciteResults(
             model=self,
