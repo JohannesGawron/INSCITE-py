@@ -234,6 +234,79 @@ def test_mutated_root_with_clone_0_founding_gives_a_finite_fit():
 
 
 # ---------------------------------------------------------------------------
+# fit(mode="dependent"): fitted appearance fractions
+#
+# Each clone that appears after the first time point gets one free parameter, its
+# fraction at its appearance time (ClonalEvolution.appearance_fraction, see
+# tests/test_growth.py), fitted with the fitness (and, unless fixed, the initial
+# fractions). Founding clones keep initial_condition; their entries are NaN.
+# ---------------------------------------------------------------------------
+
+SEED_TIMES = (0.0, 1.0, 2.0, 3.0)
+TRUE_FITNESS = 1.6
+TRUE_SEED = 0.15
+
+
+def _seeded_clone_model() -> CappseqModel:
+    """Clone 1 (carrying VARIANTS[0], heterozygous) appears at t=1 with fraction
+    0.15 and fitness 1.6; reads are the expected counts at depth 4,000, rounded."""
+    fraction = [0.0, TRUE_SEED]
+    for _ in SEED_TIMES[2:]:
+        grown = fraction[-1] * TRUE_FITNESS
+        fraction.append(grown / (1.0 - fraction[-1] + grown))
+    depth = 4_000
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(SEED_TIMES),
+                VARIANTS[0]: [depth] * 4,
+                VARIANTS[1]: [depth] * 4,
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(SEED_TIMES),
+                VARIANTS[0]: [round(depth * f / 2) for f in fraction],
+                VARIANTS[1]: [0] * 4,
+            }
+        ),
+    )
+    clones = {"clone_ids": ["c0", "c1"], "relative_proportions": [1.0, 0.0]}
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [2, 2], VARIANTS[1]: [2, 2]}
+        ),
+        variant_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [0, 1], VARIANTS[1]: [0, 0]}
+        ),
+    )
+    return CappseqModel(capp_data=capp, structure=structure)
+
+
+@pytest.mark.parametrize("fix_initial_timepoint", [True, False])
+def test_fit_dependent_recovers_the_appearance_fraction(fix_initial_timepoint):
+    """Noise-free reads: the fit recovers the seed of the clone appearing at t=1
+    and its fitness. With the old constant seed (1e-3) it could not reach the
+    observed fraction 0.15 at t=1."""
+    evolution, _ = _seeded_clone_model().fit(
+        mode="dependent",
+        clone_first_appearance=jnp.array([0.0, 1.0]),
+        fix_initial_timepoint=fix_initial_timepoint,
+        n_restarts=3,
+        random_seed=0,
+    )
+    seeds = np.asarray(evolution.appearance_fraction)
+    assert np.isnan(seeds[0])
+    assert seeds[1] == pytest.approx(TRUE_SEED, abs=2e-3)
+    assert float(evolution.relative_fitness[0]) == pytest.approx(TRUE_FITNESS, rel=1e-2)
+
+
+def test_fit_dependent_with_founding_clones_only_has_no_appearance_fractions():
+    evolution, _ = _fit_dependent(_model(), [0.0, 0.0])
+    assert np.isnan(np.asarray(evolution.appearance_fraction)).all()
+
+
+# ---------------------------------------------------------------------------
 # fit(mode="dependent", tree=...): dates computed by the model
 #
 # With single_cell_data, CappseqModel dates every variant once, at creation

@@ -17,6 +17,9 @@
   the CAPP-seq binomial log-likelihood (as in `CappseqModel`), maximised over
   free clone fractions at each time point (no growth model). The maximiser is
   `profile_clone_fractions`; its tests check the maximum, not how it is found.
+- `DependentCappseqTreeScore(capp_data, single_cell_data, variant_names)` scores a
+  tree by the dependent (growth-model) CAPP-seq fit on it, with the clones dated
+  from the tree (variants dated once, at construction); cached by tree, fixed seed.
 - `CombinedScore` is a weighted sum of scores.
 - `MutationTreeMCMC` accepts a proposal with
   `log alpha = (score_new - score_old) / T + (prior_new - prior_old) + log_hastings`
@@ -608,6 +611,191 @@ def test_combined_score_is_the_weighted_sum_and_updates_each_term():
 def test_combined_score_rejects_mismatched_weights():
     with pytest.raises(ValueError, match="weights"):
         CombinedScore(terms=[_ToyScore()], weights=[1.0, 2.0])
+
+
+# ---------------------------------------------------------------------------
+# CAPP-seq score: dependent (growth-model) fit
+#
+# DependentCappseqTreeScore(capp_data, single_cell_data, variant_names, *,
+# min_vaf=0.0, min_reads=0, n_restarts=1, random_seed=0, cache_size=128) scores a
+# tree by the dependent CAPP-seq fit: -nll of CappseqModel(...).fit(
+# mode="dependent", fix_initial_timepoint=False) on the tree's structure
+# (TreeToStructure over the CAPP-seq data), with the clones dated from the tree.
+# The variants are dated once, at construction (variant_first_appearance); each
+# tree only groups the dates by node (clone_first_appearance). Fixed seed and a
+# cache by tree make the score a deterministic function of the tree.
+# ---------------------------------------------------------------------------
+
+DEP_NAMES = ("chr1:100:C/T", "chr1:200:A/G", "chr1:300:G/A")
+DEP_TIMES = (0.0, 1.0, 2.0)
+
+
+def _dep_tree() -> Tree:
+    """root -> 1 [m0] -> 2 [m1]; 3 [m2] under the root."""
+    return Tree(parent=[-1, 0, 1, 0], mutation_node=[1, 2, 3], variant_names=DEP_NAMES)
+
+
+def _dep_capp(
+    extra: str | None = None, m2_reads=(0, 0, 80), times=DEP_TIMES
+) -> CappseqData:
+    """m0 detected from t=0, m1 from t=1, m2 from t=2 (all at depth 4000); with
+    ``extra``, one more variant the trees don't carry."""
+    alt = {
+        DEP_NAMES[0]: [300, 350, 400],
+        DEP_NAMES[1]: [0, 60, 150],
+        DEP_NAMES[2]: list(m2_reads),
+    }
+    if extra is not None:
+        alt[extra] = [100, 100, 100]
+    times = {"pseudotime_points": list(times)}
+    return CappseqData.from_matrices(
+        total_alleles=pd.DataFrame({**times, **{n: [4000] * 3 for n in alt}}),
+        variant_alleles=pd.DataFrame({**times, **alt}),
+    )
+
+
+def _dep_sc(*covered: str) -> SingleCellData:
+    """Single-cell data covering ``covered`` (depth 20 in two cells)."""
+    names = list(covered) or ["chr9:900:T/C"]
+
+    def frame(value):
+        df = pd.DataFrame([[value] * len(names)] * 2, columns=names)
+        df.insert(0, "cell_ids", ["cell0", "cell1"])
+        return df
+
+    return SingleCellData.from_matrices(
+        total_alleles=frame(20), variant_alleles=frame(0)
+    )
+
+
+def _dep_score(capp=None, sc=None, **kwargs):
+    from inscite_py.tree_search import DependentCappseqTreeScore
+
+    return DependentCappseqTreeScore(
+        _dep_capp() if capp is None else capp,
+        _dep_sc(DEP_NAMES[0]) if sc is None else sc,
+        DEP_NAMES,
+        **kwargs,
+    )
+
+
+def _reference_dependent_fit(tree, capp, appearance, n_restarts=1, random_seed=0):
+    structure = TreeToStructure(capp)(tree)
+    _, result = CappseqModel(capp, structure).fit(
+        mode="dependent",
+        fix_initial_timepoint=False,
+        clone_first_appearance=jnp.asarray(appearance),
+        n_restarts=n_restarts,
+        random_seed=random_seed,
+    )
+    return -float(result.fun)
+
+
+def test_dependent_score_is_minus_the_dependent_fits_negative_log_likelihood():
+    """m0 is covered in the single cells (date 0); m1 and m2 are dated by their
+    first CAPP-seq detection (1 and 2). Node dates: [0, 0, 1, 2]."""
+    tree = _dep_tree()
+    expected = _reference_dependent_fit(tree, _dep_capp(), [0.0, 0.0, 1.0, 2.0])
+    assert _dep_score()(tree) == pytest.approx(expected, rel=1e-9)
+
+
+def test_dependent_score_uses_the_detection_thresholds():
+    """With min_reads=100, m1 is first detected at t=2 (60 < 100 at t=1) and m2
+    never (80 < 100): m2 can then only be excluded from the tree."""
+    tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 2, -1], variant_names=DEP_NAMES)
+    expected = _reference_dependent_fit(tree, _dep_capp(), [0.0, 0.0, 2.0])
+    assert _dep_score(min_reads=100)(tree) == pytest.approx(expected, rel=1e-9)
+    with pytest.raises(ValueError, match=DEP_NAMES[2]):
+        _dep_score(min_reads=100)(_dep_tree())
+
+
+def test_dependent_score_passes_restarts_and_seed_to_the_fit():
+    tree = _dep_tree()
+    expected = _reference_dependent_fit(
+        tree, _dep_capp(), [0.0, 0.0, 1.0, 2.0], n_restarts=3, random_seed=7
+    )
+    score = _dep_score(n_restarts=3, random_seed=7)
+    assert score(tree) == pytest.approx(expected, rel=1e-9)
+
+
+def test_dependent_score_is_a_deterministic_function_of_the_tree():
+    tree = _dep_tree()
+    assert _dep_score(cache_size=0)(tree) == _dep_score(cache_size=0)(tree)
+
+
+def test_dependent_score_dates_the_variants_once_at_construction(monkeypatch):
+    import inscite_py.tree_search as tree_search_module
+
+    calls = []
+    original = tree_search_module.variant_first_appearance
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tree_search_module, "variant_first_appearance", counting)
+    score = _dep_score(cache_size=0)
+    assert len(calls) == 1
+    score(_dep_tree())
+    score(Tree(parent=[-1, 0, 0], mutation_node=[1, 2, 2], variant_names=DEP_NAMES))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("cache_size", "expected_fits"), [(128, 1), (0, 2)])
+def test_dependent_score_caches_fits_by_tree(monkeypatch, cache_size, expected_fits):
+    calls = []
+    original = CappseqModel.fit
+
+    def counting(self, *args, **kwargs):
+        calls.append(1)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(CappseqModel, "fit", counting)
+    score = _dep_score(cache_size=cache_size)
+    first = score(_dep_tree())
+    assert score(_dep_tree()) == first
+    assert len(calls) == expected_fits
+
+
+def test_dependent_score_incremental_interface_matches_the_full_score():
+    score = _dep_score()
+    tree = _dep_tree()
+    other = Tree(parent=[-1, 0, 0], mutation_node=[1, 2, 2], variant_names=DEP_NAMES)
+    value, state = score.initial(tree)
+    assert value == score(tree)
+    proposal = Proposal(
+        tree=other, log_q_forward=0.0, log_q_reverse=0.0, changed_nodes=np.array([1])
+    )
+    proposed, _ = score.updated(state, proposal)
+    assert proposed == score(other)
+
+
+def test_dependent_score_ignores_cappseq_variants_the_trees_lack():
+    tree = _dep_tree()
+    with_extra = _dep_score(capp=_dep_capp(extra="chr2:500:T/G"))
+    assert with_extra(tree) == pytest.approx(_dep_score()(tree), rel=1e-9)
+
+
+def test_dependent_score_raises_for_a_tree_variant_unsupported_by_data():
+    """m2 is neither covered in the single cells nor detected by CAPP-seq."""
+    with pytest.raises(ValueError, match=DEP_NAMES[2]):
+        _dep_score(capp=_dep_capp(m2_reads=(0, 0, 0)))(_dep_tree())
+
+
+def test_dependent_score_needs_cappseq_time_zero():
+    with pytest.raises(ValueError, match="0"):
+        _dep_score(capp=_dep_capp(times=(1.0, 2.0, 3.0)))
+
+
+def test_dependent_score_rejects_a_tree_over_other_variants():
+    other = Tree(parent=[-1, 0], mutation_node=[1, 1, 1], variant_names=DEP_NAMES[::-1])
+    with pytest.raises(ValueError, match="variant_names"):
+        _dep_score()(other)
+
+
+def test_dependent_score_rejects_a_negative_cache_size():
+    with pytest.raises(ValueError, match="cache_size"):
+        _dep_score(cache_size=-1)
 
 
 # ---------------------------------------------------------------------------

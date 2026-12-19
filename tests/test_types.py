@@ -998,6 +998,48 @@ def test_clonal_evolution_accepts_matching_initial_condition_shape():
     )
 
 
+def _evolution_with_appearance_fraction(
+    appearance_fraction, appearance=(0.0, 1.0, 1.0)
+):
+    return ClonalEvolution(
+        relative_fitness=np.array([1.5, 2.0]),
+        initial_condition=np.array([1.0, 0.0, 0.0]),
+        clone_first_appearance=np.array(appearance),
+        appearance_fraction=np.array(appearance_fraction),
+    )
+
+
+def test_clonal_evolution_rejects_appearance_fraction_shape_mismatch():
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.1])
+
+
+def test_clonal_evolution_ignores_appearance_fraction_of_founding_clones():
+    """Founding clones start with initial_condition; their entries become NaN."""
+    evolution = _evolution_with_appearance_fraction([0.3, 0.1, 0.2])
+    np.testing.assert_array_equal(
+        np.isnan(np.asarray(evolution.appearance_fraction)), [True, False, False]
+    )
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0, -0.1, np.nan])
+def test_clonal_evolution_rejects_appearance_fraction_outside_0_1(value):
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.1, value])
+
+
+def test_clonal_evolution_rejects_appearance_fractions_summing_to_1_at_one_time():
+    """Clones 1 and 2 both appear at t=1: their seeds must leave room for the
+    clones already present."""
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.6, 0.4])
+
+
+def test_clonal_evolution_accepts_appearance_fractions_at_different_times():
+    """The sum limit applies per appearance time, not over all clones."""
+    _evolution_with_appearance_fraction([np.nan, 0.6, 0.5], appearance=(0.0, 1.0, 2.0))
+
+
 def test_clonal_evolution_allows_all_fields_none():
     """Every field is optional — which ones are set depends on which CappseqModel fit
     mode this is for (see ClonalEvolution's docstring); an all-None instance itself

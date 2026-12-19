@@ -248,6 +248,26 @@ class SingleCellModel:
         return mcmc.run(initial_tree, rng=rng)
 
 
+# Starting value of each appearing clone's fraction at its appearance time.
+_INITIAL_APPEARANCE_FRACTION_GUESS = 0.05
+
+
+def _entering_fractions_constraint(indices: np.ndarray) -> dict:
+    """scipy inequality-constraint dict: the appearance fractions at ``indices``
+    (clones appearing at the same time) sum to less than 1."""
+    index = jnp.asarray(indices)
+
+    def constraint_fun(params):
+        """Room left for the clones already present (must stay positive)."""
+        return 1.0 - 1e-6 - jnp.sum(params[index])
+
+    def constraint_jac(params):
+        """-1 on ``indices``, 0 elsewhere."""
+        return jnp.zeros_like(params).at[index].set(-1.0)
+
+    return {"type": "ineq", "fun": constraint_fun, "jac": constraint_jac}
+
+
 # Moves that change the number of nodes (by name, so custom moves can opt in).
 _SIZE_CHANGING_MOVES = frozenset({"split_node", "merge_nodes"})
 
@@ -585,6 +605,9 @@ class CappseqModel:
                 (`mode="independent"`) or `initial_condition` (`mode="dependent"`) are held
                 fixed at `structure`'s own `relative_proportions` (its scDNA-derived genotype
                 proportions) rather than optimized. If False, they're free parameters too.
+                In `mode="dependent"`, each clone appearing after the first time point
+                has one more free parameter either way: its fraction at its appearance
+                time (`ClonalEvolution.appearance_fraction`).
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
             clone_first_appearance: `mode="dependent"` only, required there: each
@@ -722,13 +745,15 @@ class CappseqModel:
         n_restarts: int,
         random_seed: int | None,
     ):
-        """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free)
-        and `initial_condition` (free unless `fix_initial_timepoint`) against
-        `binomial_objective`, with `clone_first_appearance` held fixed throughout.
+        """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free),
+        `initial_condition` (free unless `fix_initial_timepoint`) and each appearing
+        clone's `appearance_fraction` (always free) against `binomial_objective`, with
+        `clone_first_appearance` held fixed throughout.
 
         Builds a flat optimizer parameter vector, an `objective`/`unpack` closure pair
-        matching that layout (differing depending on `fix_initial_timepoint`), and hands
-        them to `_optimize_parameters`.
+        matching that layout (with or without the `initial_condition` block), and hands
+        them to `_optimize_parameters`. Fractions of clones appearing at the same time
+        are constrained to sum to less than 1.
 
         Args:
             fix_initial_timepoint: If True, `initial_condition` is fixed at `structure`'s
@@ -746,76 +771,72 @@ class CappseqModel:
         pseudotimes = jnp.asarray(
             self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
         )
-
-        if fix_initial_timepoint:
-            # Only relative_fitness (n_clones - 1,) is free; initial_condition is fixed at
-            # structure's own relative_proportions — same convention as _fit_independent's
-            # fixed t0, and matching plot_fish.setup_ctDNA_model's fitness-model,
-            # fixed_ic is not None branch.
-            fixed_ic = jnp.asarray(
+        appearance = np.asarray(clone_first_appearance)
+        appearing = np.flatnonzero(appearance > appearance.min())
+        n_fitness = n_clones - 1
+        # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,;
+        # absent if fixed), appearance_fraction of the appearing clones].
+        # initial_condition's layout matches plot_fish.setup_ctDNA_model's fitness model.
+        n_initial = 0 if fix_initial_timepoint else n_clones
+        seeds_start = n_fitness + n_initial
+        # Fixed initial_condition: structure's own relative_proportions, same convention
+        # as _fit_independent's fixed t0.
+        fixed_ic = (
+            jnp.asarray(
                 self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy()
             )
+            if fix_initial_timepoint
+            else None
+        )
 
-            def objective(params: jnp.ndarray) -> jax.Array:
-                """`binomial_objective` with `params` as `relative_fitness` and
-                `initial_condition` fixed at `fixed_ic`."""
-                evolution = ClonalEvolution(
-                    relative_fitness=params,
-                    initial_condition=fixed_ic,
-                    clone_first_appearance=clone_first_appearance,
-                )
-                return self.binomial_objective(evolution)
-
-            def unpack(params: jnp.ndarray) -> ClonalEvolution:
-                """The optimizer's flat `params` (= `relative_fitness`), rebuilt into a
-                full `ClonalEvolution` with `initial_condition` fixed at `fixed_ic`."""
-                return ClonalEvolution(
-                    relative_fitness=params,
-                    initial_condition=fixed_ic,
-                    clone_first_appearance=clone_first_appearance,
-                    pseudotime_points=pseudotimes,
-                )
-
-            objective_and_grad = jax.value_and_grad(objective)
-            initial_guess = np.ones(n_clones - 1)
-            bounds = [(0.5, 2.0)] * (n_clones - 1)
-            constraints = None
-        else:
-            # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,)],
-            # same layout as plot_fish.setup_ctDNA_model's fitness-model, fixed_ic=None branch.
-            def objective(params: jnp.ndarray) -> jax.Array:
-                """`binomial_objective` with `params` split into a leading
-                `relative_fitness` block and a trailing `initial_condition` block."""
-                evolution = ClonalEvolution(
-                    relative_fitness=params[: n_clones - 1],
-                    initial_condition=params[n_clones - 1 :],
-                    clone_first_appearance=clone_first_appearance,
-                )
-                return self.binomial_objective(evolution)
-
-            def unpack(params: jnp.ndarray) -> ClonalEvolution:
-                """The optimizer's flat `params` (= `relative_fitness` then
-                `initial_condition`), rebuilt into a full `ClonalEvolution`."""
-                return ClonalEvolution(
-                    relative_fitness=params[: n_clones - 1],
-                    initial_condition=params[n_clones - 1 :],
-                    clone_first_appearance=clone_first_appearance,
-                    pseudotime_points=pseudotimes,
-                )
-
-            objective_and_grad = jax.value_and_grad(objective)
-            initial_guess = np.concatenate(
-                [np.ones(n_clones - 1), np.full(n_clones, 1.0 / n_clones)]
+        def evolution_of(params: jnp.ndarray, **extra) -> ClonalEvolution:
+            """The flat optimizer ``params`` as a `ClonalEvolution`."""
+            initial = (
+                fixed_ic if fixed_ic is not None else params[n_fitness:seeds_start]
             )
-            bounds = [(0.5, 2.0)] * (n_clones - 1) + [(1e-6, 1.0)] * n_clones
+            seeds = jnp.zeros(n_clones).at[appearing].set(params[seeds_start:])
+            return ClonalEvolution(
+                relative_fitness=params[:n_fitness],
+                initial_condition=initial,
+                clone_first_appearance=clone_first_appearance,
+                appearance_fraction=seeds,
+                **extra,
+            )
 
-            constraints = [self._simplex_constraint(n_clones - 1, 2 * n_clones - 1)]
+        def objective(params: jnp.ndarray) -> jax.Array:
+            """`binomial_objective` of the evolution ``params`` describe."""
+            return self.binomial_objective(evolution_of(params))
+
+        def unpack(params: jnp.ndarray) -> ClonalEvolution:
+            """The fitted evolution, with the observed pseudotimes attached."""
+            return evolution_of(params, pseudotime_points=pseudotimes)
+
+        objective_and_grad = jax.value_and_grad(objective)
+        initial_guess = np.concatenate(
+            [
+                np.ones(n_fitness),
+                np.full(n_initial, 1.0 / n_clones),
+                np.full(len(appearing), _INITIAL_APPEARANCE_FRACTION_GUESS),
+            ]
+        )
+        bounds = (
+            [(0.5, 2.0)] * n_fitness
+            + [(1e-6, 1.0)] * n_initial
+            + [(1e-6, 1.0 - 1e-6)] * len(appearing)
+        )
+        constraints = []
+        if not fix_initial_timepoint:
+            constraints.append(self._simplex_constraint(n_fitness, seeds_start))
+        for time in np.unique(appearance[appearing]):
+            together = seeds_start + np.flatnonzero(appearance[appearing] == time)
+            if len(together) > 1:
+                constraints.append(_entering_fractions_constraint(together))
 
         result = _optimize_parameters(
             objective_and_grad,
             initial_guess,
             bounds,
-            constraints,
+            constraints or None,
             n_restarts=n_restarts,
             random_seed=random_seed,
         )

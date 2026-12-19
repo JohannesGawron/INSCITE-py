@@ -258,8 +258,11 @@ appearing_fitted_dependent, appearing_dependent_result = appearing_model.fit(
 print("Fit succeeded:", appearing_dependent_result.success)
 ```
 
-The appearance times are again the ground truth, passed in, so this fit tests the
-fitness estimates alone (compare with the true `[2.5, 1.0, 0.7]`):
+The appearance times are again the ground truth, passed in. Besides the fitness
+(compare with the true `[2.5, 1.0, 0.7]`), the fit estimates each appearing clone's
+fraction at its appearance time (`appearance_fraction`; NaN for founding clones). The
+simulation seeds every appearing clone at about 0.001
+(`growth.INITIAL_CLONE_FREQUENCY`):
 
 ```{python}
 #| label: print-appearing-dependent-fitness
@@ -267,6 +270,7 @@ fitness estimates alone (compare with the true `[2.5, 1.0, 0.7]`):
 
 print("True relative fitness:", appearing_simulation.clonal_evolution.relative_fitness)
 print("Fitted relative fitness:", appearing_fitted_dependent.relative_fitness)
+print("Fitted appearance fractions:", appearing_fitted_dependent.appearance_fraction)
 ```
 
 ```{python}

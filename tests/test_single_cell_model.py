@@ -6,7 +6,10 @@ about the same cells, passes `log_lik`/`cell_log_lik` through to the
 likelihood, assigns cells to tree nodes (`assign_cells_by_max_posterior`,
 directly on a `Tree`), and runs the tree search (`search_tree`). With CAPP-seq
 data, `search_tree` scores every proposed tree on both data sets: single-cell
-log-likelihood + `cappseq_weight` x `CappseqTreeScore`.
+log-likelihood + `cappseq_weight` x the CAPP-seq score: `CappseqTreeScore`
+(profiled free fractions, `cappseq_score="profiled"`, the default) or
+`DependentCappseqTreeScore` (the dependent growth-model fit,
+`cappseq_score="dependent"`).
 
 With `max_subclones`, `search_tree` lets the number of nodes vary: it adds the
 split and merge moves (`MoveSet.default(split_merge=True)`) and uses
@@ -321,6 +324,72 @@ def test_search_tree_is_driven_by_the_cappseq_data_when_cells_carry_no_reads():
     )
 
     assert cappseq(result.best_tree) == pytest.approx(best_possible, abs=1e-6)
+
+
+def test_search_tree_with_the_dependent_cappseq_score_runs_the_mcmc_on_it():
+    """cappseq_score="dependent": identical to running `MutationTreeMCMC` on
+    `CombinedScore` of the single-cell score and a `DependentCappseqTreeScore` (the
+    model's single-cell data, the start tree's variants, default settings)."""
+    from inscite_py.tree_search import DependentCappseqTreeScore
+
+    model, capp = _model(), _capp_data()
+    start = Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
+
+    result = model.search_tree(
+        start,
+        n_iterations=15,
+        rng=np.random.default_rng(4),
+        capp_data=capp,
+        cappseq_weight=0.5,
+        cappseq_score="dependent",
+    )
+    direct = MutationTreeMCMC(
+        score=CombinedScore(
+            terms=[
+                SingleCellTreeScore(model.likelihood),
+                DependentCappseqTreeScore(capp, model.single_cell_data, NAMES),
+            ],
+            weights=[1.0, 0.5],
+        ),
+        moves=MoveSet.default(),
+        n_iterations=15,
+    ).run(start, rng=np.random.default_rng(4))
+
+    np.testing.assert_allclose(result.trace, direct.trace)
+    assert result.best_tree.as_key() == direct.best_tree.as_key()
+
+
+def test_search_tree_profiled_is_the_default_cappseq_score():
+    model, capp = _model(), _capp_data()
+    start = Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
+    kwargs = {"n_iterations": 50, "capp_data": capp}
+
+    default = model.search_tree(start, rng=np.random.default_rng(4), **kwargs)
+    profiled = model.search_tree(
+        start, rng=np.random.default_rng(4), cappseq_score="profiled", **kwargs
+    )
+    np.testing.assert_allclose(default.trace, profiled.trace)
+
+
+def test_search_tree_rejects_an_unknown_cappseq_score():
+    with pytest.raises(ValueError, match="cappseq_score"):
+        _model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            capp_data=_capp_data(),
+            cappseq_score="growth",
+        )
+
+
+def test_search_tree_rejects_a_cappseq_score_without_cappseq_data():
+    with pytest.raises(ValueError, match="capp_data"):
+        _model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            cappseq_score="dependent",
+        )
 
 
 def test_search_tree_rejects_a_cappseq_weight_without_cappseq_data():
