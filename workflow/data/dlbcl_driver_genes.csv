@@ -1,0 +1,52 @@
+gene,pathway_or_role,source,chr_hg19,start_hg19,end_hg19
+MYD88,chronic active BCR/NF-kB signaling,Reddy2017;Schmitz2018_LymphGen,3,38179969,38184513
+CD79B,chronic active BCR/NF-kB signaling,Reddy2017;Schmitz2018_LymphGen,17,62006100,62009714
+CD79A,chronic active BCR/NF-kB signaling,Reddy2017,19,42381190,42385439
+CARD11,chronic active BCR/NF-kB signaling,Reddy2017,7,2945775,3083579
+BCL10,chronic active BCR/NF-kB signaling,Reddy2017,1,85731931,85742773
+TNFAIP3,chronic active BCR/NF-kB signaling,Reddy2017,6,138188351,138204449
+TNFRSF14,immune evasion/BCR signaling,Reddy2017;Chapuy2018,1,2487078,2496821
+TBL1XR1,chronic active BCR/NF-kB signaling,Reddy2017,3,176737143,176915261
+PIM1,BCR signaling,Reddy2017,6,37137979,37143202
+PRKCB,BCR signaling,Reddy2017,16,23847322,24231932
+KMT2D,epigenetic regulator (histone methyltransferase),Reddy2017;Chapuy2018,12,49412758,49453557
+CREBBP,epigenetic regulator (histone acetyltransferase),Reddy2017;Chapuy2018,16,3775055,3930727
+EP300,epigenetic regulator (histone acetyltransferase),Reddy2017,22,41487790,41576081
+EZH2,epigenetic regulator (PRC2 methyltransferase),Reddy2017;Chapuy2018;Schmitz2018_LymphGen,7,148504475,148581413
+ARID1A,epigenetic regulator (chromatin remodeling),Reddy2017,1,27022524,27108595
+MEF2B,transcription factor/epigenetic regulator,Reddy2017,19,19256377,19303400
+HIST1H1E,epigenetic regulator (linker histone),Reddy2017,6,26156559,26157343
+TET2,epigenetic regulator (DNA demethylation),Reddy2017,4,106067032,106200973
+B2M,immune evasion (antigen presentation),Reddy2017;Chapuy2018,15,45003675,45011075
+CD58,immune evasion (immune synapse),Reddy2017,1,117057157,117113661
+CIITA,immune evasion (MHC class II regulation),Chapuy2018,16,10971055,11026079
+TP53,tumor suppressor/DNA damage response,Reddy2017;Chapuy2018,17,7565097,7590856
+CDKN2A,tumor suppressor (cell cycle),Chapuy2018,9,21967751,21995300
+ATM,DNA damage response,Reddy2017,11,108093211,108239829
+FOXO1,transcription factor/tumor suppressor,Reddy2017,13,41129804,41240734
+PTEN,tumor suppressor (PI3K/AKT signaling),Reddy2017,10,89622870,89731687
+BCL2,anti-apoptotic (apoptosis regulation),Reddy2017;Chapuy2018;Schmitz2018_LymphGen,18,60790579,60987361
+BCL6,transcription factor (germinal center program),Reddy2017;Chapuy2018,3,187439165,187463515
+MYC,transcription factor (proliferation),Chapuy2018,8,128747680,128753674
+IRF4,transcription factor (plasma cell differentiation),Reddy2017,6,391739,411447
+IRF8,transcription factor (B-cell development),Reddy2017,16,85932409,85956215
+POU2F2,transcription factor (B-cell identity),Reddy2017,19,42590263,42700737
+PRDM1,transcription factor (plasma cell differentiation),Reddy2017,6,106534195,106557814
+STAT6,transcription factor (cytokine signaling),Reddy2017,12,57489191,57525922
+STAT3,transcription factor (cytokine signaling),Reddy2017,17,40465342,40540586
+GNA13,G-protein signaling (cell migration/BCR),Reddy2017;Chapuy2018,17,63006833,63052957
+GNAI2,G-protein signaling,Reddy2017,3,50263724,50296787
+S1PR2,G-protein-coupled receptor (confinement signaling),Reddy2017,19,10334520,10341948
+P2RY8,G-protein-coupled receptor (confinement signaling),Reddy2017,X,1581465,1656000
+NOTCH1,Notch signaling,Schmitz2018_LymphGen,9,139388896,139440314
+NOTCH2,Notch signaling,Reddy2017;Schmitz2018_LymphGen,1,120454176,120612240
+SGK1,BCR/PI3K signaling,Reddy2017,6,134490384,134639250
+SOCS1,cytokine signaling (JAK/STAT negative regulation),Reddy2017,16,11348262,11350036
+ETV6,transcription factor,Reddy2017,12,11802788,12048336
+DTX1,Notch signaling (negative regulator),Reddy2017,12,113494514,113535833
+TMEM30A,membrane trafficking,Reddy2017,6,75962640,75994684
+CCND3,cell cycle (cyclin),Reddy2017,6,41902671,42018095
+XPO1,nuclear export,Reddy2017,2,61704984,61765761
+BTG1,anti-proliferative/tumor suppressor,Reddy2017,12,92536286,92539673
+BTG2,anti-proliferative/tumor suppressor,Reddy2017,1,203274619,203278730
+FAS,apoptosis (death receptor),Reddy2017,10,90750414,90775542

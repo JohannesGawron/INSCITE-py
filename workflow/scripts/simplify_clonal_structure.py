@@ -43,8 +43,10 @@ Whichever cluster ends up completely unmutated (if any) is placed at row/positio
 same as `bscite_to_inscite.py`'s own root-clone placement and for the same reason
 (INSCITE's fitting treats clone 0 as the fixed wild-type reference) -- unlike there,
 this isn't guaranteed to exist here, since clustering can merge the original
-wild-type clone with a mutated one; if it doesn't, a warning is logged rather than
-silently leaving a mutated clone at position 0.
+wild-type clone with a mutated one. If no cluster survived as completely unmutated,
+the least-mutated cluster is designated as clone 0 instead and its consensus
+genotype is forced to 0 -- a deliberate override, not a natural consensus-vote
+outcome, so it's logged rather than done silently.
 
 Needs `inscite_py` installed (like `bscite_to_inscite.py`) -- runs in the ambient
 `workflow` pixi env, no `conda:` on its rule.
@@ -205,20 +207,31 @@ def simplify_clonal_structure(
     # (see bscite_to_inscite.py's own build_clonal_structure for the same reasoning).
     # Clustering can merge the original wild-type clone with a mutated one, so unlike
     # there, a completely unmutated cluster isn't guaranteed to exist here -- move one
-    # to the front if one does, otherwise warn rather than silently mislabel clone 0.
+    # to the front if one does. If none survived clustering as completely unmutated,
+    # designate the least-mutated cluster as the reference instead and force its
+    # consensus genotype to 0 -- a deliberate override (not a natural consensus-vote
+    # outcome), so it's logged rather than done silently. Ties broken toward the
+    # lowest cluster label, for a deterministic choice.
     unmutated_labels = [
         label for label in unique_labels if not consensus[label].any()
     ]
     if unmutated_labels:
         reference_label = unmutated_labels[0]
-        unique_labels = [reference_label] + [
-            label for label in unique_labels if label != reference_label
-        ]
     else:
-        logging.getLogger(__name__).warning(
-            "No cluster is completely unmutated after simplification -- clone 0 in "
-            "the simplified output may not represent a true wild-type reference."
+        reference_label = min(
+            unique_labels, key=lambda label: (int(consensus[label].sum()), label)
         )
+        n_forced = int(consensus[reference_label].sum())
+        consensus[reference_label] = np.zeros_like(consensus[reference_label])
+        logging.getLogger(__name__).warning(
+            "No cluster is completely unmutated after simplification -- designating "
+            "the least-mutated cluster (%d variant(s), now forced to 0) as the "
+            "wild-type reference clone 0.",
+            n_forced,
+        )
+    unique_labels = [reference_label] + [
+        label for label in unique_labels if label != reference_label
+    ]
 
     label_to_new_id = {
         label: f"simplified_clone_{i}" for i, label in enumerate(unique_labels)

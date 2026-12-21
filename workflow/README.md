@@ -20,10 +20,13 @@ results/{patient}/{sample}/{library}/bscite/clonal_tree.mutations.tsv       # co
 results/{patient}/{sample}/{library}/bscite/clonal_tree.parents.tsv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.gv
 results/{patient}/{sample}/{library}/bscite/clonal_tree.png                 # rendered clonal_tree.gv; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/variant_pathogenicity.tsv       # DLBCL driver-gene flags; only if cappseq_patient is set
+results/{patient}/{sample}/{library}/bscite/clonal_tree.driver_mutations.tsv  # per-clone new driver mutations
 results/{patient}/{sample}/{library}/bscite/clonal_structure.h5ad           # INSCITE ClonalStructure; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/cell_assignment.tsv            # cell -> clone, for SingleCellData.set_cell_assignment
 results/{patient}/{sample}/{library}/bscite/clonal_structure.simplified.h5ad  # clustered clones; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/bscite/cell_assignment.simplified.tsv
+results/{patient}/{sample}/{library}/bscite/clonal_structure.simplified.driver_mutations.tsv  # per-cluster driver genes since the reference clone
 results/{patient}/{sample}/{library}/cappseq_data.h5ad                     # INSCITE CappseqData; only if cappseq_patient is set
 results/{patient}/{sample}/{library}/inscite/clonal_structure.png          # only if cappseq_patient is set
 results/{patient}/{sample}/{library}/inscite/cappseq_data.png
@@ -279,6 +282,53 @@ stays a valid `SingleCellData.set_cell_assignment` input.
 visual check of tree size/shape without needing a separate Graphviz install or
 viewer.
 
+## Annotating variants for DLBCL pathogenicity
+
+`annotate_variant_pathogenicity` (`scripts/annotate_pathogenicity.py`) flags which of
+the clonal tree's variants are in a gene recurrently implicated as a driver in
+diffuse large B-cell lymphoma (DLBCL), and reports, per clone, which of its own
+newly-acquired mutations (relative to its direct ancestor clone) are among them.
+
+The driver-gene reference, `data/dlbcl_driver_genes.csv`, is a curated compilation
+from three major peer-reviewed DLBCL genomics studies (Reddy et al. 2017 *Cell*,
+Chapuy et al. 2018 *Nat Med*, Schmitz et al. 2018 *NEJM*/LymphGen) — not a full
+reproduction of any one paper's complete supplementary gene table; see that file's
+own `source` column for which study/studies list each gene, and extend it directly
+(a plain `gene`/`pathway_or_role`/`source` CSV) for genes from your own reading of
+the primary literature.
+
+A variant's gene is preferably `single_cell.h5ad`'s own `var["gene"]` column
+(MONDRIAN's own annotation, not re-derived here). A CAPP-seq-only variant added
+during `reconcile_bscite`'s union has no MONDRIAN-derived gene name at all, so for
+those (only), the driver-gene reference doubles as a genomic-coordinate lookup: if
+the variant's own `chr:pos` (parsed from its `chr<chr>:<pos>:<ref>/<alt>` id) falls
+inside one of the 51 curated genes' hg19 intervals (`data/dlbcl_driver_genes.csv`'s
+own `chr_hg19`/`start_hg19`/`end_hg19` columns), it's identified as that gene — never
+a general-purpose gene mapper, but that's exactly what pathogenicity annotation
+needs. `variant_pathogenicity.tsv`'s `gene_source` column records which of the two
+identified each variant's gene (`"mondrian"`, `"coordinate"`, or `""` if neither
+could). A clone's "new" mutations are exactly `compress_bscite_tree`'s own per-clone
+`clonal_tree.mutations.tsv` entries, not a recomputed cumulative-set difference: that
+file's own construction already assigns each mutation to the single clone where it's
+first acquired, so a clone's own entry there *is* "acquired relative to the direct
+ancestor" by construction.
+
+Output: `variant_pathogenicity.tsv` (`variant`, `gene`, `gene_source`,
+`is_dlbcl_driver`, `dlbcl_driver_source`, one row per variant in the clonal tree) and
+`clonal_tree.driver_mutations.tsv` (`clone_id`, `driver_mutations`, `driver_genes`,
+`;`-joined and empty for a clone with no driver hits among its own new mutations —
+always empty for the root clone).
+
+`annotate_variant_pathogenicity_simplified` runs the same driver-gene reference (and
+the same MONDRIAN/coordinate gene lookup) against `simplify_clonal_structure`'s flat-
+clustered structure instead. That structure has no direct-ancestor relationships at
+all (see its own section above), so there's no well-defined "new since parent" there
+— instead, each simplified clone's summary is *cumulative since the reference clone*
+(`simplified_clone_0`, forced to the wild-type/unmutated genotype): every DLBCL-driver
+gene the clone's own consensus genotype carries that the reference clone doesn't.
+Output: `clonal_structure.simplified.driver_mutations.tsv`, same two columns as
+`clonal_tree.driver_mutations.tsv` above.
+
 ## CappseqData
 
 `preprocess_cappseq` (`scripts/preprocess_cappseq.py`) builds `cappseq_data.h5ad`
@@ -293,13 +343,15 @@ themselves — `run_inscite` does it with `inscite_py.types.reconcile_variants`
 position, with a warning about any variant present in only one of them).
 
 One row per pseudotime (one per CAPP-seq bulk table for that sample's
-`cappseq_patient`); `pseudotime_points` is the 0-indexed pseudotime number from each
-table's own `-P<n>` filename suffix (`n - 1`), matching this lab's established
-convention (`inscite_py.data.cappseq.load_data`'s own
-`extract_patient_number(...) - 1`). A variant missing from one pseudotime's table
-(rare — CAPP-seq panels are normally fixed across timepoints) gets `0` mutant / `0`
-reference reads for that timepoint, not dropped — same padding convention as
-`preprocess_bscite.py`'s `build_bulk_table`.
+`cappseq_patient`); `pseudotime_points` is each table's real elapsed time in months
+since the patient's first CAPP-seq draw, looked up from `metadata.csv`'s own
+`CAPP-ID`/`months` columns (a manually-curated reference file, not generated by this
+pipeline — see `scripts/preprocess_cappseq.py`'s module docstring) — not an arbitrary
+per-pseudotime ordinal, since `run_inscite`/`run_inscite_purity_corrected` (below)
+both read `pseudotime_points` straight off this h5ad and fit against it directly. A
+variant missing from one pseudotime's table (rare — CAPP-seq panels are normally
+fixed across timepoints) gets `0` mutant / `0` reference reads for that timepoint,
+not dropped — same padding convention as `preprocess_bscite.py`'s `build_bulk_table`.
 
 ## Fitting INSCITE
 
