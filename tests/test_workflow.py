@@ -9,6 +9,7 @@ import os
 import shutil
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
@@ -30,6 +31,7 @@ bscite = _load_script("preprocess_bscite")
 compress = _load_script("compress_bscite_tree")
 bscite_to_inscite = _load_script("bscite_to_inscite")
 cappseq = _load_script("preprocess_cappseq")
+pathogenicity = _load_script("annotate_pathogenicity")
 
 # The full compress_bscite_tree pipeline needs R + B-SCITE's own VAFclusterEMpackage
 # source (not vendored into this repo) -- skip rather than fail where either is
@@ -181,6 +183,58 @@ def test_failed_compass_run_raises(tmp_path):
     paths["cell_assignments_path"].write_text("COMPASS run failed. Return code: [1]\n")
     with pytest.raises(ValueError, match="failed COMPASS run"):
         m2sc.convert(**paths, output_path=tmp_path / "single_cell.h5ad")
+
+
+def _minimal_variants(regions: list[str]) -> pd.DataFrame:
+    """A variant per `regions` entry, one cell, matching build_single_cell_anndata's
+    expected columns (just enough to exercise the amplicon-filtering logic, not a
+    full realistic table)."""
+    return pd.DataFrame(
+        {
+            "CHR": ["1"] * len(regions),
+            "POS": list(range(1, len(regions) + 1)),
+            "REF": ["A"] * len(regions),
+            "ALT": ["G"] * len(regions),
+            "REGION": regions,
+            "NAME": [f"chr1.{i + 1}.A_G" for i in range(len(regions))],
+            "AAAA-1": ["10:5:1"] * len(regions),
+        }
+    )
+
+
+_MINIMAL_CELL_ASSIGNMENTS = pd.Series(
+    ["Clone_0"], index=pd.Index(["AAAA-1"]), name="cell_assignment"
+)
+
+
+def test_build_single_cell_anndata_drops_variants_at_missing_amplicons(caplog):
+    """Regression test: a variant at an amplicon the copy-number table has no row for
+    used to fail the whole conversion; it should instead be dropped, with a warning,
+    leaving the rest of the table intact."""
+    variants = _minimal_variants(["AMPL1", "AMPL_MISSING"])
+    copy_numbers = pd.DataFrame(
+        {"Clone_0": [2]}, index=pd.Index(["AMPL1"], name="Amplicon")
+    )
+
+    with caplog.at_level("WARNING"):
+        adata = m2sc.build_single_cell_anndata(
+            variants, _MINIMAL_CELL_ASSIGNMENTS, copy_numbers
+        )
+
+    assert list(adata.var_names) == ["chr1:1:A/G"]
+    assert "AMPL_MISSING" in caplog.text
+
+
+def test_build_single_cell_anndata_raises_if_every_variant_at_a_missing_amplicon():
+    variants = _minimal_variants(["AMPL_MISSING"])
+    copy_numbers = pd.DataFrame(
+        {"Clone_0": [2]}, index=pd.Index(["AMPL1"], name="Amplicon")
+    )
+
+    with pytest.raises(ValueError, match="nothing left to convert"):
+        m2sc.build_single_cell_anndata(
+            variants, _MINIMAL_CELL_ASSIGNMENTS, copy_numbers
+        )
 
 
 def test_unassigned_cell_raises(tmp_path):
@@ -1435,24 +1489,53 @@ def test_build_clonal_structure_and_attachment_raises_if_a_mutation_is_unassigne
 # ---------------------------------------------------------------------------
 
 
-def test_extract_pseudotime_reads_the_dash_p_suffix():
-    assert cappseq.extract_pseudotime(Path("LYM004-P1.clean_GT.txt")) == 0
-    assert cappseq.extract_pseudotime(Path("LYM004-P12.clean_GT.txt")) == 11
+def _write_metadata_csv(tmp_path: Path, months_by_id: dict[str, float]) -> Path:
+    """A minimal `metadata.csv` (the real file has more columns; read_pseudotime_months
+    only ever looks at CAPP-ID/months) -- with a leading byte-order mark, matching the
+    real file's own encoding."""
+    path = tmp_path / "metadata.csv"
+    pd.DataFrame(
+        {"CAPP-ID": list(months_by_id), "months": list(months_by_id.values())}
+    ).to_csv(path, index=False, encoding="utf-8-sig")
+    return path
 
 
-def test_extract_pseudotime_raises_without_a_suffix():
-    with pytest.raises(ValueError, match="pseudotime suffix"):
-        cappseq.extract_pseudotime(Path("no_pseudotime_here.txt"))
+def test_cappseq_id_reads_the_filename_up_to_the_first_dot():
+    assert (
+        cappseq.cappseq_id(Path("LYM004-P1.sorted.dualindex.clean_GT.txt"))
+        == "LYM004-P1"
+    )
+    assert cappseq.cappseq_id(Path("LYM004-P12.clean_GT.txt")) == "LYM004-P12"
+
+
+def test_read_pseudotime_months_maps_capp_id_to_months(tmp_path):
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0, "LYM004-P2": 1})
+
+    months = cappseq.read_pseudotime_months(metadata_path)
+
+    assert months.loc["LYM004-P1"] == 0
+    assert months.loc["LYM004-P2"] == 1
+
+
+def test_read_pseudotime_months_rejects_duplicate_capp_ids(tmp_path):
+    path = tmp_path / "metadata.csv"
+    pd.DataFrame({"CAPP-ID": ["LYM004-P1", "LYM004-P1"], "months": [0, 1]}).to_csv(
+        path, index=False, encoding="utf-8-sig"
+    )
+
+    with pytest.raises(ValueError, match="duplicate CAPP-ID"):
+        cappseq.read_pseudotime_months(path)
 
 
 def test_build_cappseq_data_end_to_end(tmp_path):
     """Two pseudotime tables, given out of order and with one variant missing from
-    the second -- output must be sorted by pseudotime ascending (0, 1, not 1, 0) and
-    the missing variant padded with 0/0 for that timepoint, not dropped."""
-    p1 = tmp_path / "LYM004-P2.clean_GT.txt"  # pseudotime 1 -- deliberately written
-    p2 = tmp_path / "LYM004-P1.clean_GT.txt"  # pseudotime 0 -- before p1's file
+    the second -- output must be sorted by real pseudotime (months, from
+    metadata.csv) ascending, and the missing variant padded with 0/0 for that
+    timepoint, not dropped."""
+    p1 = tmp_path / "LYM004-P2.clean_GT.txt"  # months=1 -- deliberately written first
+    p2 = tmp_path / "LYM004-P1.clean_GT.txt"  # months=0 -- before p1's file
     _write_cappseq_table(p1, depth=[150, 250], supporting_reads=[15, 5])
-    # p2 (pseudotime 0) is missing chr3:187463011:T/AT entirely.
+    # p2 (months=0) is missing chr3:187463011:T/AT entirely.
     pd.DataFrame(
         {
             "chr": ["chr1"],
@@ -1463,8 +1546,11 @@ def test_build_cappseq_data_end_to_end(tmp_path):
             "Supporting_reads": [10],
         }
     ).to_csv(p2, sep="\t", index=False)
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0, "LYM004-P2": 1})
 
-    cappseq_data = cappseq.build_cappseq_data([p1, p2], reference_genome="hg19")
+    cappseq_data = cappseq.build_cappseq_data(
+        [p1, p2], metadata_path=metadata_path, reference_genome="hg19"
+    )
 
     assert list(cappseq_data.variant_names) == MUTATION_ORDER
     assert cappseq_data.data.obs["pseudotime_points"].tolist() == [0, 1]
@@ -1477,13 +1563,440 @@ def test_build_cappseq_data_end_to_end(tmp_path):
     )
 
 
+def test_build_cappseq_data_uses_real_months_not_filename_order(tmp_path):
+    """Regression test: pseudotime_points must be the real elapsed months from
+    metadata.csv, not an ordinal derived from the -P<n> filename suffix -- here P1's
+    real month (7) is later than P2's (2), the reverse of filename order, matching
+    real cases in metadata.csv (e.g. LYM020's P9/P1 pair)."""
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    p2 = tmp_path / "LYM004-P2.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    _write_cappseq_table(p2, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 7, "LYM004-P2": 2})
+
+    cappseq_data = cappseq.build_cappseq_data(
+        [p1, p2], metadata_path=metadata_path, reference_genome="hg19"
+    )
+
+    assert cappseq_data.data.obs["pseudotime_points"].tolist() == [2, 7]
+
+
+def test_build_cappseq_data_raises_if_metadata_has_no_entry_for_a_bulk_table(
+    tmp_path,
+):
+    p1 = tmp_path / "LYM004-P1.clean_GT.txt"
+    _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P2": 1})  # no P1 entry
+
+    with pytest.raises(ValueError, match="LYM004-P1"):
+        cappseq.build_cappseq_data(
+            [p1], metadata_path=metadata_path, reference_genome="hg19"
+        )
+
+
 def test_convert_writes_loadable_cappseq_data(tmp_path):
     p1 = tmp_path / "LYM004-P1.clean_GT.txt"
     _write_cappseq_table(p1, depth=[100, 200], supporting_reads=[10, 20])
+    metadata_path = _write_metadata_csv(tmp_path, {"LYM004-P1": 0})
 
     output_path = tmp_path / "out" / "cappseq_data.h5ad"
-    cappseq.convert(bulk_paths=[p1], reference_genome="hg19", output_path=output_path)
+    cappseq.convert(
+        bulk_paths=[p1],
+        metadata_path=metadata_path,
+        reference_genome="hg19",
+        output_path=output_path,
+    )
 
     loaded = CappseqData.from_h5ad(output_path)
     assert list(loaded.variant_names) == MUTATION_ORDER
     assert loaded.data.obs["pseudotime_points"].tolist() == [0]
+
+
+# ---------------------------------------------------------------------------
+# annotate_pathogenicity.py
+# ---------------------------------------------------------------------------
+
+
+def _write_driver_genes_csv(
+    tmp_path: Path,
+    genes: dict[str, str],
+    coords: dict[str, tuple[str, int, int]] | None = None,
+) -> Path:
+    """`coords` (gene -> (chr, start, end)) defaults each gene to a coordinate no
+    real/test variant should ever land in, so tests that don't care about the
+    coordinate fallback don't accidentally trigger it."""
+    coords = coords or {}
+    path = tmp_path / "dlbcl_driver_genes.csv"
+    pd.DataFrame(
+        {
+            "gene": list(genes),
+            "pathway_or_role": ["some pathway"] * len(genes),
+            "source": list(genes.values()),
+            "chr_hg19": [coords.get(gene, ("0", 0, 0))[0] for gene in genes],
+            "start_hg19": [coords.get(gene, ("0", 0, 0))[1] for gene in genes],
+            "end_hg19": [coords.get(gene, ("0", 0, 0))[2] for gene in genes],
+        }
+    ).to_csv(path, index=False)
+    return path
+
+
+def _write_single_cell_h5ad_with_genes(
+    tmp_path: Path, gene_by_variant: dict[str, str | None]
+) -> Path:
+    """A minimal h5ad with just enough structure for read_variant_genes: var_names
+    and a var['gene'] column."""
+    path = tmp_path / "single_cell.h5ad"
+    n_variants = len(gene_by_variant)
+    data = ad.AnnData(
+        X=np.zeros((1, n_variants)),
+        var=pd.DataFrame(
+            {"gene": list(gene_by_variant.values())},
+            index=pd.Index(list(gene_by_variant)),
+        ),
+    )
+    data.write_h5ad(path)
+    return path
+
+
+def test_read_driver_genes_uppercases_and_indexes_by_gene(tmp_path):
+    path = _write_driver_genes_csv(
+        tmp_path, {"myd88": "Reddy2017", "TP53": "Chapuy2018"}
+    )
+
+    driver_genes = pathogenicity.read_driver_genes(path)
+
+    assert set(driver_genes.index) == {"MYD88", "TP53"}
+    assert driver_genes.loc["MYD88", "source"] == "Reddy2017"
+
+
+def test_read_driver_genes_rejects_duplicate_genes(tmp_path):
+    path = tmp_path / "dlbcl_driver_genes.csv"
+    pd.DataFrame(
+        {
+            "gene": ["MYD88", "myd88"],
+            "pathway_or_role": ["a", "b"],
+            "source": ["Reddy2017", "Reddy2017"],
+        }
+    ).to_csv(path, index=False)
+
+    with pytest.raises(ValueError, match="more than once"):
+        pathogenicity.read_driver_genes(path)
+
+
+def test_read_variant_genes_reads_the_gene_column(tmp_path):
+    path = _write_single_cell_h5ad_with_genes(
+        tmp_path, {"chr1:1:A/G": "myd88", "chr2:2:A/G": None}
+    )
+
+    variant_genes = pathogenicity.read_variant_genes(path)
+
+    assert variant_genes == {"chr1:1:A/G": "MYD88", "chr2:2:A/G": ""}
+
+
+def test_annotate_variants_flags_known_driver_genes_only():
+    variant_genes = {
+        "chr1:1:A/G": "MYD88",  # known driver
+        "chr2:2:A/G": "SOMEOTHERGENE",  # known gene, not a driver
+        "chr3:3:A/G": "",  # unknown gene (e.g. a CAPP-seq-only variant)
+    }
+    driver_genes = pd.DataFrame(
+        {
+            "pathway_or_role": ["BCR signaling"],
+            "source": ["Reddy2017"],
+            # Chosen so chr3:3:A/G (unknown gene) doesn't happen to fall inside it.
+            "chr_hg19": ["1"],
+            "start_hg19": [100],
+            "end_hg19": [200],
+        },
+        index=pd.Index(["MYD88"], name="gene"),
+    )
+
+    result = pathogenicity.annotate_variants(
+        list(variant_genes), variant_genes, driver_genes
+    )
+
+    assert result.set_index("variant")["is_dlbcl_driver"].to_dict() == {
+        "chr1:1:A/G": True,
+        "chr2:2:A/G": False,
+        "chr3:3:A/G": False,
+    }
+    assert result.set_index("variant")["dlbcl_driver_source"].to_dict() == {
+        "chr1:1:A/G": "Reddy2017",
+        "chr2:2:A/G": "",
+        "chr3:3:A/G": "",
+    }
+    assert result.set_index("variant")["gene_source"].to_dict() == {
+        "chr1:1:A/G": "mondrian",
+        "chr2:2:A/G": "mondrian",
+        "chr3:3:A/G": "",
+    }
+
+
+def test_parse_variant_locus_parses_chr_and_pos():
+    assert pathogenicity.parse_variant_locus("chr3:38182641:T/C") == ("3", 38182641)
+
+
+def test_parse_variant_locus_rejects_bad_format():
+    with pytest.raises(ValueError, match="chr<chr>:<pos>:<ref>/<alt>"):
+        pathogenicity.parse_variant_locus("not-a-variant-id")
+
+
+def test_gene_by_coordinate_finds_overlapping_gene():
+    driver_genes = pd.DataFrame(
+        {"chr_hg19": ["3"], "start_hg19": [38179969], "end_hg19": [38184513]},
+        index=pd.Index(["MYD88"], name="gene"),
+    )
+
+    assert (
+        pathogenicity.gene_by_coordinate("chr3:38182641:T/C", driver_genes) == "MYD88"
+    )
+
+
+def test_gene_by_coordinate_returns_empty_string_if_no_gene_overlaps():
+    driver_genes = pd.DataFrame(
+        {"chr_hg19": ["3"], "start_hg19": [38179969], "end_hg19": [38184513]},
+        index=pd.Index(["MYD88"], name="gene"),
+    )
+
+    # Right chromosome, but outside MYD88's interval.
+    assert pathogenicity.gene_by_coordinate("chr3:1:T/C", driver_genes) == ""
+    # Inside the interval, but wrong chromosome.
+    assert pathogenicity.gene_by_coordinate("chr7:38182641:T/C", driver_genes) == ""
+
+
+def test_annotate_variants_falls_back_to_coordinate_lookup_for_unknown_genes():
+    """A CAPP-seq-only variant (no MONDRIAN gene) whose position falls inside a known
+    driver gene's hg19 interval is still flagged as a driver, via coordinates."""
+    variant_genes = {"chr3:38182641:T/C": ""}  # no MONDRIAN annotation at all
+    driver_genes = pd.DataFrame(
+        {
+            "pathway_or_role": ["BCR signaling"],
+            "source": ["Reddy2017"],
+            "chr_hg19": ["3"],
+            "start_hg19": [38179969],
+            "end_hg19": [38184513],
+        },
+        index=pd.Index(["MYD88"], name="gene"),
+    )
+
+    result = pathogenicity.annotate_variants(
+        list(variant_genes), variant_genes, driver_genes
+    ).set_index("variant")
+
+    assert result.loc["chr3:38182641:T/C", "gene"] == "MYD88"
+    assert result.loc["chr3:38182641:T/C", "gene_source"] == "coordinate"
+    assert result.loc["chr3:38182641:T/C", "is_dlbcl_driver"]
+
+
+def test_annotate_variants_never_lets_coordinates_override_a_known_mondrian_gene():
+    """A variant MONDRIAN already assigned a (non-driver) gene to keeps that gene,
+    even if its position happens to fall inside a driver gene's interval too."""
+    variant_genes = {"chr3:38182641:T/C": "SOMEOTHERGENE"}
+    driver_genes = pd.DataFrame(
+        {
+            "pathway_or_role": ["BCR signaling"],
+            "source": ["Reddy2017"],
+            "chr_hg19": ["3"],
+            "start_hg19": [38179969],
+            "end_hg19": [38184513],
+        },
+        index=pd.Index(["MYD88"], name="gene"),
+    )
+
+    result = pathogenicity.annotate_variants(
+        list(variant_genes), variant_genes, driver_genes
+    ).set_index("variant")
+
+    assert result.loc["chr3:38182641:T/C", "gene"] == "SOMEOTHERGENE"
+    assert result.loc["chr3:38182641:T/C", "gene_source"] == "mondrian"
+    assert not result.loc["chr3:38182641:T/C", "is_dlbcl_driver"]
+
+
+def test_read_clonal_tree_mutations_parses_semicolon_lists(tmp_path):
+    path = tmp_path / "clonal_tree.mutations.tsv"
+    path.write_text(
+        "clone_id\tmutations\n0\t\n1\tchr1:1:A/G\n2\tchr2:2:A/G;chr3:3:A/G\n"
+    )
+
+    assert pathogenicity.read_clonal_tree_mutations(path) == {
+        0: [],
+        1: ["chr1:1:A/G"],
+        2: ["chr2:2:A/G", "chr3:3:A/G"],
+    }
+
+
+def test_build_clone_driver_summary_reports_only_driver_hits():
+    clone_mutations = {
+        0: [],
+        1: ["chr1:1:A/G"],  # driver
+        2: ["chr2:2:A/G", "chr3:3:A/G"],  # one driver, one not
+    }
+    variant_annotation = pd.DataFrame(
+        {
+            "variant": ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"],
+            "gene": ["MYD88", "TP53", "SOMEOTHERGENE"],
+            "is_dlbcl_driver": [True, True, False],
+        }
+    )
+
+    summary = pathogenicity.build_clone_driver_summary(
+        clone_mutations, variant_annotation
+    ).set_index("clone_id")
+
+    assert summary.loc[0, "driver_mutations"] == ""
+    assert summary.loc[0, "driver_genes"] == ""
+    assert summary.loc[1, "driver_mutations"] == "chr1:1:A/G"
+    assert summary.loc[1, "driver_genes"] == "MYD88"
+    assert summary.loc[2, "driver_mutations"] == "chr2:2:A/G"
+    assert summary.loc[2, "driver_genes"] == "TP53"
+
+
+def test_annotate_end_to_end(tmp_path):
+    """A clone's own new mutations (clonal_tree.mutations.tsv's own per-clone list,
+    not a recomputed cumulative set difference) get checked against the driver-gene
+    reference; a variant with no MONDRIAN-derived gene name never counts as a driver
+    even if the underlying gene happens to be one."""
+    single_cell_path = _write_single_cell_h5ad_with_genes(
+        tmp_path,
+        {
+            "chr1:1:A/G": "MYD88",
+            "chr2:2:A/G": "SOMEOTHERGENE",
+            "chr3:3:A/G": None,  # CAPP-seq-only variant, no known gene
+        },
+    )
+    mutation_order_path = tmp_path / "mutation_order.txt"
+    mutation_order_path.write_text("chr1:1:A/G\nchr2:2:A/G\nchr3:3:A/G\n")
+    clonal_tree_path = tmp_path / "clonal_tree.mutations.tsv"
+    clonal_tree_path.write_text(
+        "clone_id\tmutations\n0\t\n1\tchr1:1:A/G\n2\tchr2:2:A/G;chr3:3:A/G\n"
+    )
+    driver_genes_path = _write_driver_genes_csv(tmp_path, {"MYD88": "Reddy2017"})
+
+    variant_pathogenicity_path = tmp_path / "out" / "variant_pathogenicity.tsv"
+    clone_driver_mutations_path = tmp_path / "out" / "clonal_tree.driver_mutations.tsv"
+    pathogenicity.annotate(
+        single_cell_h5ad_path=single_cell_path,
+        mutation_order_path=mutation_order_path,
+        clonal_tree_mutations_path=clonal_tree_path,
+        driver_genes_path=driver_genes_path,
+        variant_pathogenicity_output_path=variant_pathogenicity_path,
+        clone_driver_mutations_output_path=clone_driver_mutations_path,
+    )
+
+    variant_pathogenicity = pd.read_csv(variant_pathogenicity_path, sep="\t").set_index(
+        "variant"
+    )
+    assert variant_pathogenicity.loc["chr1:1:A/G", "is_dlbcl_driver"]
+    assert not variant_pathogenicity.loc["chr2:2:A/G", "is_dlbcl_driver"]
+    assert not variant_pathogenicity.loc["chr3:3:A/G", "is_dlbcl_driver"]
+
+    clone_driver_mutations = pd.read_csv(
+        clone_driver_mutations_path, sep="\t", keep_default_na=False
+    ).set_index("clone_id")
+    assert clone_driver_mutations.loc[0, "driver_mutations"] == ""
+    assert clone_driver_mutations.loc[1, "driver_mutations"] == "chr1:1:A/G"
+    assert clone_driver_mutations.loc[1, "driver_genes"] == "MYD88"
+    # clone 2's new mutations are chr2 (known gene, not a driver) and chr3 (unknown
+    # gene) -- neither is ever a driver hit.
+    assert clone_driver_mutations.loc[2, "driver_mutations"] == ""
+
+
+def _write_clonal_structure_h5ad(
+    tmp_path: Path, variant_names: list[str], genotype_by_clone: dict[str, list[int]]
+) -> Path:
+    """A minimal h5ad with just enough structure for read_clonal_structure_genotypes:
+    var_names, obs_names, and a layers['variant_alleles'] genotype matrix."""
+    path = tmp_path / "clonal_structure.simplified.h5ad"
+    data = ad.AnnData(
+        X=np.zeros((len(genotype_by_clone), len(variant_names))),
+        var=pd.DataFrame(index=pd.Index(variant_names)),
+        obs=pd.DataFrame(index=pd.Index(list(genotype_by_clone))),
+    )
+    data.layers["variant_alleles"] = np.array(list(genotype_by_clone.values()))
+    data.write_h5ad(path)
+    return path
+
+
+def test_read_clonal_structure_genotypes_reads_var_and_obs_names(tmp_path):
+    path = _write_clonal_structure_h5ad(
+        tmp_path,
+        ["chr1:1:A/G", "chr2:2:A/G"],
+        {
+            "simplified_clone_0": [0, 0],
+            "simplified_clone_1": [1, 0],
+        },
+    )
+
+    variant_names, genotypes = pathogenicity.read_clonal_structure_genotypes(path)
+
+    assert variant_names == ["chr1:1:A/G", "chr2:2:A/G"]
+    assert set(genotypes) == {"simplified_clone_0", "simplified_clone_1"}
+    np.testing.assert_array_equal(genotypes["simplified_clone_1"], [1, 0])
+
+
+def test_build_simplified_clone_driver_summary_is_cumulative_since_reference():
+    """No direct-ancestor relationship exists for a flat clustering (see module
+    docstring), so a simplified clone's summary is everything it carries that the
+    reference clone (simplified_clone_0) doesn't -- not "new since a specific
+    parent"."""
+    variant_names = ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"]
+    clone_genotypes = {
+        "simplified_clone_0": np.array([0, 0, 0]),  # reference, unmutated
+        "simplified_clone_1": np.array([1, 0, 0]),  # driver
+        "simplified_clone_2": np.array([1, 1, 1]),  # driver + a non-driver + unknown
+    }
+    variant_annotation = pd.DataFrame(
+        {
+            "variant": variant_names,
+            "gene": ["MYD88", "SOMEOTHERGENE", ""],
+            "is_dlbcl_driver": [True, False, False],
+        }
+    )
+
+    summary = pathogenicity.build_simplified_clone_driver_summary(
+        variant_names, clone_genotypes, variant_annotation
+    ).set_index("clone_id")
+
+    assert summary.loc["simplified_clone_0", "driver_mutations"] == ""
+    assert summary.loc["simplified_clone_1", "driver_mutations"] == "chr1:1:A/G"
+    assert summary.loc["simplified_clone_1", "driver_genes"] == "MYD88"
+    # clone 2 carries chr1 (driver), chr2 (known gene, not a driver), and chr3
+    # (unknown gene) -- only chr1 is ever a driver hit.
+    assert summary.loc["simplified_clone_2", "driver_mutations"] == "chr1:1:A/G"
+
+
+def test_annotate_simplified_end_to_end(tmp_path):
+    single_cell_path = _write_single_cell_h5ad_with_genes(
+        tmp_path,
+        {
+            "chr1:1:A/G": "MYD88",
+            "chr2:2:A/G": "SOMEOTHERGENE",
+            "chr3:3:A/G": None,  # CAPP-seq-only variant, no known gene
+        },
+    )
+    clonal_structure_path = _write_clonal_structure_h5ad(
+        tmp_path,
+        ["chr1:1:A/G", "chr2:2:A/G", "chr3:3:A/G"],
+        {
+            "simplified_clone_0": [0, 0, 0],
+            "simplified_clone_1": [1, 0, 0],
+            "simplified_clone_2": [1, 1, 1],
+        },
+    )
+    driver_genes_path = _write_driver_genes_csv(tmp_path, {"MYD88": "Reddy2017"})
+    output_path = tmp_path / "out" / "clonal_structure.simplified.driver_mutations.tsv"
+
+    pathogenicity.annotate_simplified(
+        single_cell_h5ad_path=single_cell_path,
+        clonal_structure_path=clonal_structure_path,
+        driver_genes_path=driver_genes_path,
+        clone_driver_mutations_output_path=output_path,
+    )
+
+    summary = pd.read_csv(output_path, sep="\t", keep_default_na=False).set_index(
+        "clone_id"
+    )
+    assert summary.loc["simplified_clone_0", "driver_mutations"] == ""
+    assert summary.loc["simplified_clone_1", "driver_mutations"] == "chr1:1:A/G"
+    assert summary.loc["simplified_clone_1", "driver_genes"] == "MYD88"
+    assert summary.loc["simplified_clone_2", "driver_mutations"] == "chr1:1:A/G"
