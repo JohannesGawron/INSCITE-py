@@ -9,13 +9,10 @@ no dynamics model to extend beyond the observed timepoints).
 `cappseq_data.h5ad` are built independently (see their own module docstrings) and
 don't have to share the exact same variant panel — B-SCITE's final mutation set can
 drop or add variants relative to what CAPP-seq itself called. `CappseqModel`/`Inscite`
-require the two to share the exact same variants, in the exact same order, so
-`reconcile_variants` below restricts both to their shared variants first (any
-variant present in only one is dropped, with a warning) — a from-scratch
-reimplementation of `inscite_py.types`'s own `reconcile_variants`, which is currently
-commented out there as dead draft code (still written against a pre-AnnData-backed
-API from an earlier version of these classes; verified by reading it, not just
-assumed).
+require the two to share the exact same variants, in the exact same order, so `run`
+first passes both through `inscite_py.types.reconcile_variants`, which restricts a
+CAPP-seq/clonal-structure pair to their shared variants, sorted by genomic position,
+and warns about any variant present in only one of them.
 
 Needs `inscite_py` installed (unlike `preprocess_bscite.py`/`compress_bscite_tree.py`,
 which avoid it to stay usable in the workflow's lightweight conda env) — runs in the
@@ -23,60 +20,12 @@ ambient `workflow` pixi env, no `conda:` on its rule.
 """
 
 import dataclasses
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from inscite_py.cli import InsciteResults
-    from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure
-
-logger = logging.getLogger(__name__)
-
-
-def reconcile_variants(
-    reads: "CappseqData", structure: "ClonalStructure"
-) -> tuple["CappseqData", "ClonalStructure"]:
-    """Restrict `reads` and `structure` to their shared variants, in a common
-    (sorted) order — see module docstring for why this is needed and why it isn't
-    just `inscite_py.types.reconcile_variants` (currently dead code there).
-
-    Implemented as a plain AnnData slice + reconstruction (`CappseqData(sliced)`/
-    `ClonalStructure(sliced)`) rather than routing back through `from_matrices`:
-    slicing preserves every existing obs/uns/var annotation as-is, and
-    reconstructing through the class's own constructor re-runs `__post_init__`
-    (recomputes `X`/VAFs on the restricted panel, re-validates), so the result is
-    exactly as if it had been built from the restricted data from the start.
-
-    Raises:
-        ValueError: if `reads` and `structure` share no variants at all.
-    """
-    # Deferred: only this function needs inscite_py's actual classes at runtime (the
-    # module-level TYPE_CHECKING import above is type-only) -- see module docstring.
-    from inscite_py.types import CappseqData, ClonalStructure
-
-    reads_variants = set(reads.variant_names)
-    structure_variants = set(structure.variant_names)
-    shared_variants = sorted(reads_variants & structure_variants)
-    if not shared_variants:
-        raise ValueError(
-            "no variants are shared between the CAPP-seq read-count data and the "
-            "clonal structure"
-        )
-
-    dropped_variants = (reads_variants | structure_variants) - set(shared_variants)
-    if dropped_variants:
-        logger.warning(
-            "Dropping %d variant(s) not present in both the CAPP-seq data and the "
-            "clonal structure: %s",
-            len(dropped_variants),
-            sorted(dropped_variants)[:10],
-        )
-
-    return (
-        CappseqData(reads.data[:, shared_variants].copy()),
-        ClonalStructure(structure.data[:, shared_variants].copy()),
-    )
+    from inscite_py.types import ClonalEvolution
 
 
 def project_into_the_future(
@@ -127,7 +76,7 @@ def run(
     matplotlib.use("Agg")
 
     from inscite_py.cli import Inscite
-    from inscite_py.types import CappseqData, ClonalStructure
+    from inscite_py.types import CappseqData, ClonalStructure, reconcile_variants
 
     capp_data = CappseqData.from_h5ad(cappseq_data_path)
     structure = ClonalStructure.from_h5ad(clonal_structure_path)

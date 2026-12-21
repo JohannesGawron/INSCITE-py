@@ -19,6 +19,7 @@ from inscite_py.types import (
     ClonalStructure,
     SingleCellData,
     anndata_matrix_to_polars,
+    reconcile_variants,
 )
 
 VARIANT_NAMES = ["chr1:100:C/T", "chr1:200:A/G"]
@@ -224,6 +225,72 @@ def test_from_matrices_accepts_polars_input():
         variant_alleles=pl.from_pandas(variant_alleles),
     )
     assert data.n_cells == 2
+
+
+# ---------------------------------------------------------------------------
+# Read-count checks, shared by all three subclasses: both count layers finite and
+# non-negative, variant alleles not above total alleles.
+# ---------------------------------------------------------------------------
+
+_MATRIX_FACTORIES = {
+    CappseqData: _capp_matrices,
+    SingleCellData: _single_cell_matrices,
+    ClonalStructure: _clonal_structure_matrices,
+}
+
+
+def _from_matrices_with_entry(cls, layer, value):
+    """`cls` built from its factory matrices, with the first row's `chr1:100:C/T`
+    entry of `layer` ("total" or "variant") set to `value`."""
+    total_alleles, variant_alleles = _MATRIX_FACTORIES[cls]()
+    frame = total_alleles if layer == "total" else variant_alleles
+    frame["chr1:100:C/T"] = frame["chr1:100:C/T"].astype(float)
+    frame.loc[0, "chr1:100:C/T"] = value
+    return cls.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+@pytest.mark.parametrize(
+    "layer, value, match",
+    [
+        ("variant", np.nan, "finite"),
+        ("total", np.nan, "finite"),
+        ("variant", np.inf, "finite"),
+        ("total", np.inf, "finite"),
+        ("variant", -1, "non-negative"),
+        ("total", -1, "non-negative"),
+        ("variant", 1000, "exceed"),
+    ],
+)
+def test_read_counts_must_be_finite_non_negative_and_alt_at_most_total(
+    cls, layer, value, match
+):
+    with pytest.raises(ValueError, match=match):
+        _from_matrices_with_entry(cls, layer, value)
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+def test_read_counts_accept_alt_equal_to_total(cls):
+    total_alleles, _ = _MATRIX_FACTORIES[cls]()
+    data = _from_matrices_with_entry(
+        cls, "variant", total_alleles.loc[0, "chr1:100:C/T"]
+    )
+    assert data.data.X[0, 0] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("cls", list(_MATRIX_FACTORIES))
+def test_read_counts_accept_zero_coverage(cls):
+    """Zero total and zero variant alleles (no coverage, as `reconcile_variants` pads
+    with) pass the checks."""
+    total_alleles, variant_alleles = _MATRIX_FACTORIES[cls]()
+    total_alleles["chr1:100:C/T"] = 0
+    variant_alleles["chr1:100:C/T"] = 0
+    data = cls.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    assert data.data.n_vars == 2
 
 
 # ---------------------------------------------------------------------------
@@ -474,6 +541,23 @@ def test_set_cell_assignment_applies_mapping():
     assert data.cell_assignment.tolist() == ["clone_X", "clone_X", "clone_Y", "clone_Y"]
 
 
+def test_set_cell_assignment_keeps_unassigned_cells_missing():
+    """A missing label (None or NaN) stays missing instead of becoming the string
+    'None'/'nan', so it can never turn into a clone of its own."""
+    total_alleles, variant_alleles = _single_cell_matrices()
+    data = SingleCellData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+    data.set_cell_assignment(
+        {"cellA": "clone_X", "cellB": None, "cellC": float("nan"), "cellD": 3}
+    )
+
+    stored = data.cell_assignment
+    assert stored.isna().tolist() == [False, True, True, False]
+    assert stored[["cellA", "cellD"]].tolist() == ["clone_X", "3"]
+
+
 def test_set_cell_assignment_rejects_missing_cells():
     total_alleles, variant_alleles = _single_cell_matrices()
     data = SingleCellData.from_matrices(
@@ -535,6 +619,28 @@ def test_clonal_structure_rejects_negative_relative_proportions():
         )
 
 
+def test_clonal_structure_rejects_variant_alleles_exceeding_total_alleles():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    # clone_1 has a total of 1 copy at chr1:200:A/G; 2 alt copies can't fit.
+    variant_alleles["chr1:200:A/G"] = [0, 2]
+    with pytest.raises(ValueError, match="exceed"):
+        ClonalStructure.from_matrices(
+            total_alleles=total_alleles, variant_alleles=variant_alleles
+        )
+
+
+def test_clonal_structure_accepts_variant_alleles_equal_to_total_alleles():
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    # Homozygous mutated (and hemizygous) clones are valid: alt == total.
+    variant_alleles["chr1:100:C/T"] = [2, 2]
+    variant_alleles["chr1:200:A/G"] = [0, 1]
+    structure = ClonalStructure.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+
+    np.testing.assert_array_equal(structure.data.X, [[1.0, 0.0], [1.0, 1.0]])
+
+
 def test_clonal_structure_renormalizes_and_warns_when_not_summing_to_one(caplog):
     total_alleles, variant_alleles = _clonal_structure_matrices()
     total_alleles["relative_proportions"] = [0.6, 0.6]
@@ -591,6 +697,181 @@ def test_n_clones_matches_number_of_obs_rows():
 
 
 # ---------------------------------------------------------------------------
+# ClonalStructure.from_genotypes
+# ---------------------------------------------------------------------------
+
+
+def _source() -> ClonalStructure:
+    """A 2-clone `ClonalStructure` as variant source; any `VariantData` works."""
+    total_alleles, variant_alleles = _clonal_structure_matrices()
+    return ClonalStructure.from_matrices(
+        total_alleles=total_alleles,
+        variant_alleles=variant_alleles,
+        reference_genome="hg38",
+    )
+
+
+def _three_clone_genotypes() -> dict:
+    """Genotypes over the source's variants, with a different clone count (3)."""
+    return {
+        "clone_ids": ["0", "1", "2"],
+        "variant_alleles": np.array([[0, 0], [1, 0], [1, 1]]),
+        "total_alleles": np.array([[2, 2], [2, 2], [2, 2]]),
+        "relative_proportions": [0.5, 0.3, 0.2],
+    }
+
+
+def test_from_genotypes_equals_a_structure_built_from_matrices():
+    genotypes = _three_clone_genotypes()
+
+    result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=VARIANT_NAMES)
+        df.insert(0, "clone_ids", genotypes["clone_ids"])
+        df.insert(1, "relative_proportions", genotypes["relative_proportions"])
+        return df
+
+    expected = ClonalStructure.from_matrices(
+        total_alleles=frame(genotypes["total_alleles"]),
+        variant_alleles=frame(genotypes["variant_alleles"]),
+        reference_genome="hg38",
+    )
+    assert isinstance(result, ClonalStructure)
+    assert result.n_clones == 3
+    assert list(result.data.obs_names) == ["0", "1", "2"]
+    pd.testing.assert_frame_equal(result.data.obs, expected.data.obs)
+    pd.testing.assert_frame_equal(result.data.var, expected.data.var)
+    for layer in ("total_alleles", "variant_alleles"):
+        np.testing.assert_array_equal(
+            result.data.layers[layer], expected.data.layers[layer]
+        )
+    np.testing.assert_allclose(result.data.X, expected.data.X)
+    assert result.data.uns["reference_genome"] == "hg38"
+
+
+def test_from_genotypes_keeps_the_sources_extra_annotation():
+    """Extra var columns (e.g. a gene annotation) and uns entries come from the
+    source unchanged."""
+    source = _source()
+    source.data.var["gene"] = ["GENE_A", "GENE_B"]
+    source.data.uns["source"] = "bscite"
+
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
+
+    assert result.data.var["gene"].tolist() == ["GENE_A", "GENE_B"]
+    assert result.data.uns["source"] == "bscite"
+
+
+def test_from_genotypes_leaves_the_source_unchanged():
+    source = _source()
+    obs, var = source.data.obs.copy(), source.data.var.copy()
+    layers = {k: np.array(v, copy=True) for k, v in source.data.layers.items()}
+
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
+    result.data.layers["variant_alleles"][0, 0] = 2
+    result.data.var["gene"] = ["X", "Y"]
+    result.data.uns["reference_genome"] = "changed"
+
+    pd.testing.assert_frame_equal(source.data.obs, obs)
+    pd.testing.assert_frame_equal(source.data.var, var)
+    for name, values in layers.items():
+        np.testing.assert_array_equal(source.data.layers[name], values)
+    assert source.data.uns["reference_genome"] == "hg38"
+
+
+def test_from_genotypes_copies_its_input_arrays():
+    genotypes = _three_clone_genotypes()
+
+    result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
+    genotypes["variant_alleles"][:] = 0
+    genotypes["total_alleles"][:] = 9
+
+    np.testing.assert_array_equal(
+        result.data.layers["variant_alleles"], [[0, 0], [1, 0], [1, 1]]
+    )
+    np.testing.assert_array_equal(result.data.layers["total_alleles"], 2)
+
+
+def test_from_genotypes_renormalizes_proportions_like_from_matrices(caplog):
+    genotypes = {**_three_clone_genotypes(), "relative_proportions": [2.0, 1.0, 1.0]}
+
+    with caplog.at_level(logging.WARNING):
+        result = ClonalStructure.from_genotypes(variants=_source(), **genotypes)
+
+    assert "renormalizing" in caplog.text
+    assert result.data.obs["relative_proportions"].tolist() == pytest.approx(
+        [0.5, 0.25, 0.25]
+    )
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        ({"variant_alleles": np.zeros((3, 3), dtype=int)}, "variant_alleles"),
+        ({"total_alleles": np.full((2, 2), 2)}, "total_alleles"),
+        ({"clone_ids": ["0", "1"]}, "clone_ids"),
+        ({"relative_proportions": [0.5, 0.5]}, "relative_proportions"),
+        ({"clone_ids": ["0", "1", "1"]}, "unique"),
+        ({"variant_alleles": np.array([[0, 0], [-1, 0], [1, 1]])}, "non-negative"),
+        ({"total_alleles": np.array([[2, 2], [2, -2], [2, 2]])}, "non-negative"),
+        ({"variant_alleles": np.array([[0, 0], [np.nan, 0], [1, 1]])}, "finite"),
+        ({"total_alleles": np.array([[2, 2], [2, np.inf], [2, 2]])}, "finite"),
+        ({"relative_proportions": [0.5, -0.1, 0.6]}, "non-negative"),
+        ({"variant_alleles": np.array([[0, 0], [3, 0], [1, 1]])}, "exceed"),
+    ],
+)
+def test_from_genotypes_rejects_inconsistent_input(change, match):
+    with pytest.raises(ValueError, match=match):
+        ClonalStructure.from_genotypes(
+            variants=_source(), **{**_three_clone_genotypes(), **change}
+        )
+
+
+def _cappseq_source() -> CappseqData:
+    total = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], **{v: [100, 100] for v in VARIANT_NAMES}}
+    )
+    variant = pd.DataFrame(
+        {"pseudotime_points": [0.0, 1.0], **{v: [10, 20] for v in VARIANT_NAMES}}
+    )
+    return CappseqData.from_matrices(
+        total_alleles=total, variant_alleles=variant, reference_genome="hg38"
+    )
+
+
+def _single_cell_source() -> SingleCellData:
+    total_alleles, variant_alleles = _single_cell_matrices()
+    return SingleCellData.from_matrices(
+        total_alleles=total_alleles,
+        variant_alleles=variant_alleles,
+        reference_genome="hg38",
+    )
+
+
+@pytest.mark.parametrize("make_source", [_cappseq_source, _single_cell_source, _source])
+def test_from_genotypes_accepts_any_variant_data_as_source(make_source):
+    """Only the source's variant annotation, variant order and uns are used; its own
+    rows (time points, cells, clones) and their annotation are not."""
+    source = make_source()
+    source.data.var["gene"] = ["GENE_A", "GENE_B"]
+    source.data.uns["patient"] = "P1"
+
+    result = ClonalStructure.from_genotypes(variants=source, **_three_clone_genotypes())
+
+    assert isinstance(result, ClonalStructure)
+    assert list(result.variant_names) == list(source.variant_names)
+    pd.testing.assert_frame_equal(result.data.var, source.data.var)
+    assert result.data.uns["reference_genome"] == "hg38"
+    assert result.data.uns["patient"] == "P1"
+    assert list(result.data.obs.columns) == ["clone_ids", "relative_proportions"]
+    assert list(result.data.obs_names) == ["0", "1", "2"]
+    np.testing.assert_array_equal(
+        result.data.layers["variant_alleles"], [[0, 0], [1, 0], [1, 1]]
+    )
+
+
+# ---------------------------------------------------------------------------
 # ClonalStructure.from_scDNA
 # ---------------------------------------------------------------------------
 
@@ -619,6 +900,34 @@ def test_from_scdna_aggregates_cells_into_clones():
 
     assert structure.data.obs["relative_proportions"].tolist() == pytest.approx(
         [0.5, 0.5]
+    )
+
+
+def test_from_scdna_keeps_clones_and_variants_apart_with_as_many_clones_as_variants():
+    """Regression test: with n_clones == n_variants, the variant allele matrix was read
+    back transposed (clone rows became variant columns). The counts here are
+    asymmetric, so a transposition changes them."""
+    total_alleles, variant_alleles = _single_cell_matrices()
+    variant_alleles["chr1:100:C/T"] = [5, 5, 2, 2]
+    sc = SingleCellData.from_matrices(
+        total_alleles=total_alleles, variant_alleles=variant_alleles
+    )
+    sc.set_cell_assignment(
+        pd.Series(
+            ["clone_X", "clone_X", "clone_Y", "clone_Y"],
+            index=["cellA", "cellB", "cellC", "cellD"],
+        )
+    )
+
+    structure = ClonalStructure.from_scDNA(sc)
+
+    assert list(structure.data.obs_names) == ["clone_X", "clone_Y"]
+    assert list(structure.variant_names) == ["chr1:100:C/T", "chr1:200:A/G"]
+    np.testing.assert_array_equal(
+        structure.data.layers["variant_alleles"], [[10, 0], [4, 18]]
+    )
+    np.testing.assert_array_equal(
+        structure.data.layers["total_alleles"], [[20, 20], [20, 20]]
     )
 
 
@@ -689,6 +998,48 @@ def test_clonal_evolution_accepts_matching_initial_condition_shape():
     )
 
 
+def _evolution_with_appearance_fraction(
+    appearance_fraction, appearance=(0.0, 1.0, 1.0)
+):
+    return ClonalEvolution(
+        relative_fitness=np.array([1.5, 2.0]),
+        initial_condition=np.array([1.0, 0.0, 0.0]),
+        clone_first_appearance=np.array(appearance),
+        appearance_fraction=np.array(appearance_fraction),
+    )
+
+
+def test_clonal_evolution_rejects_appearance_fraction_shape_mismatch():
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.1])
+
+
+def test_clonal_evolution_ignores_appearance_fraction_of_founding_clones():
+    """Founding clones start with initial_condition; their entries become NaN."""
+    evolution = _evolution_with_appearance_fraction([0.3, 0.1, 0.2])
+    np.testing.assert_array_equal(
+        np.isnan(np.asarray(evolution.appearance_fraction)), [True, False, False]
+    )
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0, -0.1, np.nan])
+def test_clonal_evolution_rejects_appearance_fraction_outside_0_1(value):
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.1, value])
+
+
+def test_clonal_evolution_rejects_appearance_fractions_summing_to_1_at_one_time():
+    """Clones 1 and 2 both appear at t=1: their seeds must leave room for the
+    clones already present."""
+    with pytest.raises(ValueError, match="appearance_fraction"):
+        _evolution_with_appearance_fraction([np.nan, 0.6, 0.4])
+
+
+def test_clonal_evolution_accepts_appearance_fractions_at_different_times():
+    """The sum limit applies per appearance time, not over all clones."""
+    _evolution_with_appearance_fraction([np.nan, 0.6, 0.5], appearance=(0.0, 1.0, 2.0))
+
+
 def test_clonal_evolution_allows_all_fields_none():
     """Every field is optional — which ones are set depends on which CappseqModel fit
     mode this is for (see ClonalEvolution's docstring); an all-None instance itself
@@ -707,3 +1058,230 @@ def test_clonal_evolution_rejects_inconsistent_n_clones_across_provided_fields()
         ClonalEvolution(
             relative_fitness=np.array([1.2]), clonal_fractions=np.zeros((5, 3))
         )
+
+
+# ---------------------------------------------------------------------------
+# reconcile_variants
+# ---------------------------------------------------------------------------
+# Two data sets (CappseqData + SingleCellData): union of their variants, each padded
+# with zero coverage where it didn't measure a variant. CappseqData + ClonalStructure:
+# the shared variants only (CappseqModel needs both over the same variants, and a
+# structure can't be padded without inventing genotypes). Both cases: sorted by
+# genomic position (chromosome 1-22, X, Y, M/MT, then position), a warning about the
+# variants one side doesn't cover, and errors on different reference genomes or no
+# shared variant.
+
+V_CHR1_20 = "chr1:20:A/C"
+V_CHR1_100 = "chr1:100:C/T"
+V_CHR2 = "chr2:50:A/G"
+V_CHR10 = "chr10:5:G/A"
+V_CHRX = "chrX:7:T/C"
+
+
+def _capp_over(names, reference_genome="hg19") -> CappseqData:
+    """2 time points; variant j has depth 100 + j and j + 1 alt reads."""
+    n = len(names)
+    total = pd.DataFrame([[100 + j for j in range(n)]] * 2, columns=names)
+    alt = pd.DataFrame([[j + 1 for j in range(n)]] * 2, columns=names)
+    for df in (total, alt):
+        df.insert(0, "pseudotime_points", [0.0, 1.0])
+    capp = CappseqData.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+    capp.data.var["gene"] = [f"GENE_{name}" for name in names]
+    return capp
+
+
+def _cells_over(names, reference_genome="hg19") -> SingleCellData:
+    """2 cells (assigned to clones), a genotype layer and a per-variant varm table,
+    like the workflow's single_cell.h5ad; variant j has depth 10 + j and j alt
+    reads."""
+    n = len(names)
+    total = pd.DataFrame([[10 + j for j in range(n)]] * 2, columns=names)
+    alt = pd.DataFrame([list(range(n))] * 2, columns=names)
+    for df in (total, alt):
+        df.insert(0, "cell_ids", ["cellA", "cellB"])
+    cells = SingleCellData.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+    cells.set_cell_assignment(pd.Series(["c1", "c2"], index=["cellA", "cellB"]))
+    cells.data.layers["genotype"] = np.ones((2, n), dtype=np.int8)
+    cells.data.varm["clonal_copy_numbers"] = pd.DataFrame(
+        {"c1": [2.0] * n, "c2": [3.0] * n}, index=list(names)
+    )
+    return cells
+
+
+def _structure_over(names, reference_genome="hg19") -> ClonalStructure:
+    """2 clones; clone c1 carries every variant."""
+    n = len(names)
+    total = pd.DataFrame([[2] * n] * 2, columns=names)
+    alt = pd.DataFrame([[0] * n, [1] * n], columns=names)
+    for df in (total, alt):
+        df.insert(0, "clone_ids", ["c0", "c1"])
+        df.insert(1, "relative_proportions", [0.5, 0.5])
+    return ClonalStructure.from_matrices(
+        total_alleles=total, variant_alleles=alt, reference_genome=reference_genome
+    )
+
+
+def _column(data, layer, name):
+    return np.asarray(data.data.layers[layer])[:, list(data.variant_names).index(name)]
+
+
+UNION_ORDER = [V_CHR1_20, V_CHR1_100, V_CHR2, V_CHR10, V_CHRX]
+
+
+def test_reconcile_variants_unions_two_data_sets_sorted_by_genomic_position():
+    """chr10 sorts after chr2 (by number, not as text), chrX after the autosomes,
+    and two variants on chr1 by position."""
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    assert isinstance(capp_out, CappseqData)
+    assert isinstance(cells_out, SingleCellData)
+    assert list(capp_out.variant_names) == UNION_ORDER
+    assert list(cells_out.variant_names) == UNION_ORDER
+
+
+def test_reconcile_variants_keeps_measured_counts_and_pads_with_zero_coverage():
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    # Measured variants keep their counts (capp: V_CHR10 was column 0, V_CHRX 2).
+    np.testing.assert_array_equal(_column(capp_out, "total_alleles", V_CHR10), 100)
+    np.testing.assert_array_equal(_column(capp_out, "variant_alleles", V_CHRX), 3)
+    np.testing.assert_array_equal(_column(cells_out, "total_alleles", V_CHR1_20), 12)
+    np.testing.assert_array_equal(_column(cells_out, "variant_alleles", V_CHR2), 0)
+    # Variants the other technology measured are zero coverage.
+    for name in (V_CHR1_20, V_CHR2):
+        np.testing.assert_array_equal(_column(capp_out, "total_alleles", name), 0)
+        np.testing.assert_array_equal(_column(capp_out, "variant_alleles", name), 0)
+    for name in (V_CHR10, V_CHRX):
+        np.testing.assert_array_equal(_column(cells_out, "total_alleles", name), 0)
+        np.testing.assert_array_equal(_column(cells_out, "variant_alleles", name), 0)
+
+
+def test_reconcile_variants_keeps_rows_and_annotation_of_both_data_sets():
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    capp_out, cells_out = reconcile_variants(capp, cells)
+
+    pd.testing.assert_frame_equal(capp_out.data.obs, capp.data.obs)
+    pd.testing.assert_frame_equal(cells_out.data.obs, cells.data.obs)
+    assert capp_out.data.uns["reference_genome"] == "hg19"
+    assert cells_out.data.uns["reference_genome"] == "hg19"
+    # chr/pos/ref/alt are filled in for every variant, padded ones included.
+    assert capp_out.data.var["chr"].tolist() == ["1", "1", "2", "10", "X"]
+    assert capp_out.data.var["pos"].tolist() == [20, 100, 50, 5, 7]
+    # Extra annotation is kept for measured variants and missing for padded ones.
+    gene = capp_out.data.var["gene"]
+    assert gene[V_CHR10] == f"GENE_{V_CHR10}"
+    assert pd.isna(gene[V_CHR2])
+
+
+def test_reconcile_variants_pads_other_layers_and_varm_with_missing_values():
+    """The genotype layer and per-variant varm tables of real single-cell data get
+    missing values (NaN) for padded variants, not invented values."""
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    _, cells_out = reconcile_variants(capp, cells)
+
+    genotype = _column(cells_out, "genotype", V_CHR1_100)
+    np.testing.assert_array_equal(genotype, 1)
+    assert np.isnan(_column(cells_out, "genotype", V_CHR10)).all()
+    copy_numbers = cells_out.data.varm["clonal_copy_numbers"]
+    assert list(copy_numbers.index) == UNION_ORDER
+    assert copy_numbers.loc[V_CHR2, "c2"] == 3.0
+    assert copy_numbers.loc[[V_CHR10, V_CHRX]].isna().all().all()
+
+
+def test_reconcile_variants_warns_about_variants_the_other_technology_misses(caplog):
+    capp, cells = (
+        _capp_over([V_CHR10, V_CHR1_100, V_CHRX]),
+        _cells_over([V_CHR2, V_CHR1_100, V_CHR1_20]),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        reconcile_variants(capp, cells)
+
+    for name in (V_CHR10, V_CHRX, V_CHR2, V_CHR1_20):
+        assert name in caplog.text
+    assert V_CHR1_100 not in caplog.text
+
+
+def test_reconcile_variants_sorts_without_warning_when_the_variant_sets_agree(caplog):
+    capp, cells = _capp_over([V_CHR2, V_CHR1_100]), _cells_over([V_CHR1_100, V_CHR2])
+
+    with caplog.at_level(logging.WARNING):
+        capp_out, cells_out = reconcile_variants(capp, cells)
+
+    assert list(capp_out.variant_names) == [V_CHR1_100, V_CHR2]
+    assert list(cells_out.variant_names) == [V_CHR1_100, V_CHR2]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_reconcile_variants_restricts_a_clonal_structure_to_the_shared_variants(
+    caplog,
+):
+    capp = _capp_over([V_CHR10, V_CHR1_100, V_CHRX])
+    structure = _structure_over([V_CHR2, V_CHR1_100, V_CHR10])
+
+    with caplog.at_level(logging.WARNING):
+        capp_out, structure_out = reconcile_variants(capp, structure)
+
+    assert isinstance(structure_out, ClonalStructure)
+    assert list(capp_out.variant_names) == [V_CHR1_100, V_CHR10]
+    assert list(structure_out.variant_names) == [V_CHR1_100, V_CHR10]
+    np.testing.assert_array_equal(_column(capp_out, "total_alleles", V_CHR10), 100)
+    np.testing.assert_array_equal(
+        _column(structure_out, "variant_alleles", V_CHR10), [0, 1]
+    )
+    pd.testing.assert_frame_equal(structure_out.data.obs, structure.data.obs)
+    for name in (V_CHRX, V_CHR2):  # dropped from one side each
+        assert name in caplog.text
+
+
+def test_reconcile_variants_leaves_its_inputs_unchanged():
+    capp, cells = _capp_over([V_CHR10, V_CHR1_100]), _cells_over([V_CHR2, V_CHR1_100])
+    capp_names, cells_names = list(capp.variant_names), list(cells.variant_names)
+
+    reconcile_variants(capp, cells)
+
+    assert list(capp.variant_names) == capp_names
+    assert list(cells.variant_names) == cells_names
+    assert np.asarray(capp.data.layers["total_alleles"]).shape == (2, 2)
+
+
+@pytest.mark.parametrize("make_other", [_cells_over, _structure_over])
+def test_reconcile_variants_rejects_different_reference_genomes(make_other):
+    capp = _capp_over([V_CHR1_100], reference_genome="hg19")
+    other = make_other([V_CHR1_100], reference_genome="hg38")
+
+    with pytest.raises(ValueError, match="reference_genome"):
+        reconcile_variants(capp, other)
+
+
+@pytest.mark.parametrize("make_other", [_cells_over, _structure_over])
+def test_reconcile_variants_rejects_variant_sets_without_a_shared_variant(make_other):
+    with pytest.raises(ValueError, match="shared"):
+        reconcile_variants(_capp_over([V_CHR1_100]), make_other([V_CHR2]))
+
+
+def test_reconcile_variants_rejects_other_kinds_of_data():
+    with pytest.raises(TypeError, match="SingleCellData or ClonalStructure"):
+        reconcile_variants(_capp_over([V_CHR1_100]), _capp_over([V_CHR1_100]))

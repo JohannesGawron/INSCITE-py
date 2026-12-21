@@ -3,7 +3,7 @@ tables (`inscite_py.data.cappseq`'s raw `<cappseq_patient>-P<n>...` format) — 
 CAPP-seq-only, independent of any scDNA-seq/B-SCITE reconciliation. `CappseqData` is
 "longitudinal read counts, independent of any clonal structure" (see
 `inscite_py.types`'s module docstring); whoever later pairs it with a
-`ClonalStructure` (e.g. `CappseqModel`, or `inscite_py.types.reconcile_variants`)
+`ClonalStructure` (e.g. `run_inscite`, via `inscite_py.types.reconcile_variants`)
 reconciles the two variant panels themselves — this rule doesn't need to know
 anything about scDNA-seq/B-SCITE at all, mirroring `preprocess_bscite.py`'s own
 scDNA-only `convert_single_cell` (see its module docstring for the same reasoning

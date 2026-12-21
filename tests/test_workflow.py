@@ -1448,7 +1448,7 @@ def test_build_clonal_structure_and_attachment_end_to_end(tmp_path):
             [1, 1, 1],  # clone 2: chr1 (inherited) + chr2 + chr3 (its own, merged)
         ],
     )
-    assert (structure.data.layers["total_alleles"] == 1).all()
+    assert (structure.data.layers["total_alleles"] == 2).all()  # diploid
 
 
 def test_build_clonal_structure_and_attachment_raises_if_a_mutation_is_unassigned(

@@ -71,8 +71,10 @@ def predict_clonal_fractions_with_appearing_subclones(
     timepoints: np.ndarray | jnp.ndarray,
 ) -> jnp.ndarray:
     """Clonal fractions across `timepoints`, honoring `clonal_evolution.clone_first_appearance`:
-    a clone contributes exactly 0 before its appearance time, is seeded at
-    `INITIAL_CLONE_FREQUENCY` (renormalized) at the timepoint it appears, then grows
+    a clone contributes exactly 0 before its appearance time, enters at the timepoint it
+    appears with `clonal_evolution.appearance_fraction` (the clones already present are
+    scaled by 1 minus the entering fractions, so the trajectory jumps there) or, if
+    that is None, with `INITIAL_CLONE_FREQUENCY` (renormalized), then grows
     under the same exponential-growth model as `predict_clonal_fraction_timepoints` —
     restricted to the active clone subset for each segment between appearance events.
 
@@ -82,7 +84,8 @@ def predict_clonal_fractions_with_appearing_subclones(
     Args:
         clonal_evolution: `relative_fitness`; `initial_condition` (only entries for
             founding clones — `clone_first_appearance == timepoints[0]` — are used,
-            others ignored); `clone_first_appearance`.
+            others ignored); `clone_first_appearance`; optionally
+            `appearance_fraction`.
         timepoints: Observed pseudotimes to evaluate at, ascending.
 
     Returns:
@@ -118,10 +121,22 @@ def predict_clonal_fractions_with_appearing_subclones(
         start_fractions = clonal_fractions[:, start_idx]
         newly_appearing = appearance == start_t
         if not is_founding_segment and newly_appearing.any():
-            start_fractions = jnp.where(
-                jnp.array(newly_appearing), INITIAL_CLONE_FREQUENCY, start_fractions
-            )
-            start_fractions = start_fractions / jnp.sum(start_fractions)
+            if clonal_evolution.appearance_fraction is None:
+                start_fractions = jnp.where(
+                    jnp.array(newly_appearing), INITIAL_CLONE_FREQUENCY, start_fractions
+                )
+                start_fractions = start_fractions / jnp.sum(start_fractions)
+            else:
+                seeds = jnp.where(
+                    jnp.array(newly_appearing),
+                    jnp.nan_to_num(clonal_evolution.appearance_fraction),
+                    0.0,
+                )
+                start_fractions = jnp.where(
+                    jnp.array(newly_appearing),
+                    seeds,
+                    start_fractions * (1.0 - jnp.sum(seeds)),
+                )
 
         segment_evolution = ClonalEvolution(
             relative_fitness=active_fitness[1:],
@@ -194,9 +209,8 @@ def log_binom(supporting_reads, depth, vaf):
 
     The scoring counterpart of `simulate.py`'s `_sample_supporting_reads` — both describe
     the same Binomial(depth, vaf) relationship between supporting reads, depth, and VAF;
-    if you change the noise model here, change it there too (and note
-    `CappseqModel._neg_log_likelihood` clamps depth to >= 1 before scoring — `_sample_supporting_reads`
-    doesn't need the analogous clamp, since sampled depths are never used to divide by zero).
+    if you change the noise model here, change it there too. Zero depth is no
+    observation and scores exactly 0; `CappseqModel._neg_log_likelihood` relies on this.
     """
     # Compute log-likelihood, return 0 if invalid
     valid = (

@@ -338,10 +338,9 @@ directly from the raw CAPP-seq bulk tables, loadable via
 "longitudinal read counts, independent of any clonal structure" (see
 `inscite_py.types`'s module docstring), so whoever later pairs it with a
 `ClonalStructure` (e.g. `run_inscite`, below) reconciles the two variant panels
-themselves — `inscite_py.types.reconcile_variants` looks like the built-in tool for
-that, but is currently commented out there as dead draft code (written against a
-pre-AnnData-backed API from an earlier version of these classes), so `run_inscite`
-reimplements the same restrict-to-shared-variants logic itself.
+themselves — `run_inscite` does it with `inscite_py.types.reconcile_variants`
+(shared variants only for a CAPP-seq/clonal-structure pair, sorted by genomic
+position, with a warning about any variant present in only one of them).
 
 One row per pseudotime (one per CAPP-seq bulk table for that sample's
 `cappseq_patient`); `pseudotime_points` is each table's real elapsed time in months

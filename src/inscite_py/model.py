@@ -1,6 +1,8 @@
 """CappseqModel pairs a fixed CappseqData + ClonalStructure and evaluates/fits
 ClonalEvolution candidates against them (`binomial_objective`, `independent_vaf_objective`,
-`fit`). SingleCellModel (scDNA-seq inference/simulation) is still an early scaffold.
+`fit`). SingleCellModel pairs fixed SingleCellData with a single-cell likelihood and
+scores, assigns cells to, and searches trees (a thin facade over `sc_likelihood.py`
+and `tree_search.py`).
 
 `_optimize_parameters` (multi-restart SLSQP) is ported unmodified from the now-retired
 `inscite_py.model_legacy.plot_fish`. The pure growth/VAF math (`predict_clonal_fractions`,
@@ -10,21 +12,45 @@ these same names as thin `staticmethod` aliases, so existing call sites are unaf
 `simulate.py` (the generative counterpart) calls `growth.py` directly instead, without
 depending on any of `CappseqModel`'s fit-only machinery.
 
-Placeholder/scaffolding: `SingleCellModel` is not implemented beyond its constructor
-guard. Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
+Plotting a fit lives elsewhere — `ClonalEvolution.plot_fish` (in `types.py`) plots
 any `ClonalEvolution`, whether it came from `fit()` here or from `SimulationData.simulate()`.
 """
 
+import logging
+import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 from scipy.optimize import OptimizeResult, minimize
 
 from inscite_py import growth
+from inscite_py.sc_likelihood import (
+    PresentAtTimeZeroAttachment,
+    ReadCountLikelihood,
+    SingleCellLikelihood,
+    UniformAttachment,
+)
+from inscite_py.tree import Tree
+from inscite_py.tree_moves import MoveSet
+from inscite_py.tree_search import (
+    CappseqTreeScore,
+    CombinedScore,
+    DependentCappseqTreeScore,
+    MutationTreeMCMC,
+    SingleCellTreeScore,
+    TreePrior,
+    TreeScore,
+    TreeSearchResult,
+    TreeSizePrior,
+    UniformTreePrior,
+)
+from inscite_py.tree_structure import clone_first_appearance as clone_dates_of
+from inscite_py.tree_structure import variant_first_appearance
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
@@ -36,38 +62,281 @@ from inscite_py.types import (
     SingleCellData,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class SingleCellModel:
-    """Inference from and simulation of scDNA-seq data"""
+    """Single-cell inference on a tree: the package's entry point, a thin facade.
 
-    single_cell_data: SingleCellData | None = None
-    clonal_structure: ClonalStructure | None = None
+    Pairs fixed single-cell data with a single-cell likelihood built from it
+    (the counterpart of ``CappseqModel``). The likelihood lives in
+    ``sc_likelihood.py`` and the tree search in ``tree_search.py``.
 
-    def __post_init__(self):
-        """Validate that at least one of `single_cell_data`/`clonal_structure` was given.
+    Attributes:
+        single_cell_data: the cells' read counts.
+        likelihood: a ``SingleCellLikelihood`` over the same cells, e.g. a
+            ``ReadCountLikelihood``.
 
-        Raises:
-            ValueError: if both `single_cell_data` and `clonal_structure` are `None`.
-        """
-        if self.single_cell_data is None and self.clonal_structure is None:
+    Raises:
+        TypeError: if ``likelihood`` isn't a ``SingleCellLikelihood``.
+        ValueError: if the likelihood is about other cells than the data.
+    """
+
+    single_cell_data: SingleCellData
+    likelihood: SingleCellLikelihood
+
+    def __post_init__(self) -> None:
+        """Check that the likelihood fits the data."""
+        if not isinstance(self.likelihood, SingleCellLikelihood):
+            raise TypeError(
+                f"likelihood must be a SingleCellLikelihood, got {type(self.likelihood).__name__}."
+            )
+        if list(self.likelihood.cell_ids) != list(self.single_cell_data.cell_ids):
             raise ValueError(
-                "Please provide either single_cell_data or clonal_structure for the SingleCellModel."
+                "The likelihood's cells differ from single_cell_data's cells."
             )
 
-    def assign_cells_by_max_likelihood(
-        self, sc: SingleCellData, structure: ClonalStructure, model
-    ) -> None:
-        """Assign each cell in `sc` to its most likely clone in `structure` under `model`.
+    def log_lik(self, tree: Tree) -> float:
+        """Total log-likelihood of the data given ``tree``."""
+        return self.likelihood.log_lik(tree)
 
-        Not implemented yet — `SingleCellModel` is an early scaffold; this needs a
-        likelihood model for scDNA-seq read counts given a clone's genotype before it
-        can be written.
+    def cell_log_lik(self, tree: Tree) -> np.ndarray:
+        """``(n_cells,)`` log-likelihood of each cell given ``tree``."""
+        return self.likelihood.cell_log_lik(tree)
+
+    def assign_cells_by_max_posterior(
+        self, tree: Tree, *, min_posterior: float = 0.2
+    ) -> pd.Series:
+        """Each cell's most probable node of ``tree``, or unassigned if that node's
+        attachment posterior is below ``min_posterior``.
+
+        Cells without informative reads have a flat posterior (``1/n_nodes`` per
+        node); leaving weakly supported cells unassigned keeps them from being
+        put on the first node (the root) by default.
+
+        Args:
+            tree: the tree to assign cells to.
+            min_posterior: smallest posterior probability, in [0, 1], at which a
+                cell is assigned to its most probable node.
+
+        Returns:
+            Node index (as a string) per cell id, missing (``None``) for unassigned
+            cells; ready for ``SingleCellData.set_cell_assignment``.
 
         Raises:
-            NotImplementedError: always, for now.
+            ValueError: if ``min_posterior`` is not in [0, 1].
         """
-        raise NotImplementedError("Define a likelihood model first, and resolve how .")
+        if not 0.0 <= min_posterior <= 1.0:
+            raise ValueError(f"min_posterior must be in [0, 1], got {min_posterior}.")
+        posterior = self.likelihood.attachment_posterior(tree)
+        nodes = posterior.argmax(axis=1)
+        support = posterior[np.arange(len(nodes)), nodes]
+        return pd.Series(
+            [
+                str(node) if p >= min_posterior else None
+                for node, p in zip(nodes.tolist(), support.tolist(), strict=True)
+            ],
+            index=pd.Index(self.likelihood.cell_ids, name="cell_ids"),
+            dtype=object,
+        )
+
+    def search_tree(
+        self,
+        initial_tree: Tree,
+        *,
+        n_iterations: int,
+        rng: np.random.Generator,
+        moves: MoveSet | None = None,
+        prior: TreePrior | None = None,
+        thin: int = 1,
+        temperature: float = 1.0,
+        capp_data: CappseqData | None = None,
+        cappseq_weight: float | None = None,
+        max_subclones: int | None = None,
+        cappseq_score: str | None = None,
+    ) -> TreeSearchResult:
+        """Run ``MutationTreeMCMC`` on this model's single-cell score, or, with
+        ``capp_data``, on the joint single-cell + CAPP-seq score.
+
+        The joint score of a tree is its single-cell log-likelihood plus
+        ``cappseq_weight`` times its CAPP-seq score, evaluated for every proposed
+        tree. ``cappseq_score`` chooses that score:
+
+        - ``"independent"`` (default): ``CappseqTreeScore``, the CAPP-seq binomial
+          log-likelihood maximised over free clone fractions per time point, with
+          no growth model (the model of ``CappseqModel.fit(mode="independent")``). Fit the growth dynamics afterwards on the chosen tree,
+          e.g. with ``CappseqModel(...).fit(mode="dependent")``.
+        - ``"dependent"``: ``DependentCappseqTreeScore``, the dependent growth-model
+          fit on every tree, with the clones dated from the tree and this model's
+          single-cell data (default settings: no detection thresholds, 1 restart,
+          seed 0). Much slower per tree; build the score yourself and run
+          ``MutationTreeMCMC`` for other settings.
+
+        The CAPP-seq score is built over the start tree's variants (the tree's
+        variant set is the master; CAPP-seq data it lacks are ignored, tree variants
+        missing from it contribute nothing, with a warning).
+
+        With ``capp_data`` the single-cell term only lets clones present at the
+        single-cell time point hold cells (``PresentAtTimeZeroAttachment`` instead
+        of the uniform attachment prior): the variants are dated once
+        (`variant_first_appearance`: 0 if covered in the single cells, else the
+        first CAPP-seq detection), and each tree's nodes by their earliest own
+        variant. Every tree variant must therefore be covered in the single cells
+        or detected by CAPP-seq. ``self.likelihood`` itself is not changed.
+
+        By default the number of nodes stays that of ``initial_tree``. With
+        ``max_subclones`` it varies: the split and merge moves are added
+        (``MoveSet.default(split_merge=True)``) and the prior is
+        ``TreeSizePrior(max_subclones)``, uniform over 1..max_subclones subclones.
+        Read the number of subclones from the samples (the share of samples per
+        size), not from ``best_tree``: single trees of larger sizes carry less
+        prior mass each, so the best single tree is biased towards smaller trees.
+        For other move weights or another prior on the size, pass ``moves`` and a
+        ``TreeSizePrior`` yourself instead. Moves that change the number of nodes
+        with the uniform tree prior give a warning: larger trees would be
+        favoured simply because there are more of them.
+
+        Args:
+            initial_tree: the chain's start.
+            n_iterations: number of proposals.
+            rng: random generator.
+            moves: defaults to ``MoveSet.default()``.
+            prior: defaults to ``UniformTreePrior()``.
+            thin: record every ``thin``-th iteration.
+            temperature: divides the score.
+            capp_data: optional CAPP-seq data to score trees on as well.
+            cappseq_weight: weight of the CAPP-seq term (default 1); only with
+                ``capp_data``.
+            max_subclones: let the number of nodes vary, up to this many
+                subclones (see above); not together with ``moves`` or ``prior``.
+            cappseq_score: ``"independent"`` or ``"dependent"`` (see above); only
+                with ``capp_data``. None means ``"independent"``.
+
+        Raises:
+            ValueError: if ``cappseq_weight`` or ``cappseq_score`` is given without
+                ``capp_data``; if, with ``capp_data``, the likelihood isn't a
+                ``ReadCountLikelihood`` with the uniform attachment prior, or (when
+                the search starts) a tree variant is in neither data set; if ``cappseq_weight`` is negative or not finite; if
+                ``cappseq_score`` is neither ``"independent"`` nor ``"dependent"``; if
+                ``max_subclones`` is given together with ``moves`` or ``prior``, or
+                is below 1; if the prior rules out ``initial_tree`` (e.g. more
+                subclones than ``max_subclones``).
+        """
+        if max_subclones is not None:
+            if moves is not None or prior is not None:
+                raise ValueError(
+                    "max_subclones sets the moves and the prior; pass either "
+                    "max_subclones, or moves and prior yourself."
+                )
+            prior = TreeSizePrior(max_subclones)
+            moves = MoveSet.default(split_merge=True)
+        moves = MoveSet.default() if moves is None else moves
+        prior = UniformTreePrior() if prior is None else prior
+        if isinstance(prior, UniformTreePrior) and any(
+            move.name in _SIZE_CHANGING_MOVES for move in moves.moves
+        ):
+            logger.warning(
+                "The moves change the number of nodes, but the prior is uniform over "
+                "trees: larger trees will be favoured simply because there are more "
+                "of them. Use a TreeSizePrior (or max_subclones)."
+            )
+        if cappseq_score not in (None, "independent", "dependent"):
+            raise ValueError(
+                "cappseq_score must be 'independent' or 'dependent', got "
+                f"{cappseq_score!r}."
+            )
+        score: SingleCellTreeScore | CombinedScore
+        if capp_data is None:
+            if cappseq_weight is not None:
+                raise ValueError("cappseq_weight is only used with capp_data.")
+            if cappseq_score is not None:
+                raise ValueError("cappseq_score is only used with capp_data.")
+            score = SingleCellTreeScore(self.likelihood)
+        else:
+            score = SingleCellTreeScore(
+                self._present_at_time_zero_likelihood(
+                    capp_data, initial_tree.variant_names
+                )
+            )
+            weight = 1.0 if cappseq_weight is None else float(cappseq_weight)
+            if not (math.isfinite(weight) and weight >= 0):
+                raise ValueError(
+                    f"cappseq_weight must be finite and non-negative, got {weight}."
+                )
+            if weight > 0:
+                if (
+                    capp_data.data.uns["reference_genome"]
+                    != self.single_cell_data.data.uns["reference_genome"]
+                ):
+                    raise ValueError(
+                        "capp_data and single_cell_data must use the same reference_genome."
+                    )
+                cappseq: TreeScore
+                if cappseq_score == "dependent":
+                    cappseq = DependentCappseqTreeScore(
+                        capp_data, self.single_cell_data, initial_tree.variant_names
+                    )
+                else:
+                    cappseq = CappseqTreeScore(capp_data, initial_tree.variant_names)
+                score = CombinedScore(terms=[score, cappseq], weights=[1.0, weight])
+        mcmc = MutationTreeMCMC(
+            score=score,
+            moves=moves,
+            n_iterations=n_iterations,
+            prior=prior,
+            thin=thin,
+            temperature=temperature,
+        )
+        return mcmc.run(initial_tree, rng=rng)
+
+    def _present_at_time_zero_likelihood(
+        self, capp_data: CappseqData, variant_names: tuple[str, ...]
+    ) -> ReadCountLikelihood:
+        """This model's likelihood with ``PresentAtTimeZeroAttachment`` over
+        ``variant_names``, dated from ``capp_data`` and the single cells."""
+        likelihood = self.likelihood
+        if not (
+            isinstance(likelihood, ReadCountLikelihood)
+            and type(likelihood.attachment_prior) is UniformAttachment
+        ):
+            raise ValueError(
+                "With capp_data the search sets the attachment prior itself "
+                "(PresentAtTimeZeroAttachment); build the ReadCountLikelihood with "
+                "the default attachment_prior."
+            )
+        dates = variant_first_appearance(
+            capp_data, self.single_cell_data, variant_names
+        )
+        return likelihood.with_attachment_prior(
+            PresentAtTimeZeroAttachment(
+                variant_names=variant_names, variant_dates=dates
+            )
+        )
+
+
+# Starting value of each appearing clone's fraction at its appearance time.
+_INITIAL_APPEARANCE_FRACTION_GUESS = 0.05
+
+
+def _entering_fractions_constraint(indices: np.ndarray) -> dict:
+    """scipy inequality-constraint dict: the appearance fractions at ``indices``
+    (clones appearing at the same time) sum to less than 1."""
+    index = jnp.asarray(indices)
+
+    def constraint_fun(params):
+        """Room left for the clones already present (must stay positive)."""
+        return 1.0 - 1e-6 - jnp.sum(params[index])
+
+    def constraint_jac(params):
+        """-1 on ``indices``, 0 elsewhere."""
+        return jnp.zeros_like(params).at[index].set(-1.0)
+
+    return {"type": "ineq", "fun": constraint_fun, "jac": constraint_jac}
+
+
+# Moves that change the number of nodes (by name, so custom moves can opt in).
+_SIZE_CHANGING_MOVES = frozenset({"split_node", "merge_nodes"})
 
 
 def _optimize_parameters(
@@ -77,23 +346,42 @@ def _optimize_parameters(
     constraints: list | None = None,
     n_restarts: int = 10,
     random_seed: int | None = None,
+    scale: float = 1.0,
 ) -> OptimizeResult:
     """
     Optimize parameters for the ctDNA model using multiple random restarts.
 
+    SLSQP isn't scale-invariant: on a negative log-likelihood of many reads (large
+    values and gradients) it can stop after its first step ("Positive directional
+    derivative for linesearch"). It therefore minimises the objective divided by
+    ``scale``; the optimum doesn't move, and the returned ``fun``/``jac`` are
+    multiplied back, so they belong to the unscaled objective.
+
     Args:
-        binomial_objective (callable): The objective function to minimize.
+        binomial_objective (callable): The objective function to minimize, returning
+            ``(value, gradient)``.
         initial_guess (np.ndarray): Initial guess for the optimizer.
         bounds (list): Bounds for the optimizer.
         constraints (list, optional): Constraints for the optimizer. Defaults to None.
         n_restarts (int, optional): Number of random restarts. Defaults to 10.
         random_seed (int, optional): Random seed for reproducibility. Defaults to 42.
+        scale (float, optional): Positive divisor of the objective for the
+            optimizer; the fit modes pass the number of observations (variants x
+            time points). Defaults to 1.
 
     Returns:
         scipy.optimize.OptimizeResult: The best optimization result found.
     """
     if n_restarts < 1:
         raise ValueError(f"n_restarts must be at least 1, got {n_restarts}.")
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError(f"scale must be positive and finite, got {scale}.")
+
+    def scaled_objective(params):
+        """The objective and its gradient, divided by ``scale``."""
+        value, gradient = binomial_objective(params)
+        return value / scale, gradient / scale
+
     if random_seed is not None:
         np.random.seed(random_seed)
     results = []
@@ -103,7 +391,7 @@ def _optimize_parameters(
         )
         results.append(
             minimize(
-                binomial_objective,
+                scaled_objective,
                 initial_guess_perturbed,
                 method="SLSQP",
                 bounds=bounds,
@@ -113,6 +401,9 @@ def _optimize_parameters(
             )
         )
 
+    for result in results:
+        result.fun = result.fun * scale
+        result.jac = result.jac * scale
     # min() keeps the first of tied results, same as a strict `<` running best.
     return min(results, key=lambda result: result.fun)
 
@@ -124,6 +415,14 @@ class CappseqModel:
     Attributes:
         capp_data: Observed longitudinal CAPP-seq reads.
         structure: The (fixed) clonal genotype to evaluate dynamics against.
+        single_cell_data: Optional single-cell data, sampled at time 0. With it, every
+            variant (CAPP-seq or single-cell) is dated once, at construction
+            (`tree_structure.variant_first_appearance`), so `fit(mode="dependent",
+            tree=...)` only has to group the dates by node; that keeps a fit per tree
+            cheap enough for an MCMC.
+        min_vaf: CAPP-seq detection threshold for that dating (see
+            `CappseqData.masked_vaf`).
+        min_reads: Likewise, the minimum number of supporting reads.
 
     `capp_data` and `structure` must already share the exact same variants, in the exact
     same order — checked at construction. Reconciling two independently-produced variant
@@ -138,13 +437,23 @@ class CappseqModel:
 
     capp_data: CappseqData
     structure: ClonalStructure
+    single_cell_data: SingleCellData | None = None
+    min_vaf: float = 0.0
+    min_reads: int = 0
+    _variant_dates: dict[str, float] | None = field(
+        init=False, default=None, repr=False, compare=False
+    )
+    _dates_by_variant_set: dict[tuple[str, ...], np.ndarray] = field(
+        init=False, default_factory=dict, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate that `capp_data` and `structure` share the exact same variants, in
-        the exact same order.
+        the exact same order, and, given `single_cell_data`, date every variant.
 
         Raises:
-            ValueError: if the two variant lists differ, whether in membership or order.
+            ValueError: if the two variant lists differ, whether in membership or
+                order; or, given `single_cell_data`, if 0 is not a CAPP-seq time point.
         """
         capp_variants = list(self.capp_data.variant_names)
         structure_variants = list(self.structure.variant_names)
@@ -154,6 +463,23 @@ class CappseqModel:
                 "same order — got "
                 f"{len(capp_variants)} vs. {len(structure_variants)} variants, "
                 f"{'same set, different order' if set(capp_variants) == set(structure_variants) else 'different sets'}."
+            )
+        if self.single_cell_data is not None:
+            in_capp = set(capp_variants)
+            names = capp_variants + [
+                name
+                for name in self.single_cell_data.variant_names
+                if name not in in_capp
+            ]
+            dates = variant_first_appearance(
+                self.capp_data,
+                self.single_cell_data,
+                names,
+                min_vaf=self.min_vaf,
+                min_reads=self.min_reads,
+            )
+            object.__setattr__(
+                self, "_variant_dates", dict(zip(names, dates.tolist(), strict=True))
             )
 
     def check_compatible_independent(self, evolution: ClonalEvolution) -> None:
@@ -257,70 +583,9 @@ class CappseqModel:
 
     # -- Public API: same two objective modes plot_fish.setup_ctDNA_model offers. --
 
-    def _compute_clonal_first_appearance(
-        self, *, min_vaf: float = 0.0, min_reads: int = 0
-    ) -> jnp.ndarray:
-        """A lightweight function that computes when a clone appears for the first time, by looking at the variants that
-        exist in that clone (as defined in clonal structure) and taking the earliest time point at which one of these variants
-        is genuinely detected (see `min_vaf`/`min_reads`).
-
-        Not an optimization/fit — a direct heuristic read off the observed data, meant to
-        seed (or stand in for) `clone_first_appearance` without any nested search.
-
-        A clone with no distinguishing variants in `structure` (e.g. the reference clone,
-        clone 0, which by convention carries none), or whose variants are never detected
-        in `capp_data` at all, defaults to `capp_data`'s earliest observed pseudotime
-        (founding) — `capp_data`'s pseudotimes are assumed ascending, same convention
-        used throughout this class.
-
-        Args:
-            min_vaf: Passed straight through to `capp_data.masked_vaf` — see there for
-                what counts as a genuine detection versus background noise (e.g. a
-                single stray supporting read at high depth).
-            min_reads: Passed straight through to `capp_data.masked_vaf`, same as `min_vaf`.
-
-        Returns:
-            `clone_first_appearance`, shape (n_clones,) — one of `capp_data`'s observed
-            pseudotimes per clone, suitable to pass straight into
-            `fit(mode="dependent", clone_first_appearance=...)`.
-
-        Vectorized as a single boolean matrix product across all clones at once (no
-        per-clone Python loop, no `jax.vmap`) — the per-clone variant subset has a
-        different size for each clone, which isn't a fixed shape `jax.vmap` can batch
-        over; and `jax.vmap`'s tracing/dispatch overhead isn't worth paying here anyway,
-        since this is never differentiated and the arrays involved are small.
-        """
-        pseudotimes = np.asarray(
-            self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
-        )
-        clone_variant_mask = (
-            np.asarray(self.structure.data.layers[_LAYER_VARIANT_ALLELES]) > 0
-        )  # (n_clones, n_variants)
-        masked_vaf = self.capp_data.masked_vaf(min_vaf=min_vaf, min_reads=min_reads)
-        detected = ~np.isnan(masked_vaf)  # (n_timepoints, n_variants)
-
-        # clone_detected[c, t] = True iff clone c has >=1 variant detected at timepoint t.
-        clone_detected = (
-            clone_variant_mask.astype(np.int32) @ detected.astype(np.int32).T > 0
-        )  # (n_clones, n_timepoints)
-
-        # Also False for a clone with zero distinguishing variants (its clone_variant_mask
-        # row is all-False, so its clone_detected row is automatically all-False too) —
-        # one check covers both fallback-to-founding cases.
-        has_detection = clone_detected.any(axis=1)
-        first_indices = np.argmax(
-            clone_detected, axis=1
-        )  # first True per row; 0 if never detected
-
-        first_appearance = np.where(
-            has_detection, pseudotimes[first_indices], pseudotimes[0]
-        )
-
-        return jnp.asarray(first_appearance)
-
     def _neg_log_likelihood(self, clonal_fractions: jnp.ndarray) -> jax.Array:
         """Negative log-binomial likelihood of `capp_data`'s observed reads, given
-        `clonal_fractions`. Shared by `binomial_objective`/`independent_vaf_objective` —
+        `clonal_fractions`; entries with zero depth contribute 0. Shared by `binomial_objective`/`independent_vaf_objective` —
         they differ only in how `clonal_fractions` (n_clones, n_timepoints) is derived,
         not in how it's scored against the observed reads.
         """
@@ -337,8 +602,9 @@ class CappseqModel:
         eps = 1e-7
         vafs = vafs * (1 - 2 * eps) + eps
 
-        # Clamp depths to at least 1 to avoid zero-depth instability
-        depths_int = jnp.maximum(cappseq_total_alleles.astype(jnp.int32), 1)
+        # Zero depth is no observation: log_binom scores it as exactly 0 (no clamp to
+        # depth 1, which would count it as one reference read).
+        depths_int = cappseq_total_alleles.astype(jnp.int32)
         supporting_reads_int = cappseq_variant_alleles.astype(jnp.int32)
         log_binomial_probs = self.log_binomial_model(
             supporting_reads_int, depths_int, vafs
@@ -414,8 +680,8 @@ class CappseqModel:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
-        min_vaf: float = 0.0,
-        min_reads: int = 0,
+        clone_first_appearance: jnp.ndarray | np.ndarray | None = None,
+        tree: Tree | None = None,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.
 
@@ -428,15 +694,21 @@ class CappseqModel:
                 (`mode="independent"`) or `initial_condition` (`mode="dependent"`) are held
                 fixed at `structure`'s own `relative_proportions` (its scDNA-derived genotype
                 proportions) rather than optimized. If False, they're free parameters too.
+                In `mode="dependent"`, each clone appearing after the first time point
+                has one more free parameter either way: its fraction at its appearance
+                time (`ClonalEvolution.appearance_fraction`).
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
-            min_vaf: `mode="dependent"` only — passed to `_compute_clonal_first_appearance`
-                (see there, and `CappseqData.masked_vaf`) when seeding
-                `clone_first_appearance`. Ignored for `mode="independent"`. Defaults
-                (`min_vaf=0.0`, `min_reads=0`) reproduce the old, pre-`masked_vaf`
-                behavior of treating any nonzero read count as a detection; raise them
-                to require a more confident detection instead.
-            min_reads: `mode="dependent"` only — same as `min_vaf`.
+            clone_first_appearance: `mode="dependent"` only, required there: each
+                clone's first-appearance pseudotime, held fixed during the fit,
+                normally from `tree_structure.clone_first_appearance`. Each value
+                must be one of `capp_data`'s pseudotimes, and clone 0 must appear at
+                the earliest. The fitted `ClonalEvolution` carries it.
+            tree: `mode="dependent"` only, instead of `clone_first_appearance`: the
+                tree `structure` was converted from (node ``v`` is clone ``v``, not
+                checked). Its clones are dated with `tree_structure.clone_first_appearance`
+                from the dates computed at construction, which needs
+                `single_cell_data`.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -446,25 +718,101 @@ class CappseqModel:
             for diagnostics (`.success`, `.message`, `.nit`, ...).
 
         Raises:
-            ValueError: if `mode` is neither `"independent"` nor `"dependent"`.
+            ValueError: if `mode` is neither `"independent"` nor `"dependent"`; if
+                `clone_first_appearance` or `tree` is passed with `mode="independent"`;
+                if both are passed; if `tree` is passed without `single_cell_data`; if
+                a tree variant is unsupported by data; or if the dates are invalid
+                (see above).
+            NotImplementedError: with `mode="dependent"` and neither
+                `clone_first_appearance` nor `tree`; dating the clones of a structure
+                without a tree isn't implemented.
         """
         if mode == "independent":
+            if clone_first_appearance is not None or tree is not None:
+                raise ValueError(
+                    'clone_first_appearance and tree are only used with mode="dependent".'
+                )
             return self._fit_independent(
                 fix_initial_timepoint=fix_initial_timepoint,
                 n_restarts=n_restarts,
                 random_seed=random_seed,
             )
         if mode == "dependent":
-            clone_first_appearance = self._compute_clonal_first_appearance(
-                min_vaf=min_vaf, min_reads=min_reads
-            )
+            appearance: jnp.ndarray | np.ndarray
+            if tree is not None:
+                if clone_first_appearance is not None:
+                    raise ValueError("Pass either clone_first_appearance or tree.")
+                appearance = clone_dates_of(tree, self._tree_variant_dates(tree))
+            elif clone_first_appearance is not None:
+                appearance = clone_first_appearance
+            else:
+                raise NotImplementedError(
+                    'fit(mode="dependent") needs a tree (or clone_first_appearance); '
+                    "dating the clones of a structure without a tree isn't implemented."
+                )
             return self._fit_dependent(
                 fix_initial_timepoint=fix_initial_timepoint,
-                clone_first_appearance=clone_first_appearance,
+                clone_first_appearance=self._checked_first_appearance(appearance),
                 n_restarts=n_restarts,
                 random_seed=random_seed,
             )
         raise ValueError(f"mode must be 'independent' or 'dependent', got {mode!r}.")
+
+    def _tree_variant_dates(self, tree: Tree) -> np.ndarray:
+        """The construction-time dates of ``tree``'s variants (NaN if the data don't
+        support one), cached per variant set, which a tree search keeps fixed.
+
+        Raises:
+            ValueError: if the model has no `single_cell_data`.
+        """
+        if self._variant_dates is None:
+            raise ValueError(
+                "Dating a tree's clones needs single_cell_data (the time-0 sample); "
+                "create the CappseqModel with it."
+            )
+        names = tuple(tree.variant_names)
+        dates = self._dates_by_variant_set.get(names)
+        if dates is None:
+            dates = np.array([self._variant_dates.get(n, np.nan) for n in names])
+            self._dates_by_variant_set[names] = dates
+        return dates
+
+    @property
+    def _n_observations(self) -> int:
+        """Number of CAPP-seq observations (variants x time points): the divisor of
+        the objective for the optimizer (see `_optimize_parameters`)."""
+        return int(np.asarray(self.capp_data.data.layers[_LAYER_TOTAL_ALLELES]).size)
+
+    def _checked_first_appearance(
+        self, appearance: jnp.ndarray | np.ndarray
+    ) -> jnp.ndarray:
+        """``appearance`` as a float array, after checking it has one entry per clone,
+        only observed pseudotimes, and clone 0 at the earliest one.
+
+        Raises:
+            ValueError: naming ``clone_first_appearance``, if any check fails.
+        """
+        values = np.asarray(appearance, dtype=float)
+        pseudotimes = np.asarray(
+            self.capp_data.data.obs[_OBS_PSEUDOTIME_COL], dtype=float
+        )
+        if values.shape != (self.structure.n_clones,):
+            raise ValueError(
+                f"clone_first_appearance must have one entry per clone "
+                f"({self.structure.n_clones}), got shape {values.shape}."
+            )
+        unobserved = sorted(set(values.tolist()) - set(pseudotimes.tolist()))
+        if unobserved:
+            raise ValueError(
+                f"clone_first_appearance must use observed pseudotimes; {unobserved} "
+                f"are not among {pseudotimes.tolist()}."
+            )
+        if values[0] != pseudotimes[0]:
+            raise ValueError(
+                "clone_first_appearance must put clone 0 (the reference clone) at the "
+                f"earliest pseudotime {pseudotimes[0]}, got {values[0]}."
+            )
+        return jnp.asarray(values)
 
     @staticmethod
     def _simplex_constraint(start: int, end: int) -> dict:
@@ -492,20 +840,22 @@ class CappseqModel:
         n_restarts: int,
         random_seed: int | None,
     ):
-        """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free)
-        and `initial_condition` (free unless `fix_initial_timepoint`) against
-        `binomial_objective`, with `clone_first_appearance` held fixed throughout.
+        """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free),
+        `initial_condition` (free unless `fix_initial_timepoint`) and each appearing
+        clone's `appearance_fraction` (always free) against `binomial_objective`, with
+        `clone_first_appearance` held fixed throughout.
 
         Builds a flat optimizer parameter vector, an `objective`/`unpack` closure pair
-        matching that layout (differing depending on `fix_initial_timepoint`), and hands
-        them to `_optimize_parameters`.
+        matching that layout (with or without the `initial_condition` block), and hands
+        them to `_optimize_parameters`. Fractions of clones appearing at the same time
+        are constrained to sum to less than 1.
 
         Args:
             fix_initial_timepoint: If True, `initial_condition` is fixed at `structure`'s
                 own `relative_proportions` and only `relative_fitness` is optimized. If
                 False, both are free parameters.
             clone_first_appearance: Fixed (not fit) per-clone first-appearance pseudotimes,
-                normally from `_compute_clonal_first_appearance`.
+                normally from `tree_structure.clone_first_appearance`.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
 
@@ -516,76 +866,77 @@ class CappseqModel:
         pseudotimes = jnp.asarray(
             self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
         )
-
-        if fix_initial_timepoint:
-            # Only relative_fitness (n_clones - 1,) is free; initial_condition is fixed at
-            # structure's own relative_proportions — same convention as _fit_independent's
-            # fixed t0, and matching plot_fish.setup_ctDNA_model's fitness-model,
-            # fixed_ic is not None branch.
-            fixed_ic = jnp.asarray(
+        appearance = np.asarray(clone_first_appearance)
+        appearing = np.flatnonzero(appearance > appearance.min())
+        n_fitness = n_clones - 1
+        # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,;
+        # absent if fixed), appearance_fraction of the appearing clones].
+        # initial_condition's layout matches plot_fish.setup_ctDNA_model's fitness model.
+        n_initial = 0 if fix_initial_timepoint else n_clones
+        seeds_start = n_fitness + n_initial
+        # Fixed initial_condition: structure's own relative_proportions, same convention
+        # as _fit_independent's fixed t0.
+        fixed_ic = (
+            jnp.asarray(
                 self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy()
             )
+            if fix_initial_timepoint
+            else None
+        )
 
-            def objective(params: jnp.ndarray) -> jax.Array:
-                """`binomial_objective` with `params` as `relative_fitness` and
-                `initial_condition` fixed at `fixed_ic`."""
-                evolution = ClonalEvolution(
-                    relative_fitness=params,
-                    initial_condition=fixed_ic,
-                    clone_first_appearance=clone_first_appearance,
-                )
-                return self.binomial_objective(evolution)
-
-            def unpack(params: jnp.ndarray) -> ClonalEvolution:
-                """The optimizer's flat `params` (= `relative_fitness`), rebuilt into a
-                full `ClonalEvolution` with `initial_condition` fixed at `fixed_ic`."""
-                return ClonalEvolution(
-                    relative_fitness=params,
-                    initial_condition=fixed_ic,
-                    pseudotime_points=pseudotimes,
-                )
-
-            objective_and_grad = jax.value_and_grad(objective)
-            initial_guess = np.ones(n_clones - 1)
-            bounds = [(0.5, 2.0)] * (n_clones - 1)
-            constraints = None
-        else:
-            # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,)],
-            # same layout as plot_fish.setup_ctDNA_model's fitness-model, fixed_ic=None branch.
-            def objective(params: jnp.ndarray) -> jax.Array:
-                """`binomial_objective` with `params` split into a leading
-                `relative_fitness` block and a trailing `initial_condition` block."""
-                evolution = ClonalEvolution(
-                    relative_fitness=params[: n_clones - 1],
-                    initial_condition=params[n_clones - 1 :],
-                    clone_first_appearance=clone_first_appearance,
-                )
-                return self.binomial_objective(evolution)
-
-            def unpack(params: jnp.ndarray) -> ClonalEvolution:
-                """The optimizer's flat `params` (= `relative_fitness` then
-                `initial_condition`), rebuilt into a full `ClonalEvolution`."""
-                return ClonalEvolution(
-                    relative_fitness=params[: n_clones - 1],
-                    initial_condition=params[n_clones - 1 :],
-                    pseudotime_points=pseudotimes,
-                )
-
-            objective_and_grad = jax.value_and_grad(objective)
-            initial_guess = np.concatenate(
-                [np.ones(n_clones - 1), np.full(n_clones, 1.0 / n_clones)]
+        def evolution_of(params: jnp.ndarray, **extra) -> ClonalEvolution:
+            """The flat optimizer ``params`` as a `ClonalEvolution`."""
+            initial = (
+                fixed_ic if fixed_ic is not None else params[n_fitness:seeds_start]
             )
-            bounds = [(0.5, 2.0)] * (n_clones - 1) + [(1e-6, 1.0)] * n_clones
+            seeds = jnp.zeros(n_clones).at[appearing].set(params[seeds_start:])
+            return ClonalEvolution(
+                relative_fitness=params[:n_fitness],
+                initial_condition=initial,
+                clone_first_appearance=clone_first_appearance,
+                appearance_fraction=seeds,
+                **extra,
+            )
 
-            constraints = [self._simplex_constraint(n_clones - 1, 2 * n_clones - 1)]
+        def objective(params: jnp.ndarray) -> jax.Array:
+            """`binomial_objective` of the evolution ``params`` describe."""
+            return self.binomial_objective(evolution_of(params))
+
+        def unpack(params: jnp.ndarray) -> ClonalEvolution:
+            """The fitted evolution, with the observed pseudotimes attached."""
+            return evolution_of(params, pseudotime_points=pseudotimes)
+
+        # Compiled once per fit (the closure is new each time); evaluating eagerly
+        # costs far more over the optimizer's many calls.
+        objective_and_grad = jax.jit(jax.value_and_grad(objective))
+        initial_guess = np.concatenate(
+            [
+                np.ones(n_fitness),
+                np.full(n_initial, 1.0 / n_clones),
+                np.full(len(appearing), _INITIAL_APPEARANCE_FRACTION_GUESS),
+            ]
+        )
+        bounds = (
+            [(0.5, 2.0)] * n_fitness
+            + [(1e-6, 1.0)] * n_initial
+            + [(1e-6, 1.0 - 1e-6)] * len(appearing)
+        )
+        constraints = []
+        if not fix_initial_timepoint:
+            constraints.append(self._simplex_constraint(n_fitness, seeds_start))
+        for time in np.unique(appearance[appearing]):
+            together = seeds_start + np.flatnonzero(appearance[appearing] == time)
+            if len(together) > 1:
+                constraints.append(_entering_fractions_constraint(together))
 
         result = _optimize_parameters(
             objective_and_grad,
             initial_guess,
             bounds,
-            constraints,
+            constraints or None,
             n_restarts=n_restarts,
             random_seed=random_seed,
+            scale=self._n_observations,
         )
         return unpack(result.x), result
 
@@ -666,6 +1017,7 @@ class CappseqModel:
             constraints,
             n_restarts=n_restarts,
             random_seed=random_seed,
+            scale=self._n_observations,
         )
         return ClonalEvolution(
             clonal_fractions=unpack_clonal_fractions(result.x),
