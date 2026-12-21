@@ -35,9 +35,11 @@ from inscite_py.tree_moves import MoveSet
 from inscite_py.tree_search import (
     CappseqTreeScore,
     CombinedScore,
+    DependentCappseqTreeScore,
     MutationTreeMCMC,
     SingleCellTreeScore,
     TreePrior,
+    TreeScore,
     TreeSearchResult,
     TreeSizePrior,
     UniformTreePrior,
@@ -147,18 +149,28 @@ class SingleCellModel:
         capp_data: CappseqData | None = None,
         cappseq_weight: float | None = None,
         max_subclones: int | None = None,
+        cappseq_score: str | None = None,
     ) -> TreeSearchResult:
         """Run ``MutationTreeMCMC`` on this model's single-cell score, or, with
         ``capp_data``, on the joint single-cell + CAPP-seq score.
 
         The joint score of a tree is its single-cell log-likelihood plus
-        ``cappseq_weight`` times its ``CappseqTreeScore`` (the CAPP-seq binomial
-        log-likelihood maximised over free clone fractions per time point), evaluated
-        for every proposed tree. The CAPP-seq score is built over the start tree's
-        variants (the tree's variant set is the master; CAPP-seq data it lacks are
-        ignored, tree variants missing from it contribute nothing, with a warning).
-        Fit the growth dynamics afterwards on the chosen tree, e.g. with
-        ``CappseqModel(...).fit(mode="dependent")``.
+        ``cappseq_weight`` times its CAPP-seq score, evaluated for every proposed
+        tree. ``cappseq_score`` chooses that score:
+
+        - ``"profiled"`` (default): ``CappseqTreeScore``, the CAPP-seq binomial
+          log-likelihood maximised over free clone fractions per time point, with
+          no growth model. Fit the growth dynamics afterwards on the chosen tree,
+          e.g. with ``CappseqModel(...).fit(mode="dependent")``.
+        - ``"dependent"``: ``DependentCappseqTreeScore``, the dependent growth-model
+          fit on every tree, with the clones dated from the tree and this model's
+          single-cell data (default settings: no detection thresholds, 1 restart,
+          seed 0). Much slower per tree; build the score yourself and run
+          ``MutationTreeMCMC`` for other settings.
+
+        The CAPP-seq score is built over the start tree's variants (the tree's
+        variant set is the master; CAPP-seq data it lacks are ignored, tree variants
+        missing from it contribute nothing, with a warning).
 
         By default the number of nodes stays that of ``initial_tree``. With
         ``max_subclones`` it varies: the split and merge moves are added
@@ -185,12 +197,16 @@ class SingleCellModel:
                 ``capp_data``.
             max_subclones: let the number of nodes vary, up to this many
                 subclones (see above); not together with ``moves`` or ``prior``.
+            cappseq_score: ``"profiled"`` or ``"dependent"`` (see above); only
+                with ``capp_data``. None means ``"profiled"``.
 
         Raises:
-            ValueError: if ``cappseq_weight`` is given without ``capp_data``, or is
-                negative or not finite; if ``max_subclones`` is given together with
-                ``moves`` or ``prior``, or is below 1; if the prior rules out
-                ``initial_tree`` (e.g. more subclones than ``max_subclones``).
+            ValueError: if ``cappseq_weight`` or ``cappseq_score`` is given without
+                ``capp_data``; if ``cappseq_weight`` is negative or not finite; if
+                ``cappseq_score`` is neither ``"profiled"`` nor ``"dependent"``; if
+                ``max_subclones`` is given together with ``moves`` or ``prior``, or
+                is below 1; if the prior rules out ``initial_tree`` (e.g. more
+                subclones than ``max_subclones``).
         """
         if max_subclones is not None:
             if moves is not None or prior is not None:
@@ -213,9 +229,16 @@ class SingleCellModel:
         score: SingleCellTreeScore | CombinedScore = SingleCellTreeScore(
             self.likelihood
         )
+        if cappseq_score not in (None, "profiled", "dependent"):
+            raise ValueError(
+                "cappseq_score must be 'profiled' or 'dependent', got "
+                f"{cappseq_score!r}."
+            )
         if capp_data is None:
             if cappseq_weight is not None:
                 raise ValueError("cappseq_weight is only used with capp_data.")
+            if cappseq_score is not None:
+                raise ValueError("cappseq_score is only used with capp_data.")
         else:
             weight = 1.0 if cappseq_weight is None else float(cappseq_weight)
             if not (math.isfinite(weight) and weight >= 0):
@@ -230,13 +253,14 @@ class SingleCellModel:
                     raise ValueError(
                         "capp_data and single_cell_data must use the same reference_genome."
                     )
-                score = CombinedScore(
-                    terms=[
-                        score,
-                        CappseqTreeScore(capp_data, initial_tree.variant_names),
-                    ],
-                    weights=[1.0, weight],
-                )
+                cappseq: TreeScore
+                if cappseq_score == "dependent":
+                    cappseq = DependentCappseqTreeScore(
+                        capp_data, self.single_cell_data, initial_tree.variant_names
+                    )
+                else:
+                    cappseq = CappseqTreeScore(capp_data, initial_tree.variant_names)
+                score = CombinedScore(terms=[score, cappseq], weights=[1.0, weight])
         mcmc = MutationTreeMCMC(
             score=score,
             moves=moves,
@@ -613,7 +637,7 @@ class CappseqModel:
         fix_initial_timepoint: bool = False,
         n_restarts: int = 10,
         random_seed: int | None = None,
-        clone_first_appearance: jnp.ndarray | None = None,
+        clone_first_appearance: jnp.ndarray | np.ndarray | None = None,
         tree: Tree | None = None,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.

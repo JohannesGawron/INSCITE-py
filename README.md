@@ -156,9 +156,14 @@ running the `docs` task above.
   - moves that change the number of clones (the start tree fixes it);
   - learning the single-cell site-model parameters from the data.
 
-  The CAPP-seq term costs ~0.3–0.4 s per iteration at ~180 clones and tends to
-  dominate the joint score (`cappseq_weight` adjusts it). See
-  `dev/tree_scaffold/ROADMAP.md`.
+  The CAPP-seq term is either profiled over free clone fractions (default,
+  `CappseqTreeScore`, ~0.3–0.4 s per iteration at ~180 clones) or, with
+  `cappseq_score="dependent"`, the dependent growth-model fit on every tree
+  (`DependentCappseqTreeScore`; clones dated from the tree). The dependent score
+  compiles once per fit (~0.6 s per tree even at 4 clones) and uses the fit's value
+  whether or not it converged, so a fit that stops early makes the score depend on
+  the optimizer, not just the tree. The CAPP-seq term tends to dominate the joint
+  score (`cappseq_weight` adjusts it). See `dev/tree_scaffold/ROADMAP.md`.
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
