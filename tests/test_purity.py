@@ -28,6 +28,7 @@ from inscite_py.growth import (
     clonal_fractions_with_purity,
     forecast_purity,
     predict_clonal_fractions_with_appearing_subclones,
+    predict_clonal_fractions_with_purity,
     purity_log_prior,
 )
 from inscite_py.model import CappseqModel
@@ -415,3 +416,68 @@ def test_simulation_without_purity_is_unchanged():
 def test_simulation_rejects_purity_of_the_wrong_length():
     with pytest.raises(ValueError, match="purity"):
         _simulation(purity=TRUE_PURITY[:4])
+
+
+# ---------------------------------------------------------------------------
+# Fractions at arbitrary times (for plotting and projection)
+# ---------------------------------------------------------------------------
+
+
+def _fitted_like(**fields) -> ClonalEvolution:
+    """A purity evolution as `fit` returns it: purity at the observed times plus the
+    hyperparameters it was fitted with."""
+    return _evolution(
+        purity=jnp.asarray(TRUE_PURITY),
+        purity_hyperparameters=HYPERPARAMETERS,
+        **fields,
+    )
+
+
+def test_predicted_fractions_at_the_observed_times_use_the_fitted_purity():
+    evolution = _fitted_like()
+
+    result = predict_clonal_fractions_with_purity(evolution, TIMES)
+
+    np.testing.assert_allclose(
+        result, clonal_fractions_with_purity(evolution, TIMES), rtol=1e-6
+    )
+
+
+def test_predicted_fractions_between_and_after_the_observed_times():
+    """Purity at new times is the GP forecast, at observed times (0 and 5 here) the
+    fitted purity; the tumour composition is the growth model without clone 0,
+    evaluated at the same times."""
+    evolution = _fitted_like()
+    times = np.array([0.0, 0.5, 2.5, 5.0, 6.5, 9.0])
+    purity = np.asarray(
+        forecast_purity(jnp.asarray(TRUE_PURITY), TIMES, times, HYPERPARAMETERS)
+    )
+    purity[[0, 3]] = TRUE_PURITY[[0, 5]]
+    without_clone_0 = _evolution(initial_condition=jnp.array([0.0, 0.1, 0.15, 0.05]))
+    composition = np.asarray(
+        predict_clonal_fractions_with_appearing_subclones(without_clone_0, times)
+    )[1:]
+
+    result = np.asarray(predict_clonal_fractions_with_purity(evolution, times))
+
+    np.testing.assert_allclose(result[0], 1.0 - purity, rtol=1e-6)
+    np.testing.assert_allclose(result[1:], purity * composition, rtol=1e-6)
+
+
+def test_predicted_fractions_need_the_purity_hyperparameters():
+    evolution = _evolution(purity=jnp.asarray(TRUE_PURITY))
+
+    with pytest.raises(ValueError, match="purity_hyperparameters"):
+        predict_clonal_fractions_with_purity(evolution, np.array([0.0, 6.5]))
+
+
+def test_predicted_fractions_need_the_observed_times():
+    evolution = ClonalEvolution(
+        relative_fitness=jnp.array([1.3, 0.8, 1.1]),
+        initial_condition=jnp.array([0.7, 0.1, 0.15, 0.05]),
+        purity=jnp.asarray(TRUE_PURITY),
+        purity_hyperparameters=HYPERPARAMETERS,
+    )
+
+    with pytest.raises(ValueError, match="pseudotime_points"):
+        predict_clonal_fractions_with_purity(evolution, np.array([0.0, 6.5]))

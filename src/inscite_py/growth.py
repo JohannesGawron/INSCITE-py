@@ -207,6 +207,60 @@ def clonal_fractions_with_purity(
     return jnp.concatenate([(1.0 - purity)[None, :], purity * composition[1:]], axis=0)
 
 
+def predict_clonal_fractions_with_purity(
+    clonal_evolution: ClonalEvolution, times: np.ndarray | jnp.ndarray
+) -> jnp.ndarray:
+    """Clonal fractions with purity at any `times` (e.g. a plotting grid, or times
+    past the last observation), not only at the observed `pseudotime_points`.
+
+    The purity at `times` is the fitted `purity` where a time equals an observed
+    pseudotime point, and the Gaussian process's conditional mean
+    (`forecast_purity`) elsewhere. With it, the fractions are as in
+    `clonal_fractions_with_purity`: clone 0 has ``1 - purity``, the tumour clones
+    share ``purity`` by the growth model run without clone 0.
+
+    Args:
+        clonal_evolution: A purity fit, as `CappseqModel.fit` returns it:
+            `purity` at `pseudotime_points`, plus `purity_hyperparameters`.
+        times: Ascending times; they must include every `clone_first_appearance`
+            value (see `predict_clonal_fractions_with_appearing_subclones`).
+
+    Returns:
+        Clonal fractions, shape (n_clones, len(times)).
+
+    Raises:
+        ValueError: if `purity`, `purity_hyperparameters` or `pseudotime_points` is
+            None.
+    """
+    if clonal_evolution.purity is None:
+        raise ValueError("clonal_evolution.purity is required.")
+    if clonal_evolution.purity_hyperparameters is None:
+        raise ValueError(
+            "clonal_evolution.purity_hyperparameters is required to predict the "
+            "purity between and after the observed time points."
+        )
+    if clonal_evolution.pseudotime_points is None:
+        raise ValueError(
+            "clonal_evolution.pseudotime_points is required: the purity belongs to "
+            "those time points."
+        )
+    times = np.asarray(times, dtype=float)
+    observed = np.asarray(clonal_evolution.pseudotime_points, dtype=float)
+    fitted = np.asarray(clonal_evolution.purity, dtype=float)
+    purity = forecast_purity(
+        fitted, observed, times, clonal_evolution.purity_hyperparameters
+    )
+    # Exactly the fitted purity at observed times (the forecast reproduces it only
+    # up to the jitter).
+    matches = np.isclose(times[:, None], observed[None, :], rtol=0.0, atol=1e-9)
+    at_observed = matches.any(axis=1)
+    purity[at_observed] = fitted[matches.argmax(axis=1)[at_observed]]
+    at_times = dataclasses.replace(
+        clonal_evolution, purity=jnp.asarray(purity), pseudotime_points=None
+    )
+    return clonal_fractions_with_purity(at_times, times)
+
+
 def _purity_kernel(
     times_a: np.ndarray, times_b: np.ndarray, hyperparameters: PurityHyperparameters
 ) -> np.ndarray:
