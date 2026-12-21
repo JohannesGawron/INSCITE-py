@@ -279,23 +279,42 @@ def _optimize_parameters(
     constraints: list | None = None,
     n_restarts: int = 10,
     random_seed: int | None = None,
+    scale: float = 1.0,
 ) -> OptimizeResult:
     """
     Optimize parameters for the ctDNA model using multiple random restarts.
 
+    SLSQP isn't scale-invariant: on a negative log-likelihood of many reads (large
+    values and gradients) it can stop after its first step ("Positive directional
+    derivative for linesearch"). It therefore minimises the objective divided by
+    ``scale``; the optimum doesn't move, and the returned ``fun``/``jac`` are
+    multiplied back, so they belong to the unscaled objective.
+
     Args:
-        binomial_objective (callable): The objective function to minimize.
+        binomial_objective (callable): The objective function to minimize, returning
+            ``(value, gradient)``.
         initial_guess (np.ndarray): Initial guess for the optimizer.
         bounds (list): Bounds for the optimizer.
         constraints (list, optional): Constraints for the optimizer. Defaults to None.
         n_restarts (int, optional): Number of random restarts. Defaults to 10.
         random_seed (int, optional): Random seed for reproducibility. Defaults to 42.
+        scale (float, optional): Positive divisor of the objective for the
+            optimizer; the fit modes pass the number of observations (variants x
+            time points). Defaults to 1.
 
     Returns:
         scipy.optimize.OptimizeResult: The best optimization result found.
     """
     if n_restarts < 1:
         raise ValueError(f"n_restarts must be at least 1, got {n_restarts}.")
+    if not (math.isfinite(scale) and scale > 0):
+        raise ValueError(f"scale must be positive and finite, got {scale}.")
+
+    def scaled_objective(params):
+        """The objective and its gradient, divided by ``scale``."""
+        value, gradient = binomial_objective(params)
+        return value / scale, gradient / scale
+
     if random_seed is not None:
         np.random.seed(random_seed)
     results = []
@@ -305,7 +324,7 @@ def _optimize_parameters(
         )
         results.append(
             minimize(
-                binomial_objective,
+                scaled_objective,
                 initial_guess_perturbed,
                 method="SLSQP",
                 bounds=bounds,
@@ -315,6 +334,9 @@ def _optimize_parameters(
             )
         )
 
+    for result in results:
+        result.fun = result.fun * scale
+        result.jac = result.jac * scale
     # min() keeps the first of tied results, same as a strict `<` running best.
     return min(results, key=lambda result: result.fun)
 
@@ -688,6 +710,12 @@ class CappseqModel:
             self._dates_by_variant_set[names] = dates
         return dates
 
+    @property
+    def _n_observations(self) -> int:
+        """Number of CAPP-seq observations (variants x time points): the divisor of
+        the objective for the optimizer (see `_optimize_parameters`)."""
+        return int(np.asarray(self.capp_data.data.layers[_LAYER_TOTAL_ALLELES]).size)
+
     def _checked_first_appearance(
         self, appearance: jnp.ndarray | np.ndarray
     ) -> jnp.ndarray:
@@ -841,6 +869,7 @@ class CappseqModel:
             constraints or None,
             n_restarts=n_restarts,
             random_seed=random_seed,
+            scale=self._n_observations,
         )
         return unpack(result.x), result
 
@@ -921,6 +950,7 @@ class CappseqModel:
             constraints,
             n_restarts=n_restarts,
             random_seed=random_seed,
+            scale=self._n_observations,
         )
         return ClonalEvolution(
             clonal_fractions=unpack_clonal_fractions(result.x),

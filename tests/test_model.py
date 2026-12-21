@@ -29,6 +29,7 @@ from scipy.stats import binom as scipy_binom
 
 from inscite_py.growth import predict_clonal_fractions_with_appearing_subclones
 from inscite_py.model import CappseqModel
+from inscite_py.simulate import SimulationData
 from inscite_py.tree import Tree
 from inscite_py.types import (
     CappseqData,
@@ -231,6 +232,104 @@ def test_mutated_root_with_clone_0_founding_gives_a_finite_fit():
 
     _, result = _fit_dependent(_model_with_a_mutated_root(), [0.0, 2.0])
     assert np.isfinite(result.fun)
+
+
+# ---------------------------------------------------------------------------
+# Objective scaling for the optimizer
+#
+# The negative log-likelihood grows with the number of reads (here ~10^5 at depth
+# 4000), and SLSQP isn't scale-invariant: on the raw objective it can stop after the
+# first evaluation ("Positive directional derivative for linesearch"). Both fit
+# modes therefore hand SLSQP the objective divided by the number of observations
+# (variants x time points). The optimum doesn't move, and result.fun stays the
+# unscaled negative log-likelihood.
+# ---------------------------------------------------------------------------
+
+
+def _deep_simulation():
+    """6 clones (some appearing later), 10 variants, 4 time points, depth ~4000.
+    On this case the unscaled dependent fit stops early (nll ~210, not converged)."""
+    rng = np.random.default_rng(0)
+    return SimulationData.simulate(
+        relative_fitness=jnp.asarray(rng.uniform(0.8, 1.5, 5)),
+        n_variants=10,
+        n_pseudotime_points=4,
+        sequencing_depth_n=4000.0,
+        sequencing_depth_p=0.5,
+        rng=rng,
+        new_subclones=True,
+        min_founding_clones=1,
+    )
+
+
+def _wide_simulation():
+    """20 clones, 60 variants, 6 time points, depth ~4000. On this case the unscaled
+    independent fit stops after its first evaluation."""
+    rng = np.random.default_rng(7)
+    return SimulationData.simulate(
+        relative_fitness=jnp.asarray(rng.uniform(0.7, 1.6, 19)),
+        n_variants=60,
+        n_pseudotime_points=6,
+        sequencing_depth_n=4000.0,
+        sequencing_depth_p=0.5,
+        rng=rng,
+        new_subclones=True,
+        min_founding_clones=3,
+    )
+
+
+def test_fit_dependent_converges_to_at_most_the_true_parameters_nll():
+    """The true parameters are in the model (the simulation's constant seed is a
+    valid appearance fraction), so the maximum-likelihood fit can't be worse."""
+    sim = _deep_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    true_nll = float(model.binomial_objective(sim.clonal_evolution))
+
+    _, result = model.fit(
+        mode="dependent",
+        clone_first_appearance=sim.clonal_evolution.clone_first_appearance,
+        n_restarts=1,
+        random_seed=0,
+    )
+    assert result.success, result.message
+    assert result.fun <= true_nll + 1e-3
+
+
+def test_fit_independent_reaches_at_most_the_true_fractions_nll():
+    """Free fractions per time point include the true ones, so the fit can't be
+    worse than the true fractions."""
+    sim = _wide_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    pseudotimes = np.asarray(sim.capp_data.data.obs["pseudotime_points"], dtype=float)
+    true_fractions = predict_clonal_fractions_with_appearing_subclones(
+        sim.clonal_evolution, pseudotimes
+    )
+    true_nll = float(
+        model.independent_vaf_objective(
+            ClonalEvolution(clonal_fractions=true_fractions)
+        )
+    )
+
+    _, result = model.fit(mode="independent", n_restarts=1, random_seed=0)
+    assert result.fun <= true_nll + 1e-3
+
+
+@pytest.mark.parametrize("mode", ["dependent", "independent"])
+def test_fit_reports_the_unscaled_negative_log_likelihood(mode):
+    sim = _deep_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    kwargs = (
+        {"clone_first_appearance": sim.clonal_evolution.clone_first_appearance}
+        if mode == "dependent"
+        else {}
+    )
+    evolution, result = model.fit(mode=mode, n_restarts=1, random_seed=0, **kwargs)
+    objective = (
+        model.binomial_objective
+        if mode == "dependent"
+        else model.independent_vaf_objective
+    )
+    assert result.fun == pytest.approx(float(objective(evolution)), rel=1e-9)
 
 
 # ---------------------------------------------------------------------------
