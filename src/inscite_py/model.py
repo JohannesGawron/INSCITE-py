@@ -163,9 +163,9 @@ class SingleCellModel:
         ``cappseq_weight`` times its CAPP-seq score, evaluated for every proposed
         tree. ``cappseq_score`` chooses that score:
 
-        - ``"profiled"`` (default): ``CappseqTreeScore``, the CAPP-seq binomial
+        - ``"independent"`` (default): ``CappseqTreeScore``, the CAPP-seq binomial
           log-likelihood maximised over free clone fractions per time point, with
-          no growth model. Fit the growth dynamics afterwards on the chosen tree,
+          no growth model (the model of ``CappseqModel.fit(mode="independent")``). Fit the growth dynamics afterwards on the chosen tree,
           e.g. with ``CappseqModel(...).fit(mode="dependent")``.
         - ``"dependent"``: ``DependentCappseqTreeScore``, the dependent growth-model
           fit on every tree, with the clones dated from the tree and this model's
@@ -210,15 +210,15 @@ class SingleCellModel:
                 ``capp_data``.
             max_subclones: let the number of nodes vary, up to this many
                 subclones (see above); not together with ``moves`` or ``prior``.
-            cappseq_score: ``"profiled"`` or ``"dependent"`` (see above); only
-                with ``capp_data``. None means ``"profiled"``.
+            cappseq_score: ``"independent"`` or ``"dependent"`` (see above); only
+                with ``capp_data``. None means ``"independent"``.
 
         Raises:
             ValueError: if ``cappseq_weight`` or ``cappseq_score`` is given without
                 ``capp_data``; if, with ``capp_data``, the likelihood isn't a
                 ``ReadCountLikelihood`` with the uniform attachment prior, or (when
                 the search starts) a tree variant is in neither data set; if ``cappseq_weight`` is negative or not finite; if
-                ``cappseq_score`` is neither ``"profiled"`` nor ``"dependent"``; if
+                ``cappseq_score`` is neither ``"independent"`` nor ``"dependent"``; if
                 ``max_subclones`` is given together with ``moves`` or ``prior``, or
                 is below 1; if the prior rules out ``initial_tree`` (e.g. more
                 subclones than ``max_subclones``).
@@ -241,9 +241,9 @@ class SingleCellModel:
                 "trees: larger trees will be favoured simply because there are more "
                 "of them. Use a TreeSizePrior (or max_subclones)."
             )
-        if cappseq_score not in (None, "profiled", "dependent"):
+        if cappseq_score not in (None, "independent", "dependent"):
             raise ValueError(
-                "cappseq_score must be 'profiled' or 'dependent', got "
+                "cappseq_score must be 'independent' or 'dependent', got "
                 f"{cappseq_score!r}."
             )
         score: SingleCellTreeScore | CombinedScore

@@ -11,7 +11,7 @@ For each replicate:
    scores: each cell attached uniformly to a node (the `UniformAttachment`
    prior), negative-binomial depth (the likelihood conditions on depth), alt
    reads from `sample_site_alt` with the same site parameters. No doublets and
-   no CAPP-seq: the profiled CAPP-seq score is not a likelihood with a prior, so
+   no CAPP-seq: the independent CAPP-seq score is not a likelihood with a prior, so
    SBC doesn't apply to it.
 3. Run `SingleCellModel.search_tree(..., max_subclones=...)` from an independent
    prior draw, drop the first half as burn-in, thin the rest to `--n-samples`

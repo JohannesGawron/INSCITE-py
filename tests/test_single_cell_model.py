@@ -7,7 +7,7 @@ likelihood, assigns cells to tree nodes (`assign_cells_by_max_posterior`,
 directly on a `Tree`), and runs the tree search (`search_tree`). With CAPP-seq
 data, `search_tree` scores every proposed tree on both data sets: single-cell
 log-likelihood + `cappseq_weight` x the CAPP-seq score: `CappseqTreeScore`
-(profiled free fractions, `cappseq_score="profiled"`, the default) or
+(free fractions per time point, `cappseq_score="independent"`, the default) or
 `DependentCappseqTreeScore` (the dependent growth-model fit,
 `cappseq_score="dependent"`).
 
@@ -363,16 +363,28 @@ def test_search_tree_with_the_dependent_cappseq_score_runs_the_mcmc_on_it():
     assert result.best_tree.as_key() == direct.best_tree.as_key()
 
 
-def test_search_tree_profiled_is_the_default_cappseq_score():
+def test_search_tree_independent_is_the_default_cappseq_score():
     model, capp = _model(), _capp_data()
     start = Tree.random(NAMES, rng=np.random.default_rng(3), n_nodes=4)
     kwargs = {"n_iterations": 50, "capp_data": capp}
 
     default = model.search_tree(start, rng=np.random.default_rng(4), **kwargs)
-    profiled = model.search_tree(
-        start, rng=np.random.default_rng(4), cappseq_score="profiled", **kwargs
+    independent = model.search_tree(
+        start, rng=np.random.default_rng(4), cappseq_score="independent", **kwargs
     )
-    np.testing.assert_allclose(default.trace, profiled.trace)
+    np.testing.assert_allclose(default.trace, independent.trace)
+
+
+def test_search_tree_no_longer_accepts_profiled():
+    """The free-fractions score was renamed to match fit(mode="independent")."""
+    with pytest.raises(ValueError, match="cappseq_score"):
+        _model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            capp_data=_capp_data(),
+            cappseq_score="profiled",
+        )
 
 
 def test_search_tree_rejects_an_unknown_cappseq_score():

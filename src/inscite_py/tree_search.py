@@ -8,8 +8,8 @@ Hastings correction, ``Proposal.log_hastings``) and accepts it with
 
 so the chain's stationary distribution is proportional to
 ``exp(score / T + log_prior)``. The score is the log-likelihood-like target
-(``SingleCellTreeScore``; for CAPP-seq data ``CappseqTreeScore``, profiled over
-free clone fractions, or ``DependentCappseqTreeScore``, the dependent growth-model
+(``SingleCellTreeScore``; for CAPP-seq data ``CappseqTreeScore``, maximised over
+free clone fractions (the independent model), or ``DependentCappseqTreeScore``, the dependent growth-model
 fit; ``CombinedScore`` adds weighted terms); the prior is a ``TreePrior``
 (``UniformTreePrior``, or ``TreeSizePrior`` once moves change the number of
 nodes). Scores may keep state for incremental updates.
@@ -393,7 +393,8 @@ def profile_clone_fractions(
 
 
 class CappseqTreeScore(TreeScore):
-    """CAPP-seq log-likelihood of a tree, profiled over free clone fractions.
+    """CAPP-seq log-likelihood of a tree, maximised over free clone fractions (the
+    independent model).
 
     Every node is a clone with the tree's genotype (VAF ``genotype_alt / 2``); the
     score is the CAPP-seq binomial log-likelihood (as in ``CappseqModel``),
@@ -499,7 +500,7 @@ class CappseqTreeScore(TreeScore):
         return result
 
     def __call__(self, tree: Tree) -> float:
-        """The profiled CAPP-seq log-likelihood."""
+        """The CAPP-seq log-likelihood, maximised over free clone fractions."""
         return self.profile(tree)[0]
 
     def initial(self, tree: Tree) -> tuple[float, Any]:

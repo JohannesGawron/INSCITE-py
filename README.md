@@ -156,7 +156,8 @@ running the `docs` task above.
   - moves that change the number of clones (the start tree fixes it);
   - learning the single-cell site-model parameters from the data.
 
-  The CAPP-seq term is either profiled over free clone fractions (default,
+  The CAPP-seq term is either the independent model, maximised over free clone
+  fractions per time point (`cappseq_score="independent"`, default,
   `CappseqTreeScore`, ~0.3–0.4 s per iteration at ~180 clones) or, with
   `cappseq_score="dependent"`, the dependent growth-model fit on every tree
   (`DependentCappseqTreeScore`; clones dated from the tree). The dependent score

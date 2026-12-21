@@ -193,7 +193,7 @@ def test_single_cell_score_updates_incrementally_and_exactly():
 
 
 # ---------------------------------------------------------------------------
-# CAPP-seq score: profiled free clone fractions
+# CAPP-seq score: free clone fractions (the independent model)
 # ---------------------------------------------------------------------------
 
 EPS = 1e-7  # CappseqModel's VAF scaling, p -> p (1 - 2 eps) + eps
