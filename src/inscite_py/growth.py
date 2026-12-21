@@ -10,11 +10,14 @@ machinery (`check_compatible*`, `binomial_objective`, `fit`, ...) just to reach 
 etc.) are unaffected.
 """
 
+import dataclasses
 import itertools
+import math
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.scipy.linalg import solve_triangular
 from jax.scipy.stats import binom
 
 from inscite_py.types import (
@@ -22,9 +25,14 @@ from inscite_py.types import (
     _LAYER_VARIANT_ALLELES,
     ClonalEvolution,
     ClonalStructure,
+    PurityHyperparameters,
 )
 
 INITIAL_CLONE_FREQUENCY = 1e-3
+
+#: Added to the diagonal of the purity Gaussian process's covariance so it stays
+#: invertible for close time points; no modelling role.
+PURITY_JITTER = 1e-6
 
 
 def predict_clonal_fractions(
@@ -155,6 +163,126 @@ def predict_clonal_fractions_with_appearing_subclones(
         ].set(predicted)
 
     return clonal_fractions
+
+
+def clonal_fractions_with_purity(
+    clonal_evolution: ClonalEvolution, timepoints: np.ndarray | jnp.ndarray
+) -> jnp.ndarray:
+    """Clonal fractions across `timepoints` with tumour purity: clone 0 (healthy)
+    has ``1 - purity`` and no dynamics; the tumour clones share ``purity`` as
+    `predict_clonal_fractions_with_appearing_subclones` distributes them with clone
+    0's initial fraction set to 0 (so clone 0 drops out of the normalisation). Only
+    fitness ratios among tumour clones matter then.
+
+    Args:
+        clonal_evolution: As for `predict_clonal_fractions_with_appearing_subclones`,
+            plus `purity` (one value per entry of `timepoints`).
+        timepoints: The time points `purity` belongs to, ascending.
+
+    Returns:
+        Clonal fractions, shape (n_clones, len(timepoints)), columns summing to 1.
+
+    Raises:
+        ValueError: if `purity` is None, or no tumour clone is present at the first
+            time point (the tumour then has no composition there).
+    """
+    purity = clonal_evolution.purity
+    if purity is None:
+        raise ValueError("clonal_evolution.purity is required.")
+    appearance = np.asarray(clonal_evolution.clone_first_appearance)
+    times = np.asarray(timepoints)
+    if not np.any(appearance[1:] == times[0]):
+        raise ValueError(
+            "With purity, at least one tumour clone must be present at the first time "
+            "point."
+        )
+    initial = jnp.asarray(clonal_evolution.initial_condition).at[0].set(0.0)
+    tumour_only = dataclasses.replace(
+        clonal_evolution, initial_condition=initial, purity=None
+    )
+    composition = predict_clonal_fractions_with_appearing_subclones(
+        tumour_only, timepoints
+    )
+    purity = jnp.asarray(purity)
+    return jnp.concatenate([(1.0 - purity)[None, :], purity * composition[1:]], axis=0)
+
+
+def _purity_kernel(
+    times_a: np.ndarray, times_b: np.ndarray, hyperparameters: PurityHyperparameters
+) -> np.ndarray:
+    """Squared-exponential kernel between two sets of time points."""
+    a = np.asarray(times_a, dtype=float)[:, None]
+    b = np.asarray(times_b, dtype=float)[None, :]
+    return hyperparameters.amplitude**2 * np.exp(
+        -((a - b) ** 2) / (2 * hyperparameters.length_scale**2)
+    )
+
+
+def _logit(p: jnp.ndarray) -> jnp.ndarray:
+    """log(p / (1 - p))."""
+    return jnp.log(p) - jnp.log1p(-p)
+
+
+def purity_log_prior(
+    purity: jnp.ndarray,
+    times: np.ndarray | jnp.ndarray,
+    hyperparameters: PurityHyperparameters,
+) -> jax.Array:
+    """Log density of ``logit(purity)`` under the Gaussian-process prior: mean
+    ``logit(mean_purity)``, squared-exponential covariance plus `PURITY_JITTER` on
+    the diagonal. The density is of the logit values (the fit's parameters), so no
+    Jacobian term.
+
+    Args:
+        purity: (n,) purity values in (0, 1); may be traced by JAX.
+        times: (n,) the time points they belong to (fixed).
+        hyperparameters: The prior's `PurityHyperparameters`.
+
+    Returns:
+        The log density (scalar).
+    """
+    times = np.asarray(times, dtype=float)
+    n = len(times)
+    covariance = _purity_kernel(times, times, hyperparameters) + PURITY_JITTER * np.eye(
+        n
+    )
+    cholesky = np.linalg.cholesky(covariance)
+    residual = _logit(jnp.asarray(purity)) - math.log(
+        hyperparameters.mean_purity / (1 - hyperparameters.mean_purity)
+    )
+    whitened = solve_triangular(cholesky, residual, lower=True)
+    log_det = 2.0 * float(np.sum(np.log(np.diag(cholesky))))
+    return -0.5 * jnp.sum(whitened**2) - 0.5 * log_det - 0.5 * n * math.log(2 * math.pi)
+
+
+def forecast_purity(
+    purity: jnp.ndarray | np.ndarray,
+    times: np.ndarray | jnp.ndarray,
+    new_times: np.ndarray | jnp.ndarray,
+    hyperparameters: PurityHyperparameters,
+) -> np.ndarray:
+    """Purity at `new_times`: the Gaussian process's conditional mean of logit
+    purity given its values at `times`, mapped back to (0, 1). Far from `times` it
+    returns `mean_purity`; at `times` it reproduces `purity` (up to the jitter).
+
+    Args:
+        purity: (n,) purity at `times`, e.g. a fitted `ClonalEvolution.purity`.
+        times: (n,) the time points `purity` belongs to.
+        new_times: (m,) the time points to forecast.
+        hyperparameters: The `PurityHyperparameters` (normally the fit's).
+
+    Returns:
+        (m,) forecast purity.
+    """
+    times = np.asarray(times, dtype=float)
+    mean = math.log(hyperparameters.mean_purity / (1 - hyperparameters.mean_purity))
+    covariance = _purity_kernel(times, times, hyperparameters) + PURITY_JITTER * np.eye(
+        len(times)
+    )
+    cross = _purity_kernel(times, np.asarray(new_times, dtype=float), hyperparameters)
+    residual = np.asarray(_logit(jnp.asarray(purity, dtype=float))) - mean
+    logit_forecast = mean + cross.T @ np.linalg.solve(covariance, residual)
+    return 1.0 / (1.0 + np.exp(-logit_forecast))
 
 
 def compute_expected_cappseq_VAF(

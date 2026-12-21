@@ -1355,6 +1355,42 @@ def reconcile_variants(
 
 
 @dataclass(frozen=True)
+class PurityHyperparameters:
+    """Hyperparameters of the Gaussian-process prior on tumour purity over time.
+
+    The prior is on the logit scale: ``logit purity ~ GP(logit(mean_purity), k)``
+    with the squared-exponential kernel
+    ``k(t, t') = amplitude**2 * exp(-(t - t')**2 / (2 * length_scale**2))``.
+    Used by `CappseqModel.fit(mode="dependent", purity_hyperparameters=...)`; see
+    `growth.purity_log_prior` and `growth.forecast_purity`.
+
+    Attributes:
+        length_scale: How fast purity can change, in pseudotime units: time points
+            closer than about this are strongly correlated. Positive.
+        amplitude: How far logit purity may deviate from its mean (about 95% of the
+            prior mass within +-2 amplitude). Non-negative.
+        mean_purity: Prior mean on the purity scale, in (0, 1); forecasts far from
+            the observed time points return it.
+
+    Raises:
+        ValueError: if a value is out of range.
+    """
+
+    length_scale: float
+    amplitude: float
+    mean_purity: float
+
+    def __post_init__(self) -> None:
+        """Check the ranges."""
+        if not (np.isfinite(self.length_scale) and self.length_scale > 0):
+            raise ValueError(f"length_scale must be positive, got {self.length_scale}.")
+        if not (np.isfinite(self.amplitude) and self.amplitude >= 0):
+            raise ValueError(f"amplitude must be non-negative, got {self.amplitude}.")
+        if not (0.0 < self.mean_purity < 1.0):
+            raise ValueError(f"mean_purity must be in (0, 1), got {self.mean_purity}.")
+
+
+@dataclass(frozen=True)
 class ClonalEvolution:
     """Parameters of the clonal evolution model. Which fields are set depends on which
     `CappseqModel` fit mode this is for — `binomial_objective` (growth-rate model) needs
@@ -1385,6 +1421,12 @@ class ClonalEvolution:
             `check_compatible_independent` re-verify it against `capp_data` on every use, so
             it can't silently drift out of sync with the data it's paired with at fit time.
             Lets `plot_fish` (below) be genuinely self-contained.
+        purity: Optional. Tumour purity at each of `pseudotime_points`, in (0, 1).
+            With it, clone 0 (healthy) has fraction ``1 - purity`` and no dynamics,
+            and the tumour clones share ``purity`` by the growth model run without
+            clone 0 (`growth.clonal_fractions_with_purity`). Shape (n_timepoints,).
+        purity_hyperparameters: Optional. The `PurityHyperparameters` the purity was
+            fitted with, so forecasts use the same Gaussian process.
     """
 
     relative_fitness: jnp.ndarray | None = None
@@ -1394,6 +1436,8 @@ class ClonalEvolution:
     initial_condition: jnp.ndarray | None = None
     pseudotime_points: jnp.ndarray | None = None
     appearance_fraction: jnp.ndarray | None = None
+    purity: jnp.ndarray | None = None
+    purity_hyperparameters: PurityHyperparameters | None = None
 
     def __post_init__(
         self,
@@ -1472,6 +1516,28 @@ class ClonalEvolution:
             )
         if self.appearance_fraction is not None:
             self._set_appearance_fraction()
+        if self.purity is not None:
+            self._check_purity()
+
+    def _check_purity(self) -> None:
+        """Length against `pseudotime_points` (if set); values in (0, 1) (concrete
+        values only: inside a JAX trace the fit's logit parametrisation keeps them
+        valid)."""
+        purity = self.purity
+        assert purity is not None  # only called when purity is set
+        if (
+            self.pseudotime_points is not None
+            and jnp.shape(purity)[0] != jnp.shape(self.pseudotime_points)[0]
+        ):
+            raise ValueError(
+                f"purity has {jnp.shape(purity)[0]} value(s), pseudotime_points has "
+                f"{jnp.shape(self.pseudotime_points)[0]}."
+            )
+        if isinstance(purity, jax.core.Tracer):
+            return
+        values = np.asarray(purity, dtype=float)
+        if not np.all((values > 0) & (values < 1)):
+            raise ValueError(f"purity must be in (0, 1), got {values.tolist()}.")
 
     def _set_appearance_fraction(self) -> None:
         """NaN for founding clones; check the appearing clones' values (concrete

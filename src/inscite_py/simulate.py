@@ -82,6 +82,7 @@ class SimulationData:
         dirichlet_concentration_scale: float = 2.0,
         mean_allele_count: float = 2.0,
         reference_genome: str = "hg19",
+        purity: np.ndarray | jnp.ndarray | None = None,
     ) -> "SimulationData":
         """Simulate a longitudinal clonal evolution dataset.
 
@@ -107,6 +108,10 @@ class SimulationData:
             mean_allele_count: Poisson mean for simulated total allele counts of
                 non-reference clones (the reference clone is fixed at 2, i.e. diploid).
             reference_genome: Reference genome recorded on the simulated `structure`/`capp_data`.
+            purity: Optional tumour purity at each pseudotime point, in (0, 1). With it,
+                clone 0 has fraction ``1 - purity`` and the tumour clones share
+                ``purity`` (`growth.clonal_fractions_with_purity`); it is recorded on
+                `clonal_evolution`. Needs a tumour clone at the first time point.
 
         Returns:
             SimulationData: the ground truth (`clonal_evolution`, `structure`) together
@@ -133,6 +138,7 @@ class SimulationData:
             clone_first_appearance=clone_first_appearance,
             initial_condition=initial_condition,
             pseudotime_points=pseudotimes,
+            purity=None if purity is None else jnp.asarray(purity, dtype=float),
         )
 
         structure = _simulate_structure(
@@ -144,8 +150,12 @@ class SimulationData:
             reference_genome=reference_genome,
         )
 
-        true_fractions = growth.predict_clonal_fractions_with_appearing_subclones(
-            clonal_evolution, pseudotimes
+        true_fractions = (
+            growth.predict_clonal_fractions_with_appearing_subclones(
+                clonal_evolution, pseudotimes
+            )
+            if purity is None
+            else growth.clonal_fractions_with_purity(clonal_evolution, pseudotimes)
         )
         expected_vafs = growth.compute_expected_cappseq_VAF(structure, true_fractions)
 

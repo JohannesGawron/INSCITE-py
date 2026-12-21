@@ -20,7 +20,7 @@ import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -59,6 +59,7 @@ from inscite_py.types import (
     CappseqData,
     ClonalEvolution,
     ClonalStructure,
+    PurityHyperparameters,
     SingleCellData,
 )
 
@@ -580,6 +581,14 @@ class CappseqModel:
             raise ValueError(
                 "evolution.pseudotime_points does not match capp_data's observed pseudotimes."
             )
+        if (
+            evolution.purity is not None
+            and jnp.shape(evolution.purity)[0] != observed_pseudotimes_arr.shape[0]
+        ):
+            raise ValueError(
+                f"evolution.purity has {jnp.shape(evolution.purity)[0]} value(s), "
+                f"capp_data has {observed_pseudotimes_arr.shape[0]} time point(s)."
+            )
 
     # -- Public API: same two objective modes plot_fish.setup_ctDNA_model offers. --
 
@@ -624,16 +633,23 @@ class CappseqModel:
         Args:
             clonal_evolution: Candidate parameters — `relative_fitness`, `initial_condition`
                 (only founding clones' entries used), and (fixed, not fit)
-                `clone_first_appearance`.
+                `clone_first_appearance`. With `purity`, clone 0 has ``1 - purity``
+                and the tumour clones share ``purity``
+                (`growth.clonal_fractions_with_purity`).
 
         Returns:
             Negative log-likelihood (scalar) — lower is a better fit; minimize this to fit.
         """
         self.check_compatible(clonal_evolution)
         pseudotimes = self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
-        clonal_fractions = self.predict_clonal_fractions_with_appearing_subclones(
-            clonal_evolution, pseudotimes
-        )
+        if clonal_evolution.purity is not None:
+            clonal_fractions = growth.clonal_fractions_with_purity(
+                clonal_evolution, pseudotimes
+            )
+        else:
+            clonal_fractions = self.predict_clonal_fractions_with_appearing_subclones(
+                clonal_evolution, pseudotimes
+            )
         return self._neg_log_likelihood(clonal_fractions)
 
     def independent_vaf_objective(self, clonal_evolution: ClonalEvolution) -> jax.Array:
@@ -682,6 +698,7 @@ class CappseqModel:
         random_seed: int | None = None,
         clone_first_appearance: jnp.ndarray | np.ndarray | None = None,
         tree: Tree | None = None,
+        purity_hyperparameters: PurityHyperparameters | None = None,
     ):
         """Fit clonal dynamics to `capp_data`'s observed reads.
 
@@ -709,6 +726,14 @@ class CappseqModel:
                 checked). Its clones are dated with `tree_structure.clone_first_appearance`
                 from the dates computed at construction, which needs
                 `single_cell_data`.
+            purity_hyperparameters: `mode="dependent"` only: fit the tumour purity at
+                every observed time point jointly with the dynamics, under a
+                Gaussian-process prior with these hyperparameters (MAP:
+                ``result.fun`` is the negative log-likelihood minus
+                `growth.purity_log_prior`). Clone 0 then has ``1 - purity`` and no
+                dynamics; the fitness reference (fitness 1) is the lowest-numbered
+                tumour clone present at the first time point, so `relative_fitness`
+                is relative to that clone. Not with `fix_initial_timepoint`.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -719,7 +744,10 @@ class CappseqModel:
 
         Raises:
             ValueError: if `mode` is neither `"independent"` nor `"dependent"`; if
-                `clone_first_appearance` or `tree` is passed with `mode="independent"`;
+                `clone_first_appearance`, `tree` or `purity_hyperparameters` is passed
+                with `mode="independent"`; if `purity_hyperparameters` is passed with
+                `fix_initial_timepoint`, or no tumour clone is present at the first
+                time point;
                 if both are passed; if `tree` is passed without `single_cell_data`; if
                 a tree variant is unsupported by data; or if the dates are invalid
                 (see above).
@@ -728,6 +756,10 @@ class CappseqModel:
                 without a tree isn't implemented.
         """
         if mode == "independent":
+            if purity_hyperparameters is not None:
+                raise ValueError(
+                    'purity_hyperparameters is only used with mode="dependent".'
+                )
             if clone_first_appearance is not None or tree is not None:
                 raise ValueError(
                     'clone_first_appearance and tree are only used with mode="dependent".'
@@ -755,6 +787,7 @@ class CappseqModel:
                 clone_first_appearance=self._checked_first_appearance(appearance),
                 n_restarts=n_restarts,
                 random_seed=random_seed,
+                purity_hyperparameters=purity_hyperparameters,
             )
         raise ValueError(f"mode must be 'independent' or 'dependent', got {mode!r}.")
 
@@ -839,41 +872,78 @@ class CappseqModel:
         clone_first_appearance: jnp.ndarray,
         n_restarts: int,
         random_seed: int | None,
+        purity_hyperparameters: PurityHyperparameters | None = None,
     ):
         """`fit(mode="dependent")`'s implementation: fit `relative_fitness` (always free),
         `initial_condition` (free unless `fix_initial_timepoint`) and each appearing
         clone's `appearance_fraction` (always free) against `binomial_objective`, with
-        `clone_first_appearance` held fixed throughout.
+        `clone_first_appearance` held fixed throughout. With `purity_hyperparameters`
+        also the purity at every time point (as logits), with the Gaussian-process
+        prior's negative log density added to the objective.
 
         Builds a flat optimizer parameter vector, an `objective`/`unpack` closure pair
-        matching that layout (with or without the `initial_condition` block), and hands
-        them to `_optimize_parameters`. Fractions of clones appearing at the same time
-        are constrained to sum to less than 1.
+        matching that layout, and hands them to `_optimize_parameters`. Fractions of
+        clones appearing at the same time are constrained to sum to less than 1.
+
+        With purity, clone 0 has no dynamics: its initial fraction is 0 (not a
+        parameter), the initial fractions of the tumour clones sum to 1, and the
+        reference tumour clone (the lowest-numbered one present at the first time
+        point) has fitness 1 (not a parameter).
 
         Args:
             fix_initial_timepoint: If True, `initial_condition` is fixed at `structure`'s
                 own `relative_proportions` and only `relative_fitness` is optimized. If
-                False, both are free parameters.
+                False, both are free parameters. Not with `purity_hyperparameters`.
             clone_first_appearance: Fixed (not fit) per-clone first-appearance pseudotimes,
                 normally from `tree_structure.clone_first_appearance`.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
             random_seed: Random seed for the restarts.
+            purity_hyperparameters: If given, fit the purity (see `fit`).
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair, as documented on `fit`.
+
+        Raises:
+            ValueError: with `purity_hyperparameters`, if `fix_initial_timepoint` is
+                set or no tumour clone is present at the first time point.
         """
         n_clones = self.structure.n_clones
         pseudotimes = jnp.asarray(
             self.capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy()
         )
+        n_timepoints = len(pseudotimes)
         appearance = np.asarray(clone_first_appearance)
         appearing = np.flatnonzero(appearance > appearance.min())
         n_fitness = n_clones - 1
-        # params = [relative_fitness (n_clones - 1,), initial_condition (n_clones,;
-        # absent if fixed), appearance_fraction of the appearing clones].
-        # initial_condition's layout matches plot_fish.setup_ctDNA_model's fitness model.
-        n_initial = 0 if fix_initial_timepoint else n_clones
-        seeds_start = n_fitness + n_initial
+        with_purity = purity_hyperparameters is not None
+        if with_purity:
+            if fix_initial_timepoint:
+                raise ValueError(
+                    "purity_hyperparameters can't be combined with "
+                    "fix_initial_timepoint: the structure's proportions include clone "
+                    "0, which has no initial fraction with purity."
+                )
+            tumour_founders = np.flatnonzero(appearance[1:] == appearance.min()) + 1
+            if len(tumour_founders) == 0:
+                raise ValueError(
+                    "With purity_hyperparameters, at least one tumour clone must be "
+                    "present at the first time point."
+                )
+            reference = int(tumour_founders[0])
+            free_fitness = np.array(
+                [k - 1 for k in range(1, n_clones) if k != reference], dtype=int
+            )
+            initial_clones = np.arange(1, n_clones)
+        else:
+            free_fitness = np.arange(n_fitness)
+            initial_clones = np.arange(n_clones)
+        # params = [free relative_fitness, initial_condition of `initial_clones`
+        # (absent if fixed), appearance_fraction of the appearing clones, logit
+        # purity per time point (only with purity)].
+        n_free_fitness = len(free_fitness)
+        n_initial = 0 if fix_initial_timepoint else len(initial_clones)
+        seeds_start = n_free_fitness + n_initial
+        purity_start = seeds_start + len(appearing)
         # Fixed initial_condition: structure's own relative_proportions, same convention
         # as _fit_independent's fixed t0.
         fixed_ic = (
@@ -886,12 +956,21 @@ class CappseqModel:
 
         def evolution_of(params: jnp.ndarray, **extra) -> ClonalEvolution:
             """The flat optimizer ``params`` as a `ClonalEvolution`."""
+            fitness = jnp.ones(n_fitness).at[free_fitness].set(params[:n_free_fitness])
             initial = (
-                fixed_ic if fixed_ic is not None else params[n_fitness:seeds_start]
+                fixed_ic
+                if fixed_ic is not None
+                else jnp.zeros(n_clones)
+                .at[initial_clones]
+                .set(params[n_free_fitness:seeds_start])
             )
-            seeds = jnp.zeros(n_clones).at[appearing].set(params[seeds_start:])
+            seeds = (
+                jnp.zeros(n_clones).at[appearing].set(params[seeds_start:purity_start])
+            )
+            if with_purity:
+                extra["purity"] = jax.nn.sigmoid(params[purity_start:])
             return ClonalEvolution(
-                relative_fitness=params[:n_fitness],
+                relative_fitness=fitness,
                 initial_condition=initial,
                 clone_first_appearance=clone_first_appearance,
                 appearance_fraction=seeds,
@@ -899,31 +978,51 @@ class CappseqModel:
             )
 
         def objective(params: jnp.ndarray) -> jax.Array:
-            """`binomial_objective` of the evolution ``params`` describe."""
-            return self.binomial_objective(evolution_of(params))
+            """`binomial_objective` of the evolution ``params`` describe, minus the
+            purity prior's log density (with purity)."""
+            evolution = evolution_of(params)
+            value = self.binomial_objective(evolution)
+            if purity_hyperparameters is not None and evolution.purity is not None:
+                value = value - growth.purity_log_prior(
+                    evolution.purity, pseudotimes, purity_hyperparameters
+                )
+            return value
 
         def unpack(params: jnp.ndarray) -> ClonalEvolution:
             """The fitted evolution, with the observed pseudotimes attached."""
-            return evolution_of(params, pseudotime_points=pseudotimes)
+            extra: dict[str, Any] = {"pseudotime_points": pseudotimes}
+            if with_purity:
+                extra["purity_hyperparameters"] = purity_hyperparameters
+            return evolution_of(params, **extra)
 
         # Compiled once per fit (the closure is new each time); evaluating eagerly
         # costs far more over the optimizer's many calls.
         objective_and_grad = jax.jit(jax.value_and_grad(objective))
+        logit_mean = (
+            math.log(
+                purity_hyperparameters.mean_purity
+                / (1 - purity_hyperparameters.mean_purity)
+            )
+            if purity_hyperparameters is not None
+            else 0.0
+        )
         initial_guess = np.concatenate(
             [
-                np.ones(n_fitness),
-                np.full(n_initial, 1.0 / n_clones),
+                np.ones(n_free_fitness),
+                np.full(n_initial, 1.0 / len(initial_clones)),
                 np.full(len(appearing), _INITIAL_APPEARANCE_FRACTION_GUESS),
+                np.full(n_timepoints if with_purity else 0, logit_mean),
             ]
         )
         bounds = (
-            [(0.5, 2.0)] * n_fitness
+            [(0.5, 2.0)] * n_free_fitness
             + [(1e-6, 1.0)] * n_initial
             + [(1e-6, 1.0 - 1e-6)] * len(appearing)
+            + [(-10.0, 10.0)] * (n_timepoints if with_purity else 0)
         )
         constraints = []
         if not fix_initial_timepoint:
-            constraints.append(self._simplex_constraint(n_fitness, seeds_start))
+            constraints.append(self._simplex_constraint(n_free_fitness, seeds_start))
         for time in np.unique(appearance[appearing]):
             together = seeds_start + np.flatnonzero(appearance[appearing] == time)
             if len(together) > 1:
