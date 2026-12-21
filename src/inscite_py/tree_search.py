@@ -8,9 +8,9 @@ Hastings correction, ``Proposal.log_hastings``) and accepts it with
 
 so the chain's stationary distribution is proportional to
 ``exp(score / T + log_prior)``. The score is the log-likelihood-like target
-(``SingleCellTreeScore``; ``CappseqTreeScore`` for CAPP-seq data, profiled over
-free clone fractions;
-``CombinedScore`` adds weighted terms); the prior is a ``TreePrior``
+(``SingleCellTreeScore``; for CAPP-seq data ``CappseqTreeScore``, maximised over
+free clone fractions (the independent model), or ``DependentCappseqTreeScore``, the dependent growth-model
+fit; ``CombinedScore`` adds weighted terms); the prior is a ``TreePrior``
 (``UniformTreePrior``, or ``TreeSizePrior`` once moves change the number of
 nodes). Scores may keep state for incremental updates.
 """
@@ -31,14 +31,24 @@ from scipy.special import gammaln
 from inscite_py.sc_likelihood import SingleCellLikelihood
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import MoveSet, Proposal
-from inscite_py.types import _LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES
+from inscite_py.tree_structure import (
+    TreeToStructure,
+    clone_first_appearance,
+    variant_first_appearance,
+)
+from inscite_py.types import (
+    _LAYER_TOTAL_ALLELES,
+    _LAYER_VARIANT_ALLELES,
+    _restricted,
+)
 
 if TYPE_CHECKING:
-    from inscite_py.types import CappseqData
+    from inscite_py.types import CappseqData, SingleCellData
 
 __all__ = [
     "CappseqTreeScore",
     "CombinedScore",
+    "DependentCappseqTreeScore",
     "MutationTreeMCMC",
     "SingleCellTreeScore",
     "TreePrior",
@@ -383,7 +393,8 @@ def profile_clone_fractions(
 
 
 class CappseqTreeScore(TreeScore):
-    """CAPP-seq log-likelihood of a tree, profiled over free clone fractions.
+    """CAPP-seq log-likelihood of a tree, maximised over free clone fractions (the
+    independent model).
 
     Every node is a clone with the tree's genotype (VAF ``genotype_alt / 2``); the
     score is the CAPP-seq binomial log-likelihood (as in ``CappseqModel``),
@@ -489,7 +500,7 @@ class CappseqTreeScore(TreeScore):
         return result
 
     def __call__(self, tree: Tree) -> float:
-        """The profiled CAPP-seq log-likelihood."""
+        """The CAPP-seq log-likelihood, maximised over free clone fractions."""
         return self.profile(tree)[0]
 
     def initial(self, tree: Tree) -> tuple[float, Any]:
@@ -499,6 +510,112 @@ class CappseqTreeScore(TreeScore):
     def updated(self, state: Any, proposal: Proposal) -> tuple[float, Any]:
         """Score of the proposed tree, warm-started from the current fractions."""
         return self.profile(proposal.tree, initial=state)
+
+
+class DependentCappseqTreeScore(TreeScore):
+    """CAPP-seq log-likelihood of a tree under the dependent (growth-model) fit.
+
+    The score is ``-nll`` of ``CappseqModel(...).fit(mode="dependent",
+    fix_initial_timepoint=False)`` on the tree's structure (``TreeToStructure`` over
+    the CAPP-seq data): the binomial log-likelihood maximised over relative fitness,
+    initial fractions and the appearing clones' appearance fractions. The clones are
+    dated by the variants they introduce: every variant is dated once, at
+    construction (``tree_structure.variant_first_appearance``), and each tree only
+    groups the dates by node (``tree_structure.clone_first_appearance``).
+
+    The fit uses a fixed ``random_seed`` and results are cached by tree, so the score
+    is a deterministic function of the tree. If the optimizer doesn't converge, the
+    score is too low (it is reproducible, not exact). Each fit compiles its objective
+    once.
+
+    Variants: the tree's variants are the master. CAPP-seq variants the trees lack
+    are dropped; tree variants missing from the CAPP-seq data are left out of the fit
+    (``TreeToStructure`` warns) but still date their clones, from the single-cell
+    data.
+
+    Args:
+        capp_data: The CAPP-seq data; its time points must include 0.
+        single_cell_data: The single-cell data, sampled at time 0.
+        variant_names: The trees' variants, in the trees' order.
+        min_vaf: CAPP-seq detection threshold for the dating
+            (``CappseqData.masked_vaf``).
+        min_reads: Likewise, the minimum number of supporting reads.
+        n_restarts: Restarts of each fit.
+        random_seed: Seed of each fit.
+        cache_size: Most trees kept in the cache; 0 disables it.
+
+    Raises:
+        ValueError: if ``cache_size`` is negative, 0 is not a CAPP-seq time point, or
+            no tree variant is in the CAPP-seq data. Scoring a tree raises if it is
+            over other variants, or an included variant is unsupported by the data.
+    """
+
+    def __init__(
+        self,
+        capp_data: "CappseqData",
+        single_cell_data: "SingleCellData",
+        variant_names: Sequence[str],
+        *,
+        min_vaf: float = 0.0,
+        min_reads: int = 0,
+        n_restarts: int = 1,
+        random_seed: int = 0,
+        cache_size: int = 128,
+    ) -> None:
+        if cache_size < 0:
+            raise ValueError(f"cache_size must be non-negative, got {cache_size}.")
+        self.variant_names = tuple(variant_names)
+        self.n_restarts = n_restarts
+        self.random_seed = random_seed
+        self.cache_size = cache_size
+        self._cache: OrderedDict[tuple, float] = OrderedDict()
+
+        self._variant_dates = variant_first_appearance(
+            capp_data,
+            single_cell_data,
+            self.variant_names,
+            min_vaf=min_vaf,
+            min_reads=min_reads,
+        )
+        in_tree = set(self.variant_names)
+        shared = [name for name in capp_data.variant_names if name in in_tree]
+        if not shared:
+            raise ValueError(
+                "No variant is shared between the tree variants and the CAPP-seq data."
+            )
+        if len(shared) < len(capp_data.variant_names):
+            capp_data = _restricted(capp_data, shared)
+        self._capp_data = capp_data
+        self._to_structure = TreeToStructure(capp_data, cache_size=0)
+
+    def __call__(self, tree: Tree) -> float:
+        """The dependent fit's maximised CAPP-seq log-likelihood."""
+        if tree.variant_names != self.variant_names:
+            raise ValueError(
+                "tree.variant_names differ from the score's variant_names."
+            )
+        key = tree.as_key()
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._cache.move_to_end(key)
+            return cached
+
+        from inscite_py.model import CappseqModel  # model.py imports this module
+
+        appearance = clone_first_appearance(tree, self._variant_dates)
+        _, result = CappseqModel(self._capp_data, self._to_structure(tree)).fit(
+            mode="dependent",
+            fix_initial_timepoint=False,
+            clone_first_appearance=appearance,
+            n_restarts=self.n_restarts,
+            random_seed=self.random_seed,
+        )
+        value = -float(result.fun)
+        if self.cache_size > 0:
+            self._cache[key] = value
+            if len(self._cache) > self.cache_size:
+                self._cache.popitem(last=False)
+        return value
 
 
 class CombinedScore(TreeScore):

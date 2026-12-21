@@ -29,6 +29,7 @@ from scipy.stats import binom as scipy_binom
 
 from inscite_py.growth import predict_clonal_fractions_with_appearing_subclones
 from inscite_py.model import CappseqModel
+from inscite_py.simulate import SimulationData
 from inscite_py.tree import Tree
 from inscite_py.types import (
     CappseqData,
@@ -231,6 +232,177 @@ def test_mutated_root_with_clone_0_founding_gives_a_finite_fit():
 
     _, result = _fit_dependent(_model_with_a_mutated_root(), [0.0, 2.0])
     assert np.isfinite(result.fun)
+
+
+# ---------------------------------------------------------------------------
+# Objective scaling for the optimizer
+#
+# The negative log-likelihood grows with the number of reads (here ~10^5 at depth
+# 4000), and SLSQP isn't scale-invariant: on the raw objective it can stop after the
+# first evaluation ("Positive directional derivative for linesearch"). Both fit
+# modes therefore hand SLSQP the objective divided by the number of observations
+# (variants x time points). The optimum doesn't move, and result.fun stays the
+# unscaled negative log-likelihood.
+# ---------------------------------------------------------------------------
+
+
+def _deep_simulation():
+    """6 clones (some appearing later), 10 variants, 4 time points, depth ~4000.
+    On this case the unscaled dependent fit stops early (nll ~210, not converged)."""
+    rng = np.random.default_rng(0)
+    return SimulationData.simulate(
+        relative_fitness=jnp.asarray(rng.uniform(0.8, 1.5, 5)),
+        n_variants=10,
+        n_pseudotime_points=4,
+        sequencing_depth_n=4000.0,
+        sequencing_depth_p=0.5,
+        rng=rng,
+        new_subclones=True,
+        min_founding_clones=1,
+    )
+
+
+def _wide_simulation():
+    """20 clones, 60 variants, 6 time points, depth ~4000. On this case the unscaled
+    independent fit stops after its first evaluation."""
+    rng = np.random.default_rng(7)
+    return SimulationData.simulate(
+        relative_fitness=jnp.asarray(rng.uniform(0.7, 1.6, 19)),
+        n_variants=60,
+        n_pseudotime_points=6,
+        sequencing_depth_n=4000.0,
+        sequencing_depth_p=0.5,
+        rng=rng,
+        new_subclones=True,
+        min_founding_clones=3,
+    )
+
+
+def test_fit_dependent_converges_to_at_most_the_true_parameters_nll():
+    """The true parameters are in the model (the simulation's constant seed is a
+    valid appearance fraction), so the maximum-likelihood fit can't be worse."""
+    sim = _deep_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    true_nll = float(model.binomial_objective(sim.clonal_evolution))
+
+    _, result = model.fit(
+        mode="dependent",
+        clone_first_appearance=sim.clonal_evolution.clone_first_appearance,
+        n_restarts=1,
+        random_seed=0,
+    )
+    assert result.success, result.message
+    assert result.fun <= true_nll + 1e-3
+
+
+def test_fit_independent_reaches_at_most_the_true_fractions_nll():
+    """Free fractions per time point include the true ones, so the fit can't be
+    worse than the true fractions."""
+    sim = _wide_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    pseudotimes = np.asarray(sim.capp_data.data.obs["pseudotime_points"], dtype=float)
+    true_fractions = predict_clonal_fractions_with_appearing_subclones(
+        sim.clonal_evolution, pseudotimes
+    )
+    true_nll = float(
+        model.independent_vaf_objective(
+            ClonalEvolution(clonal_fractions=true_fractions)
+        )
+    )
+
+    _, result = model.fit(mode="independent", n_restarts=1, random_seed=0)
+    assert result.fun <= true_nll + 1e-3
+
+
+@pytest.mark.parametrize("mode", ["dependent", "independent"])
+def test_fit_reports_the_unscaled_negative_log_likelihood(mode):
+    sim = _deep_simulation()
+    model = CappseqModel(sim.capp_data, sim.structure)
+    kwargs = (
+        {"clone_first_appearance": sim.clonal_evolution.clone_first_appearance}
+        if mode == "dependent"
+        else {}
+    )
+    evolution, result = model.fit(mode=mode, n_restarts=1, random_seed=0, **kwargs)
+    objective = (
+        model.binomial_objective
+        if mode == "dependent"
+        else model.independent_vaf_objective
+    )
+    assert result.fun == pytest.approx(float(objective(evolution)), rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# fit(mode="dependent"): fitted appearance fractions
+#
+# Each clone that appears after the first time point gets one free parameter, its
+# fraction at its appearance time (ClonalEvolution.appearance_fraction, see
+# tests/test_growth.py), fitted with the fitness (and, unless fixed, the initial
+# fractions). Founding clones keep initial_condition; their entries are NaN.
+# ---------------------------------------------------------------------------
+
+SEED_TIMES = (0.0, 1.0, 2.0, 3.0)
+TRUE_FITNESS = 1.6
+TRUE_SEED = 0.15
+
+
+def _seeded_clone_model() -> CappseqModel:
+    """Clone 1 (carrying VARIANTS[0], heterozygous) appears at t=1 with fraction
+    0.15 and fitness 1.6; reads are the expected counts at depth 4,000, rounded."""
+    fraction = [0.0, TRUE_SEED]
+    for _ in SEED_TIMES[2:]:
+        grown = fraction[-1] * TRUE_FITNESS
+        fraction.append(grown / (1.0 - fraction[-1] + grown))
+    depth = 4_000
+    capp = CappseqData.from_matrices(
+        total_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(SEED_TIMES),
+                VARIANTS[0]: [depth] * 4,
+                VARIANTS[1]: [depth] * 4,
+            }
+        ),
+        variant_alleles=pl.DataFrame(
+            {
+                "pseudotime_points": list(SEED_TIMES),
+                VARIANTS[0]: [round(depth * f / 2) for f in fraction],
+                VARIANTS[1]: [0] * 4,
+            }
+        ),
+    )
+    clones = {"clone_ids": ["c0", "c1"], "relative_proportions": [1.0, 0.0]}
+    structure = ClonalStructure.from_matrices(
+        total_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [2, 2], VARIANTS[1]: [2, 2]}
+        ),
+        variant_alleles=pl.DataFrame(
+            {**clones, VARIANTS[0]: [0, 1], VARIANTS[1]: [0, 0]}
+        ),
+    )
+    return CappseqModel(capp_data=capp, structure=structure)
+
+
+@pytest.mark.parametrize("fix_initial_timepoint", [True, False])
+def test_fit_dependent_recovers_the_appearance_fraction(fix_initial_timepoint):
+    """Noise-free reads: the fit recovers the seed of the clone appearing at t=1
+    and its fitness. With the old constant seed (1e-3) it could not reach the
+    observed fraction 0.15 at t=1."""
+    evolution, _ = _seeded_clone_model().fit(
+        mode="dependent",
+        clone_first_appearance=jnp.array([0.0, 1.0]),
+        fix_initial_timepoint=fix_initial_timepoint,
+        n_restarts=3,
+        random_seed=0,
+    )
+    seeds = np.asarray(evolution.appearance_fraction)
+    assert np.isnan(seeds[0])
+    assert seeds[1] == pytest.approx(TRUE_SEED, abs=2e-3)
+    assert float(evolution.relative_fitness[0]) == pytest.approx(TRUE_FITNESS, rel=1e-2)
+
+
+def test_fit_dependent_with_founding_clones_only_has_no_appearance_fractions():
+    evolution, _ = _fit_dependent(_model(), [0.0, 0.0])
+    assert np.isnan(np.asarray(evolution.appearance_fraction)).all()
 
 
 # ---------------------------------------------------------------------------

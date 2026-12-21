@@ -516,7 +516,7 @@ def test_a_variant_named_in_the_single_cell_data_dates_its_clone_to_time_zero():
 
 
 def test_a_variant_only_in_the_single_cell_data_dates_its_clone_to_time_zero():
-    """m1 (node 2's only variant) is not on the CAPP-seq panel but is named in the
+    """m1 (node 2's only variant) is not in the CAPP-seq data but is named in the
     single-cell data."""
     capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[2]: [0, 0, 50]})
     assert _appearance(_tree(), capp, _sc_named(NAMES[1])) == [0.0, 1.0, 0.0, 2.0]
@@ -534,7 +534,7 @@ def test_a_single_cell_variant_without_coverage_does_not_count():
 
 
 def test_an_uncovered_single_cell_variant_is_no_support():
-    """m1: on the CAPP-seq panel but never detected, and named in the single-cell
+    """m1: in the CAPP-seq data but never detected, and named in the single-cell
     data without coverage. That is no support, so it is an error."""
     capp = _capp_reads(
         {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 0], NAMES[2]: [0, 0, 50]}
@@ -560,9 +560,9 @@ def test_reconcile_variants_does_not_change_the_dates():
     assert expected == [0.0, 0.0, 2.0, 1.0]
 
 
-def test_rejects_a_tree_variant_on_the_capp_seq_panel_but_never_detected():
+def test_rejects_a_tree_variant_in_the_capp_seq_data_but_never_detected():
     """Every tree variant must be supported by data (user decision, 2026-12-18):
-    m1 is on the CAPP-seq panel, never detected there, and not in the single-cell
+    m1 is in the CAPP-seq data, never detected there, and not in the single-cell
     data."""
     capp = _capp_reads(
         {NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 0], NAMES[2]: [0, 0, 50]}
@@ -571,7 +571,7 @@ def test_rejects_a_tree_variant_on_the_capp_seq_panel_but_never_detected():
         _appearance(_tree(), capp, _sc_named())
 
 
-def test_rejects_a_tree_variant_on_neither_panel():
+def test_rejects_a_tree_variant_in_neither_data_set():
     capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[2]: [0, 0, 50]})
     with pytest.raises(ValueError, match=NAMES[1]):
         _appearance(_tree(), capp, _sc_named())
@@ -590,7 +590,7 @@ def test_the_root_appears_at_time_zero_even_if_its_variants_are_detected_later()
 def test_an_excluded_mutation_dates_no_clone_and_needs_no_support():
     """m2 is excluded (-1): it must not date any node, in particular not the last
     one (index -1), and it is not part of the tree, so it needs no support (it is
-    on neither panel here)."""
+    in neither data set here)."""
     tree = Tree(parent=[-1, 0, 1], mutation_node=[1, 2, -1], variant_names=NAMES)
     capp = _capp_reads({NAMES[0]: [0, 50, 50], NAMES[1]: [0, 0, 50]})
     assert _appearance(tree, capp) == [0.0, 1.0, 2.0]

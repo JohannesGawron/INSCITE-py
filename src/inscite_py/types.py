@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Self, TypeVar, cast
 
 import anndata as ad
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
@@ -1370,6 +1371,13 @@ class ClonalEvolution:
         clonal_fractions: True clonal fractions at every discretized time step (resolution steps per pseudotime_points unit). Shape (n_clones, n_steps).
         resolution: Number of discretized time steps per pseudotime_points unit in `clonal_fractions`.
         initial_condition: Clonal fractions at pseudotime 0. Shape (n_clones,).
+            Only founding clones' entries are used (the others are set to 0).
+        appearance_fraction: Optional. Each clone's fraction at its appearance time,
+            for clones appearing after the first time point (founding clones'
+            entries are set to NaN). At that time the clones already present are
+            scaled by 1 minus the sum of the entering fractions, so the trajectory
+            jumps there. Shape (n_clones,). If None, an appearing clone enters with
+            `growth.INITIAL_CLONE_FREQUENCY` instead (renormalised).
         pseudotime_points: The observed pseudotimes this evolution was fit/simulated against —
             a copy, not a live reference to any `CappseqData`. Auto-populated by
             `CappseqModel.fit()`/`SimulationData.simulate()`, always copied directly from the
@@ -1385,6 +1393,7 @@ class ClonalEvolution:
     resolution: int | None = None
     initial_condition: jnp.ndarray | None = None
     pseudotime_points: jnp.ndarray | None = None
+    appearance_fraction: jnp.ndarray | None = None
 
     def __post_init__(
         self,
@@ -1395,9 +1404,14 @@ class ClonalEvolution:
         `initial_condition` for any clone that isn't a founder (per the defaulted or
         given `clone_first_appearance`).
 
+        `appearance_fraction`'s entries for founding clones are set to NaN.
+
         Raises:
-            ValueError: if the provided fields imply different `n_clones`, or if
-                `clonal_fractions`' time-step count doesn't match `pseudotime_points`.
+            ValueError: if the provided fields imply different `n_clones`; if
+                `clonal_fractions`' time-step count doesn't match `pseudotime_points`;
+                or if an appearing clone's `appearance_fraction` is not in (0, 1), or
+                the fractions of the clones appearing at one time sum to 1 or more
+                (not checked while JAX traces the values, e.g. inside the fit).
         """
         # Every field is optional (see class docstring) — validate n_clones agreement only
         # across whichever fields are actually provided, rather than requiring all of them.
@@ -1412,6 +1426,8 @@ class ClonalEvolution:
             implied_n_clones["clonal_fractions"] = self.clonal_fractions.shape[0]
         if self.initial_condition is not None:
             implied_n_clones["initial_condition"] = self.initial_condition.shape[0]
+        if self.appearance_fraction is not None:
+            implied_n_clones["appearance_fraction"] = self.appearance_fraction.shape[0]
         if len(set(implied_n_clones.values())) > 1:
             raise ValueError(
                 f"Inconsistent n_clones across provided fields: {implied_n_clones}"
@@ -1454,6 +1470,39 @@ class ClonalEvolution:
                 "initial_condition",
                 jnp.where(is_founder, self.initial_condition, 0.0),
             )
+        if self.appearance_fraction is not None:
+            self._set_appearance_fraction()
+
+    def _set_appearance_fraction(self) -> None:
+        """NaN for founding clones; check the appearing clones' values (concrete
+        values only: inside a JAX trace the fit's parametrisation keeps them valid)."""
+        appearance = jnp.asarray(self.clone_first_appearance)
+        is_founder = appearance == jnp.min(appearance)
+        seeds = jnp.where(
+            is_founder, jnp.nan, jnp.asarray(self.appearance_fraction, dtype=float)
+        )
+        object.__setattr__(self, "appearance_fraction", seeds)
+        if isinstance(seeds, jax.core.Tracer) or isinstance(
+            appearance, jax.core.Tracer
+        ):
+            return
+        values = np.asarray(seeds)
+        times = np.asarray(appearance)
+        appearing = ~np.asarray(is_founder)
+        outside = appearing & ~((values > 0) & (values < 1))
+        if outside.any():
+            raise ValueError(
+                "appearance_fraction must be in (0, 1) for every appearing clone; "
+                f"got {values[outside].tolist()} for clone(s) "
+                f"{np.flatnonzero(outside).tolist()}."
+            )
+        for time in np.unique(times[appearing]):
+            total = float(values[appearing & (times == time)].sum())
+            if total >= 1.0:
+                raise ValueError(
+                    "The appearance_fraction values of the clones appearing at "
+                    f"{float(time)} sum to {total}; they must sum to less than 1."
+                )
 
     def plot_fish(
         self,
@@ -1481,7 +1530,9 @@ class ClonalEvolution:
           and `growth.predict_clonal_fractions_with_appearing_subclones` is used — it
           requires every `clone_first_appearance` value to be exactly one of the
           timepoints it's evaluated at. Otherwise the plain
-          `growth.predict_clonal_fraction_timepoints` is used.
+          `growth.predict_clonal_fraction_timepoints` is used. With
+          `appearance_fraction` set, the curves jump at each appearance time: the
+          appearing clone enters with its fraction, the others drop to make room.
 
         Args:
             path: If given, save the figure here via `savefig` (300 DPI, matching the

@@ -4,7 +4,9 @@ Each cell is attached to one node of a ``Tree`` and carries that node's genotype
 Given the cell's read counts, ``ReadCountLikelihood`` scores every possible
 attachment (``node_log_lik``), marginalises the attachment under an
 ``AttachmentPrior`` (``cell_log_lik``), and updates its per-node scores
-incrementally after a tree move (``update_node_log_lik``).
+incrementally after a tree move (``update_node_log_lik``). The attachment prior is
+``UniformAttachment`` by default; ``PresentAtTimeZeroAttachment`` restricts it to the
+clones present at the single-cell time point (used by the joint search).
 
 Site model (``site_log_lik``): SCATI's joint BetaBinomial model with allelic
 dropout and background (cbg-ethz/SCATI, ``Scores::compute_SNV_loglikelihoods_joint``),
@@ -24,6 +26,7 @@ state; the states used for now are ``GENOTYPE_STATES``. Zero-depth entries have
 probability 1, so they contribute 0.
 """
 
+import copy
 import logging
 import math
 from abc import ABC, abstractmethod
@@ -35,6 +38,7 @@ from scipy.special import betaln, gammaln, logsumexp
 
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import Proposal
+from inscite_py.tree_structure import clone_first_appearance
 from inscite_py.types import (
     _LAYER_TOTAL_ALLELES,
     _LAYER_VARIANT_ALLELES,
@@ -47,6 +51,7 @@ __all__ = [
     "GENOTYPE_STATES",
     "AttachmentPrior",
     "BinaryGenotypeLikelihood",
+    "PresentAtTimeZeroAttachment",
     "ReadCountLikelihood",
     "SingleCellLikelihood",
     "UniformAttachment",
@@ -209,6 +214,64 @@ class UniformAttachment(AttachmentPrior):
     def log_probs(self, tree: Tree) -> np.ndarray:
         """``(n_nodes,)`` all equal to ``-log n_nodes``."""
         return np.full(tree.n_nodes, -math.log(tree.n_nodes))
+
+
+class PresentAtTimeZeroAttachment(AttachmentPrior):
+    """Uniform over the clones present at the single-cell time point (time 0); the
+    others get probability 0 (log -inf).
+
+    The single cells are sequenced at time 0, so a clone that appears later can't
+    hold any of them. A node's time is `clone_first_appearance`: the earliest date
+    among its own variants (the root is always at 0). Without this mask a late
+    clone, whose own variants aren't in the single-cell data, has its parent's
+    single-cell genotype, and the uniform prior then favours placing it under the
+    node with most cells.
+
+    Residual: a node becomes present as soon as it holds one variant dated 0, and
+    then joins the mixture with its own single-cell genotype. Nodes are still
+    counted, not genotypes, so a near-copy of a populated node (its distinguishing
+    variant barely covered) still gains likelihood.
+
+    Changing the number of present clones changes every present node's prior by the
+    same constant; ``ReadCountLikelihood``'s incremental update absorbs that without
+    a full recomputation.
+
+    Args:
+        variant_names: the variants the dates belong to; trees must use exactly
+            these, in this order.
+        variant_dates: ``(n_variants,)`` dates from `variant_first_appearance`
+            (NaN: unsupported by data; allowed only for excluded variants).
+
+    Raises:
+        ValueError: if the dates don't match the variants in length.
+    """
+
+    def __init__(
+        self, *, variant_names: Sequence[str], variant_dates: np.ndarray
+    ) -> None:
+        self.variant_names = tuple(variant_names)
+        self.variant_dates = np.asarray(variant_dates, dtype=float)
+        if self.variant_dates.shape != (len(self.variant_names),):
+            raise ValueError(
+                f"variant_dates must have one date per variant "
+                f"({len(self.variant_names)}), got shape {self.variant_dates.shape}."
+            )
+
+    def log_probs(self, tree: Tree) -> np.ndarray:
+        """``(n_nodes,)``: ``-log n_present`` for nodes dated 0, ``-inf`` otherwise.
+
+        Raises:
+            ValueError: if the tree uses other variants, or an included variant has
+                no date.
+        """
+        if tree.variant_names != self.variant_names:
+            raise ValueError(
+                "The tree's variants differ from the variants the dates belong to."
+            )
+        present = clone_first_appearance(tree, self.variant_dates) == 0
+        result = np.full(tree.n_nodes, -np.inf)
+        result[present] = -math.log(int(present.sum()))
+        return result
 
 
 class SingleCellLikelihood(ABC):
@@ -391,6 +454,14 @@ class ReadCountLikelihood(SingleCellLikelihood):
         """``(n_cells,)`` most probable node for each cell."""
         return self._joint_rows(tree, node_log_lik).argmax(axis=0)
 
+    def with_attachment_prior(self, prior: AttachmentPrior) -> "ReadCountLikelihood":
+        """The same likelihood under another attachment prior: a shallow copy that
+        shares the precomputed site tables (nothing is recomputed); ``self`` is
+        unchanged."""
+        result = copy.copy(self)
+        result.attachment_prior = prior
+        return result
+
     # ------------------------------------------------------------------
     # Incremental state for the sampler
     # ------------------------------------------------------------------
@@ -419,20 +490,30 @@ class ReadCountLikelihood(SingleCellLikelihood):
         replacing the changed nodes' terms in its running sum; a cell whose sum
         would lose precision (its dominant terms removed, or a new term far
         above its shift) is recomputed in full. If the attachment prior changes
-        on unchanged nodes, the whole state is recomputed.
+        on unchanged nodes by the same constant (e.g. ``-log n`` of a uniform prior
+        over a changed number of nodes), every cell's shift moves by it; any other
+        change on unchanged nodes recomputes the whole state.
         """
         tree = proposal.tree
         changed = proposal.changed_nodes
         prior = np.asarray(self.attachment_prior.log_probs(tree), dtype=float)
-        if len(prior) != len(state.prior) or not np.array_equal(
-            np.delete(prior, changed), np.delete(state.prior, changed)
-        ):
+        offset = (
+            None
+            if len(prior) != len(state.prior)
+            else _common_offset(
+                np.delete(state.prior, changed), np.delete(prior, changed)
+            )
+        )
+        if offset is None:
             full = self.initial_state(tree)
             return PendingState(changed=changed, full=full, log_lik=full.log_lik)
 
+        # The unchanged nodes' prior moved by `offset`: shifting every cell by the
+        # same amount keeps their stored weights exp(rows + prior - shift) valid.
+        base_shift = state.shift + offset if offset else state.shift
         new_rows = self._changed_rows(state.rows, proposal)
         joint = new_rows + prior[changed, None]
-        exponent = joint - state.shift
+        exponent = joint - base_shift
         removed = state.weights[changed].sum(axis=0)
         new_weights = np.exp(np.minimum(exponent, _MAX_EXPONENT))
         sums = state.sums - removed + new_weights.sum(axis=0)
@@ -441,10 +522,10 @@ class ReadCountLikelihood(SingleCellLikelihood):
             | (sums <= state.sums * _CANCELLATION)
             | ~np.isfinite(sums)
         )
-        shift = state.shift
+        shift = base_shift
         if unsafe.any():
             cells = np.flatnonzero(unsafe)
-            all_joint = state.rows[:, cells] + state.prior[:, None]
+            all_joint = state.rows[:, cells] + prior[:, None]
             all_joint[changed] = joint[:, cells]
             shift = shift.copy()
             shift[cells] = all_joint.max(axis=0)
@@ -618,6 +699,23 @@ def _logsumexp_over_nodes(values: np.ndarray) -> np.ndarray:
     array, stably (shift by each cell's maximum)."""
     shift = values.max(axis=0)
     return shift + np.log(np.exp(values - shift).sum(axis=0))
+
+
+def _common_offset(old: np.ndarray, new: np.ndarray) -> float | None:
+    """The constant ``c`` with ``new == old + c`` (the same entries ``-inf`` in
+    both, ``c = 0`` if none is finite), or None if there is none."""
+    finite = np.isfinite(old)
+    if not np.array_equal(finite, np.isfinite(new)):
+        return None
+    if not np.array_equal(old[~finite], new[~finite]):
+        return None
+    difference = new[finite] - old[finite]
+    if difference.size == 0:
+        return 0.0
+    offset = float(difference[0])
+    if not np.allclose(difference, offset, rtol=0.0, atol=1e-12):
+        return None
+    return offset
 
 
 # Incremental marginalisation: a new term exp(x - shift) is capped here; a cell

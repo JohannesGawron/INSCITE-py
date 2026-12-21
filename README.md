@@ -25,7 +25,10 @@ abundance over pseudotime.
    - **`mode="dependent"`** — clone fractions follow deterministic exponential
      growth from a per-clone fitness and initial condition, optionally with clones
      appearing partway through the observed history rather than all being present
-     from the start.
+     from the start. Each such clone enters at its appearance time with a fitted
+     fraction (`ClonalEvolution.appearance_fraction`; the clones already present
+     are scaled down to make room), so the trajectory jumps there: the clone's growth
+     before its first observation is not modelled.
    - **`mode="independent"`** — clone fractions are free, fit separately at each
      timepoint with no temporal model.
 4. **`SimulationData.simulate()`** is the generative counterpart: it samples a
@@ -60,6 +63,7 @@ src/inscite_py/
                  # current AnnData-based types yet; currently broken if imported (see below)
 tests/
   test_types.py             # VariantData subclasses, ClonalEvolution
+  test_growth.py            # growth model with appearing clones (appearance fractions)
   test_model.py             # CappseqModel: both fit modes, likelihood, appearance input
   test_cli.py               # Inscite / InsciteResults
   test_plot_fish_coverage.py  # plot_fish / CappseqData.plot / ClonalStructure.plot,
@@ -152,9 +156,23 @@ running the `docs` task above.
   - moves that change the number of clones (the start tree fixes it);
   - learning the single-cell site-model parameters from the data.
 
-  The CAPP-seq term costs ~0.3–0.4 s per iteration at ~180 clones and tends to
-  dominate the joint score (`cappseq_weight` adjusts it). See
-  `dev/tree_scaffold/ROADMAP.md`.
+  The CAPP-seq term is either the independent model, maximised over free clone
+  fractions per time point (`cappseq_score="independent"`, default,
+  `CappseqTreeScore`, ~0.3–0.4 s per iteration at ~180 clones) or, with
+  `cappseq_score="dependent"`, the dependent growth-model fit on every tree
+  (`DependentCappseqTreeScore`; clones dated from the tree). The dependent score
+  compiles once per fit (~0.6 s per tree even at 4 clones) and uses the fit's value
+  whether or not it converged, so a fit that stops early makes the score depend on
+  the optimizer, not just the tree. The CAPP-seq term tends to dominate the joint
+  score (`cappseq_weight` adjusts it). See `dev/tree_scaffold/ROADMAP.md`.
+
+  In the joint search only clones present at the single-cell time point hold cells
+  (`PresentAtTimeZeroAttachment`): a clone dated after 0 has its parent's
+  single-cell genotype, and the uniform attachment prior would pull it under the
+  node with most cells. Every tree variant must then be covered in the single cells
+  or detected by CAPP-seq. Residual: the prior still counts nodes, not genotypes,
+  so a node made present by one barely covered variant can still gain likelihood as
+  a near-copy of a populated node (fitted node probabilities would remove that).
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.
@@ -167,7 +185,9 @@ running the `docs` task above.
   variants it introduces (`tree_structure.clone_first_appearance`, ~10 µs), cheap
   enough for a fit per tree in an MCMC. Dates can also be passed directly
   (`clone_first_appearance=...`). A child may come out earlier than its parent;
-  the tree search doesn't account for that yet.
+  the tree search doesn't account for that yet. Each appearing clone's fraction at
+  its appearance time is fitted (one parameter per clone), so a clone dated at its
+  first detection can start at the fraction observed there.
 
   Possible follow-ups, not built:
   - dating the clones of a fixed `ClonalStructure` without a tree (e.g. from
@@ -176,6 +196,8 @@ running the `docs` task above.
     largest proper subset of its variants), or load B-SCITE's `clonal_tree.*.tsv`,
     or let `Inscite` take a tree. Until then `workflow/scripts/run_inscite.py`'s
     dependent fit raises `NotImplementedError`;
+  - drawing the unobserved growth of an appearing clone before its appearance time
+    in `plot_fish` (e.g. a dashed back-extrapolation) instead of the jump;
   - exposing the detection thresholds `min_vaf`/`min_reads` in the CLI
     (`Inscite`). They are `CappseqModel` constructor fields now; `Inscite` doesn't
     pass them on, so through `Inscite` the dates can only be passed in;
