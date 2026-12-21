@@ -29,6 +29,15 @@ abundance over pseudotime.
      fraction (`ClonalEvolution.appearance_fraction`; the clones already present
      are scaled down to make room), so the trajectory jumps there: the clone's growth
      before its first observation is not modelled.
+     With `purity_hyperparameters=PurityHyperparameters(...)` the dependent fit
+     also fits the tumour purity at every time point (`ClonalEvolution.purity`):
+     clone 0 (healthy) has fraction 1 − purity and no dynamics, and the tumour
+     clones share the purity by the growth model, relative to the lowest-numbered
+     tumour clone present at the first time point (fitness 1). The purity has a
+     Gaussian-process prior on the logit scale with user-given length scale,
+     amplitude and mean (MAP fit); `growth.forecast_purity` gives the GP's
+     conditional mean at new times. Only in this mode, and not with
+     `fix_initial_timepoint`.
    - **`mode="independent"`** — clone fractions are free, fit separately at each
      timepoint with no temporal model.
 4. **`SimulationData.simulate()`** is the generative counterpart: it samples a
