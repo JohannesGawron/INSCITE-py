@@ -811,7 +811,9 @@ class CappseqModel:
             """The fitted evolution, with the observed pseudotimes attached."""
             return evolution_of(params, pseudotime_points=pseudotimes)
 
-        objective_and_grad = jax.value_and_grad(objective)
+        # Compiled once per fit (the closure is new each time); evaluating eagerly
+        # costs far more over the optimizer's many calls.
+        objective_and_grad = jax.jit(jax.value_and_grad(objective))
         initial_guess = np.concatenate(
             [
                 np.ones(n_fitness),
