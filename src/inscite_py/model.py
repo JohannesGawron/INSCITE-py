@@ -29,7 +29,12 @@ import pandas as pd
 from scipy.optimize import OptimizeResult, minimize
 
 from inscite_py import growth
-from inscite_py.sc_likelihood import SingleCellLikelihood
+from inscite_py.sc_likelihood import (
+    PresentAtTimeZeroAttachment,
+    ReadCountLikelihood,
+    SingleCellLikelihood,
+    UniformAttachment,
+)
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import MoveSet
 from inscite_py.tree_search import (
@@ -172,6 +177,14 @@ class SingleCellModel:
         variant set is the master; CAPP-seq data it lacks are ignored, tree variants
         missing from it contribute nothing, with a warning).
 
+        With ``capp_data`` the single-cell term only lets clones present at the
+        single-cell time point hold cells (``PresentAtTimeZeroAttachment`` instead
+        of the uniform attachment prior): the variants are dated once
+        (`variant_first_appearance`: 0 if covered in the single cells, else the
+        first CAPP-seq detection), and each tree's nodes by their earliest own
+        variant. Every tree variant must therefore be covered in the single cells
+        or detected by CAPP-seq. ``self.likelihood`` itself is not changed.
+
         By default the number of nodes stays that of ``initial_tree``. With
         ``max_subclones`` it varies: the split and merge moves are added
         (``MoveSet.default(split_merge=True)``) and the prior is
@@ -202,7 +215,9 @@ class SingleCellModel:
 
         Raises:
             ValueError: if ``cappseq_weight`` or ``cappseq_score`` is given without
-                ``capp_data``; if ``cappseq_weight`` is negative or not finite; if
+                ``capp_data``; if, with ``capp_data``, the likelihood isn't a
+                ``ReadCountLikelihood`` with the uniform attachment prior, or (when
+                the search starts) a tree variant is in neither data set; if ``cappseq_weight`` is negative or not finite; if
                 ``cappseq_score`` is neither ``"profiled"`` nor ``"dependent"``; if
                 ``max_subclones`` is given together with ``moves`` or ``prior``, or
                 is below 1; if the prior rules out ``initial_tree`` (e.g. more
@@ -226,20 +241,24 @@ class SingleCellModel:
                 "trees: larger trees will be favoured simply because there are more "
                 "of them. Use a TreeSizePrior (or max_subclones)."
             )
-        score: SingleCellTreeScore | CombinedScore = SingleCellTreeScore(
-            self.likelihood
-        )
         if cappseq_score not in (None, "profiled", "dependent"):
             raise ValueError(
                 "cappseq_score must be 'profiled' or 'dependent', got "
                 f"{cappseq_score!r}."
             )
+        score: SingleCellTreeScore | CombinedScore
         if capp_data is None:
             if cappseq_weight is not None:
                 raise ValueError("cappseq_weight is only used with capp_data.")
             if cappseq_score is not None:
                 raise ValueError("cappseq_score is only used with capp_data.")
+            score = SingleCellTreeScore(self.likelihood)
         else:
+            score = SingleCellTreeScore(
+                self._present_at_time_zero_likelihood(
+                    capp_data, initial_tree.variant_names
+                )
+            )
             weight = 1.0 if cappseq_weight is None else float(cappseq_weight)
             if not (math.isfinite(weight) and weight >= 0):
                 raise ValueError(
@@ -270,6 +289,30 @@ class SingleCellModel:
             temperature=temperature,
         )
         return mcmc.run(initial_tree, rng=rng)
+
+    def _present_at_time_zero_likelihood(
+        self, capp_data: CappseqData, variant_names: tuple[str, ...]
+    ) -> ReadCountLikelihood:
+        """This model's likelihood with ``PresentAtTimeZeroAttachment`` over
+        ``variant_names``, dated from ``capp_data`` and the single cells."""
+        likelihood = self.likelihood
+        if not (
+            isinstance(likelihood, ReadCountLikelihood)
+            and type(likelihood.attachment_prior) is UniformAttachment
+        ):
+            raise ValueError(
+                "With capp_data the search sets the attachment prior itself "
+                "(PresentAtTimeZeroAttachment); build the ReadCountLikelihood with "
+                "the default attachment_prior."
+            )
+        dates = variant_first_appearance(
+            capp_data, self.single_cell_data, variant_names
+        )
+        return likelihood.with_attachment_prior(
+            PresentAtTimeZeroAttachment(
+                variant_names=variant_names, variant_dates=dates
+            )
+        )
 
 
 # Starting value of each appearing clone's fraction at its appearance time.

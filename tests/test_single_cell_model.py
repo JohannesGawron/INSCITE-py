@@ -27,7 +27,11 @@ import pandas as pd
 import pytest
 
 from inscite_py.model import SingleCellModel
-from inscite_py.sc_likelihood import ReadCountLikelihood
+from inscite_py.sc_likelihood import (
+    AttachmentPrior,
+    PresentAtTimeZeroAttachment,
+    ReadCountLikelihood,
+)
 from inscite_py.tree import Tree
 from inscite_py.tree_moves import MoveSet
 from inscite_py.tree_search import (
@@ -408,6 +412,146 @@ def test_search_tree_rejects_an_invalid_cappseq_weight(weight):
             rng=np.random.default_rng(0),
             capp_data=_capp_data(),
             cappseq_weight=weight,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Joint search: only clones present at the single-cell time point hold cells
+#
+# With capp_data, the variants are dated (`variant_first_appearance`: 0 if covered
+# in the single cells, else the first CAPP-seq detection), and the single-cell
+# term uses `PresentAtTimeZeroAttachment` instead of the uniform prior: clones
+# dated after 0 hold no cells.
+# ---------------------------------------------------------------------------
+
+
+def _late_m2_model() -> SingleCellModel:
+    """Single cells over m0 and m1 only: m2 isn't measured at the single-cell time
+    point (a variant of a later clone)."""
+    true_nodes = (0, 1, 2, 2, 1, 0)
+    genotype = _tree().genotype_alt[list(true_nodes)][:, :2]
+    cells = [f"cell{i}" for i in range(len(true_nodes))]
+
+    def frame(values):
+        df = pd.DataFrame(values, columns=list(NAMES[:2]))
+        df.insert(0, "cell_ids", cells)
+        return df
+
+    data = SingleCellData.from_matrices(
+        total_alleles=frame(np.full(genotype.shape, 20)),
+        variant_alleles=frame(10 * genotype),
+    )
+    return SingleCellModel(
+        data, ReadCountLikelihood(data, variant_names=NAMES, **PARAMS)
+    )
+
+
+def _late_m2_capp_data(m2_alt=(0, 100)) -> CappseqData:
+    """As `_capp_data`, but m2 is first detected at time 1 (by default)."""
+    times = {"pseudotime_points": [0.0, 1.0]}
+    depth = {name: [2000, 2000] for name in NAMES}
+    alt = dict(zip(NAMES, [[500, 500], [300, 200], list(m2_alt)], strict=True))
+    return CappseqData.from_matrices(
+        total_alleles=pd.DataFrame({**times, **depth}),
+        variant_alleles=pd.DataFrame({**times, **alt}),
+    )
+
+
+def test_joint_search_scores_single_cells_over_clones_present_at_time_zero():
+    """_tree(): node 3 holds m2, dated 1, so it holds no cells. With no iterations
+    and CAPP-seq weight 0, the best log-posterior is the start tree's single-cell
+    score under that prior (the uniform tree prior adds 0)."""
+    model = _late_m2_model()
+
+    result = model.search_tree(
+        _tree(),
+        n_iterations=0,
+        rng=np.random.default_rng(0),
+        capp_data=_late_m2_capp_data(),
+        cappseq_weight=0.0,
+    )
+    masked = ReadCountLikelihood(
+        model.single_cell_data,
+        variant_names=NAMES,
+        **PARAMS,
+        attachment_prior=PresentAtTimeZeroAttachment(
+            variant_names=NAMES, variant_dates=np.array([0.0, 0.0, 1.0])
+        ),
+    )
+
+    assert result.best_log_posterior == pytest.approx(
+        masked.log_lik(_tree()), rel=0, abs=1e-9
+    )
+    assert result.best_log_posterior != pytest.approx(
+        model.log_lik(_tree()), rel=0, abs=1e-6
+    )
+
+
+def test_search_without_cappseq_data_keeps_the_likelihood_s_prior():
+    model = _late_m2_model()
+
+    result = model.search_tree(_tree(), n_iterations=0, rng=np.random.default_rng(0))
+
+    assert result.best_log_posterior == pytest.approx(
+        model.log_lik(_tree()), rel=0, abs=1e-9
+    )
+
+
+def test_joint_search_does_not_change_the_model_s_likelihood():
+    model = _late_m2_model()
+    before = model.log_lik(_tree())
+
+    model.search_tree(
+        _tree(),
+        n_iterations=5,
+        rng=np.random.default_rng(0),
+        capp_data=_late_m2_capp_data(),
+    )
+
+    assert model.log_lik(_tree()) == before
+
+
+class _FirstNodeFavoured(AttachmentPrior):
+    """Test input: a non-uniform attachment prior."""
+
+    def log_probs(self, tree: Tree) -> np.ndarray:
+        weights = np.ones(tree.n_nodes)
+        weights[0] = 2.0
+        return np.log(weights / weights.sum())
+
+
+def test_joint_search_rejects_a_likelihood_with_a_non_uniform_attachment_prior():
+    """The joint search sets the attachment prior itself; a custom prior would be
+    silently replaced."""
+    data = _late_m2_model().single_cell_data
+    model = SingleCellModel(
+        data,
+        ReadCountLikelihood(
+            data,
+            variant_names=NAMES,
+            **PARAMS,
+            attachment_prior=_FirstNodeFavoured(),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="attachment_prior"):
+        model.search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            capp_data=_late_m2_capp_data(),
+        )
+
+
+def test_joint_search_rejects_a_tree_variant_unsupported_by_either_data_set():
+    """m2 is neither in the single cells nor ever detected by CAPP-seq: it can't be
+    dated, so no tree over it can be scored."""
+    with pytest.raises(ValueError, match=NAMES[2]):
+        _late_m2_model().search_tree(
+            _tree(),
+            n_iterations=1,
+            rng=np.random.default_rng(0),
+            capp_data=_late_m2_capp_data(m2_alt=(0, 0)),
         )
 
 

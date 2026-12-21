@@ -164,6 +164,14 @@ running the `docs` task above.
   whether or not it converged, so a fit that stops early makes the score depend on
   the optimizer, not just the tree. The CAPP-seq term tends to dominate the joint
   score (`cappseq_weight` adjusts it). See `dev/tree_scaffold/ROADMAP.md`.
+
+  In the joint search only clones present at the single-cell time point hold cells
+  (`PresentAtTimeZeroAttachment`): a clone dated after 0 has its parent's
+  single-cell genotype, and the uniform attachment prior would pull it under the
+  node with most cells. Every tree variant must then be covered in the single cells
+  or detected by CAPP-seq. Residual: the prior still counts nodes, not genotypes,
+  so a node made present by one barely covered variant can still gain likelihood as
+  a near-copy of a populated node (fitted node probabilities would remove that).
 - **`InsciteResults.summary()` / `.plot()`** are stubs. The plotting itself already
   works standalone (`ClonalEvolution.plot_fish`, `CappseqData.plot`,
   `ClonalStructure.plot`) — it's just not wired into `InsciteResults` yet.

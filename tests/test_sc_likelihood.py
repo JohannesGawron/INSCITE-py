@@ -42,6 +42,7 @@ from inscite_py.sc_likelihood import (
     GENOTYPE_STATES,
     AttachmentPrior,
     BinaryGenotypeLikelihood,
+    PresentAtTimeZeroAttachment,
     ReadCountLikelihood,
     SingleCellLikelihood,
     UniformAttachment,
@@ -49,7 +50,7 @@ from inscite_py.sc_likelihood import (
     site_log_lik,
 )
 from inscite_py.tree import Tree
-from inscite_py.tree_moves import MergeNodes, MoveSet, SplitNode
+from inscite_py.tree_moves import MergeNodes, MoveSet, Proposal, SplitNode
 from inscite_py.types import SingleCellData
 
 PARAMS = {
@@ -847,6 +848,212 @@ class _TreeDependentPrior(AttachmentPrior):
 
 def test_states_stay_exact_when_the_attachment_prior_changes_with_the_tree():
     _chain_of_states(_likelihood(prior=_TreeDependentPrior()), _tree(), n=200, seed=9)
+
+
+# ---------------------------------------------------------------------------
+# PresentAtTimeZeroAttachment: only clones present at the single-cell time point
+#
+# The single cells are sequenced at time 0, so a clone that appears later (dated
+# by `clone_first_appearance`: the earliest date among its own variants) can't hold
+# any of them. Such nodes get prior 0 (log -inf); the clones present at time 0
+# share the prior uniformly, -log n_active. Without the mask, a late clone, whose
+# own variants aren't in the single-cell data, duplicates its parent's single-cell
+# genotype, and the uniform prior then pulls it under the node with most cells.
+# ---------------------------------------------------------------------------
+
+# Variant dates for NAMES (m0..m4), as `variant_first_appearance` gives them.
+DATES = np.array([0.0, 3.0, 2.0, 0.0, 1.0])
+
+
+def _present_prior(dates=DATES) -> PresentAtTimeZeroAttachment:
+    return PresentAtTimeZeroAttachment(variant_names=NAMES, variant_dates=dates)
+
+
+def test_present_at_time_zero_prior_is_uniform_over_clones_dated_zero():
+    """_tree(): root [m3] and 1 [m0] are dated 0; 2 [m1] is dated 3, 3 [m2] 2."""
+    log_probs = _present_prior().log_probs(_tree())
+
+    np.testing.assert_array_equal(
+        log_probs, [-math.log(2), -math.log(2), -np.inf, -np.inf]
+    )
+
+
+def test_a_node_is_present_at_time_zero_if_any_of_its_own_variants_is():
+    """Node 2 holds m1 (dated 3) and m3 (dated 0): dated 0, present."""
+    tree = Tree(
+        parent=[-1, 0, 0, 1], mutation_node=[1, 2, 3, 2, -1], variant_names=NAMES
+    )
+
+    log_probs = _present_prior().log_probs(tree)
+
+    np.testing.assert_array_equal(
+        log_probs, [-math.log(3), -math.log(3), -math.log(3), -np.inf]
+    )
+
+
+def test_the_root_is_always_present_at_time_zero():
+    """All of the root's variants are dated later; the root still counts."""
+    tree = Tree(parent=[-1, 0], mutation_node=[1, 0, 0, 1, 1], variant_names=NAMES)
+
+    log_probs = _present_prior(np.array([0.0, 3.0, 2.0, 0.0, 0.0])).log_probs(tree)
+
+    np.testing.assert_array_equal(log_probs, [-math.log(2), -math.log(2)])
+
+
+def test_present_at_time_zero_prior_rejects_dates_of_the_wrong_length():
+    with pytest.raises(ValueError, match="variant_dates"):
+        PresentAtTimeZeroAttachment(variant_names=NAMES, variant_dates=DATES[:4])
+
+
+def test_present_at_time_zero_prior_rejects_a_tree_over_other_variants():
+    tree = Tree(parent=[-1, 0], mutation_node=[1], variant_names=("chr2:1:A/C",))
+
+    with pytest.raises(ValueError, match="variant"):
+        _present_prior().log_probs(tree)
+
+
+def test_present_at_time_zero_prior_rejects_an_unsupported_tree_variant():
+    """A variant without a date (NaN: not covered in the single cells, never
+    detected by CAPP-seq) can't date its node."""
+    dates = DATES.copy()
+    dates[1] = np.nan
+
+    with pytest.raises(ValueError, match=NAMES[1]):
+        _present_prior(dates).log_probs(_tree())
+
+
+def test_an_excluded_variant_needs_no_date():
+    """_tree() excludes m4, so its missing date doesn't matter."""
+    dates = DATES.copy()
+    dates[4] = np.nan
+
+    np.testing.assert_array_equal(
+        _present_prior(dates).log_probs(_tree()), _present_prior().log_probs(_tree())
+    )
+
+
+def test_cell_log_lik_marginalises_over_the_clones_present_at_time_zero():
+    likelihood = _likelihood(prior=_present_prior())
+
+    node_log_lik = _reference_node_log_lik(_tree())
+    expected = logsumexp(node_log_lik[:, [0, 1]] - math.log(2), axis=1)
+
+    np.testing.assert_allclose(likelihood.cell_log_lik(_tree()), expected)
+
+
+def test_late_clones_get_no_attachment_posterior():
+    posterior = _likelihood(prior=_present_prior()).attachment_posterior(_tree())
+
+    np.testing.assert_array_equal(posterior[:, [2, 3]], 0.0)
+    np.testing.assert_allclose(posterior.sum(axis=1), np.ones(5))
+
+
+def test_where_a_late_clone_sits_does_not_change_the_single_cell_likelihood():
+    """Node 2 (m1, dated 3) under the root or under node 1: a different single-cell
+    genotype, but it holds no cells either way. Under the uniform prior the two
+    placements score differently."""
+    under_root = _tree()
+    under_node_1 = Tree(
+        parent=[-1, 0, 1, 1], mutation_node=[1, 2, 3, 0, -1], variant_names=NAMES
+    )
+    masked = _likelihood(prior=_present_prior())
+    uniform = _likelihood()
+
+    assert masked.log_lik(under_root) == pytest.approx(
+        masked.log_lik(under_node_1), rel=0, abs=1e-12
+    )
+    assert uniform.log_lik(under_root) != pytest.approx(
+        uniform.log_lik(under_node_1), rel=0, abs=1e-6
+    )
+
+
+def test_a_late_clone_given_a_time_zero_variant_joins_the_mixture():
+    """Known residual of the mask: moving a variant dated 0 (m3) onto the late node
+    2 dates it 0, so it joins the attachment mixture with its new single-cell
+    genotype and the prior becomes -log 3. Whether that pays depends on the cells;
+    this pins down the score it gets."""
+    tree = Tree(
+        parent=[-1, 0, 0, 1], mutation_node=[1, 2, 3, 2, -1], variant_names=NAMES
+    )
+
+    node_log_lik = _reference_node_log_lik(tree)
+    expected = logsumexp(node_log_lik[:, [0, 1, 2]] - math.log(3), axis=1)
+
+    np.testing.assert_allclose(
+        _likelihood(prior=_present_prior()).cell_log_lik(tree), expected
+    )
+
+
+@pytest.mark.parametrize("tree", _update_trees())
+def test_states_stay_exact_under_the_present_at_time_zero_prior(tree):
+    _chain_of_states(_likelihood(prior=_present_prior()), tree, n=300, seed=11)
+
+
+@pytest.mark.parametrize("tree", _update_trees())
+def test_states_stay_exact_under_the_present_at_time_zero_prior_with_split_merge(
+    tree,
+):
+    default = MoveSet.default()
+    moves = MoveSet(
+        moves=[*default.moves, SplitNode(), MergeNodes()],
+        weights=[*default.weights, 1.0, 1.0],
+    )
+
+    _chain_of_states(
+        _likelihood(prior=_present_prior()), tree, n=300, seed=12, moves=moves
+    )
+
+
+def test_a_change_in_the_number_of_present_clones_is_scored_incrementally():
+    """Moving m3 from node 1 onto the late node 2 dates node 2 to 0: the prior of
+    every present clone changes from -log 2 to -log 3, including the unchanged
+    root. That is the same constant on every unchanged node, so the update stays
+    incremental (no full recomputation) and still equals a full evaluation."""
+    tree = Tree(
+        parent=[-1, 0, 0, 1], mutation_node=[1, 2, 3, 1, -1], variant_names=NAMES
+    )
+    moved = tree.move_mutation(3, 2)
+    proposal = Proposal(
+        tree=moved,
+        log_q_forward=0.0,
+        log_q_reverse=0.0,
+        changed_nodes=np.array([1, 2, 3]),
+    )
+    likelihood = _likelihood(prior=_present_prior())
+    state = likelihood.initial_state(tree)
+
+    pending = likelihood.propose_state(state, proposal)
+
+    assert pending.full is None
+    assert pending.log_lik == pytest.approx(likelihood.log_lik(moved), rel=0, abs=1e-9)
+    state = likelihood.accept_state(state, pending)
+    assert state.log_lik == pytest.approx(likelihood.log_lik(moved), rel=0, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# with_attachment_prior: the same likelihood under another attachment prior
+# ---------------------------------------------------------------------------
+
+
+def test_with_attachment_prior_scores_like_a_likelihood_built_with_that_prior():
+    original = _likelihood()
+
+    swapped = original.with_attachment_prior(_present_prior())
+
+    np.testing.assert_allclose(
+        swapped.cell_log_lik(_tree()),
+        _likelihood(prior=_present_prior()).cell_log_lik(_tree()),
+    )
+
+
+def test_with_attachment_prior_leaves_the_original_unchanged():
+    original = _likelihood()
+    before = original.cell_log_lik(_tree())
+
+    original.with_attachment_prior(_present_prior())
+
+    assert isinstance(original.attachment_prior, UniformAttachment)
+    np.testing.assert_array_equal(original.cell_log_lik(_tree()), before)
 
 
 # ---------------------------------------------------------------------------
