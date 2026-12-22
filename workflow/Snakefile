@@ -39,7 +39,7 @@ import re
 from pathlib import Path
 
 
-configfile: "config/config_PID2291.yaml"
+configfile: "config/config.yaml"
 
 
 MONDRIAN_DIR = Path(config["mondrian_output_directory"]) / "patients"
