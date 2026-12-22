@@ -655,9 +655,9 @@ rule inscite_tree_search:
     resources:
         runtime=TREE_SEARCH.get("runtime_minutes", 2880),
     params:
-        n_iterations=TREE_SEARCH.get("n_iterations", 500000),
-        max_subclones=TREE_SEARCH.get("max_subclones", 20),
-        start_subclones=TREE_SEARCH.get("start_subclones", 5),
+        n_iterations=int(TREE_SEARCH.get("n_iterations", 500000)),
+        max_subclones=int(TREE_SEARCH.get("max_subclones", 20)),
+        start_subclones=int(TREE_SEARCH.get("start_subclones", 5)),
         seed=lambda wc: TREE_SEARCH.get("seed", 0) + int(wc.chain),
         error_rate=TREE_SEARCH.get("error_rate", 0.02),
         concentration=TREE_SEARCH.get("concentration", 4.0),
