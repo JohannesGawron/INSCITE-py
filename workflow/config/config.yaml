@@ -52,7 +52,7 @@ inscite_fit_params:
   n_restarts: 10 # random restarts per fit() call (see CappseqModel.fit)
   random_seed: 0 # fixed by default so the pipeline's own plots are reproducible
   # Pseudotime units (months -- pseudotime_points is each CAPP-seq sample's real
-  # elapsed time since the patient's first draw, from metadata.csv; see
+  # elapsed time since the patient's single-cell biopsy, from metadata.csv; see
   # preprocess_cappseq.py) the growth-rate ("dependent") mode's fish plot projects
   # past the last observed timepoint. Not used by the independent mode's plot (no
   # dynamics model to extrapolate with).

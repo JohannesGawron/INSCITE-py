@@ -11,8 +11,9 @@ from the other side).
 
 One row per pseudotime (one per input CAPP-seq bulk table, sorted here into
 ascending pseudotime order). `pseudotime_points` is each table's real elapsed time
-in months since the patient's first CAPP-seq draw, looked up from `metadata.csv`'s
-own `CAPP-ID`/`months` columns — not an arbitrary per-pseudotime ordinal — so
+in months since the patient's single-cell biopsy (time 0; the first CAPP-seq sample
+can be later), looked up from `metadata.csv`'s own `CAPP-ID`/`months` columns — not
+an arbitrary per-pseudotime ordinal — so
 `run_inscite.py`/`run_inscite_purity_corrected.py` (which both read
 `pseudotime_points` straight off this h5ad, nothing else in the pipeline derives it
 independently) fit against the actual sampling times.
@@ -45,8 +46,9 @@ def cappseq_id(path: str | Path) -> str:
 
 def read_pseudotime_months(metadata_path: str | Path) -> pd.Series:
     """`metadata.csv`'s own `CAPP-ID` -> `months` columns, as a Series indexed by
-    CAPP-ID — the real elapsed time (in months) since a patient's first CAPP-seq
-    draw, used as `pseudotime_points` instead of an arbitrary per-pseudotime ordinal.
+    CAPP-ID — the real elapsed time (in months) since a patient's single-cell biopsy
+    (time 0; the first CAPP-seq sample can be later), used as `pseudotime_points`
+    instead of an arbitrary per-pseudotime ordinal.
 
     Raises:
         ValueError: if `metadata_path` has more than one row for the same CAPP-ID.
