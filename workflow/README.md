@@ -36,6 +36,15 @@ results/{patient}/{sample}/{library}/inscite_simplified/clonal_structure.png  # 
 results/{patient}/{sample}/{library}/inscite_simplified/cappseq_data.png
 results/{patient}/{sample}/{library}/inscite_simplified/fish_independent.png
 results/{patient}/{sample}/{library}/inscite_simplified/fish_dependent_projected.png
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/run_info.json  # start time, commit, uncommitted changes, config
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/best_tree.json  # INSCITE tree search, one dir per chain
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/score_trace.txt
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/summary.json
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_evolution.json  # dependent fit with purity on the best chain's tree
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/fish.png
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/summary.json
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_tree.gv   # the fitted tree: variants, first appearance, fitness per clone
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_tree.png  # rendered clonal_tree.gv
 ```
 
 Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `reconcile_bscite`
@@ -51,6 +60,9 @@ independent of the B-SCITE side entirely — see "CappseqData" below. `run_insci
 configured) is where the two meet again — see "Fitting INSCITE" below.
 `run_inscite_simplified` is exactly `run_inscite`, but against
 `simplify_clonal_structure`'s simplified clonal structure instead.
+`inscite_tree_search` → `inscite_fit_best_tree` (if configured) is the path without
+B-SCITE: INSCITE's own tree search on `single_cell.h5ad` + `cappseq_data.h5ad`, then
+the dependent fit with tumour purity — see "INSCITE tree search" below.
 
 List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
 
@@ -382,3 +394,44 @@ pipeline's own plots are reproducible across runs).
 `bscite_clonal_structure`'s original one (output under `inscite_simplified/` rather
 than `inscite/`) — same `inscite_fit_params`, same algorithm, just fewer, coarser
 clones to fit against.
+
+## INSCITE tree search
+
+`inscite_tree_search` and `inscite_fit_best_tree` (`scripts/run_inscite_tree_search.py`)
+infer the clonal tree with INSCITE itself instead of B-SCITE, from
+`single_cell.h5ad` and `cappseq_data.h5ad`:
+
+0. **Run directory and record:** every run writes to `inscite_tree/<run_id>/`, so runs
+   never overwrite each other. `run_id` is required: name it in the target path, or
+   pass `--config run_id=…` (needed for `rule all`). Before the chains start,
+   `inscite_run_info` writes `run_info.json`: the start time, the commit HEAD points
+   to, whether tracked files had uncommitted changes, the run ID and the complete
+   config. Commit before a real-data run, so the commit identifies the code.
+
+1. **Variants:** the union of both data sets' variants
+   (`inscite_py.types.reconcile_variants`, zero coverage where a technology doesn't
+   measure a variant), minus variants that can't be dated: not in the single-cell
+   data and never supported by a CAPP-seq read (logged and listed in each chain's
+   `summary.json`).
+2. **Tree search** (`inscite_tree_search`, one job per chain, `n_chains` chains,
+   chain c with seed `seed + c`): `SingleCellModel.search_tree` with the independent
+   CAPP-seq score, from a random tree with `start_subclones` subclones, for
+   `n_iterations` iterations, with at most `max_subclones` subclones. The single-cell
+   site parameters are fixed in the config. Each chain writes its best tree, score
+   trace and a summary (scores, acceptance per move, run time).
+3. **Fit** (`inscite_fit_best_tree`): the tree of the chain with the highest log
+   posterior, fitted with `CappseqModel.fit(mode="dependent", tree=...)` and a
+   Gaussian-process prior on tumour purity (`purity_length_scale`,
+   `purity_amplitude`, `purity_mean`; months). Writes `clonal_evolution.json`, a fish
+   plot projected `prediction_horizon` months past the last time point, and a summary
+   with the chosen chain and every chain's score.
+4. **Tree graph** (`inscite_tree_graph` → `render_inscite_tree`): the fitted tree as
+   `clonal_tree.gv` and `clonal_tree.png`. Each clone shows its own number of
+   variants (not inherited ones), its first appearance (months) and its relative
+   fitness; the fitness reference (fitness 1, the lowest-numbered tumour clone
+   present at the first time point) is marked. Clone 0 is healthy tissue.
+
+Chains are only compared by their best score; there is no convergence check yet.
+Each chain job asks for `runtime_minutes` (48 h by default; about 0.035 s per
+iteration was measured on simulated data with 99 variants, more with more variants).
+All settings: `inscite_tree_search_params` in `config/config.yaml`.
