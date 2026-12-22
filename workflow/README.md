@@ -477,7 +477,9 @@ infer the clonal tree with INSCITE itself instead of B-SCITE, from
    (`inscite_py.types.reconcile_variants`, zero coverage where a technology doesn't
    measure a variant), minus variants that can't be dated: not in the single-cell
    data and never supported by a CAPP-seq read (logged and listed in each chain's
-   `summary.json`).
+   `summary.json`). **Time 0** is the single-cell sample: CAPP-seq samples must not
+   lie before it, and if no CAPP-seq sample was taken at 0, an empty (zero-depth)
+   time point is added there, so dating and the growth model still start at 0.
 2. **Tree search** (`inscite_tree_search`, one job per chain, `n_chains` chains,
    chain c with seed `seed + c`): `SingleCellModel.search_tree` with the independent
    CAPP-seq score, from a random tree with `start_subclones` subclones, for
@@ -489,7 +491,11 @@ infer the clonal tree with INSCITE itself instead of B-SCITE, from
    Gaussian-process prior on tumour purity (`purity_length_scale`,
    `purity_amplitude`, `purity_mean`; months). Writes `clonal_evolution.json`, a fish
    plot projected `prediction_horizon` months past the last time point, and a summary
-   with the chosen chain and every chain's score.
+   with the chosen chain and every chain's score. Without a CAPP-seq sample at 0,
+   the initial tumour composition is fixed from the single cells: each clone's
+   posterior-mean number of attached cells, plus 0.5 per clone present at 0,
+   normalised (`initial_condition_fixed` in the summary); the purity at 0 is still
+   fitted, since the cells' healthy fraction is the tissue's, not the plasma's.
 4. **Tree graph** (`inscite_tree_graph` → `render_inscite_tree`): the fitted tree as
    `clonal_tree.gv` and `clonal_tree.png`. Each clone shows its own number of
    variants (not inherited ones), its first appearance (months) and its relative
