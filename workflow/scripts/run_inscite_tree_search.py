@@ -463,7 +463,8 @@ def write_run_info(
     repo_dir: str | Path,
     now: "datetime.datetime | None" = None,
 ) -> None:
-    """Record what a run was: its start time, the commit HEAD points to in
+    """Record what a run was: its start time (local, with UTC offset; `now` should
+    be timezone-aware), the commit HEAD points to in
     `repo_dir`, whether tracked files had uncommitted changes (untracked files such
     as logs are ignored), the run ID and the complete config.
 
@@ -480,7 +481,8 @@ def write_run_info(
         raise ValueError(
             f"Can't read the git commit of {repo_dir}: run from a git repository."
         ) from error
-    start = datetime.datetime.now() if now is None else now
+    # Local time with its UTC offset, so the record is unambiguous.
+    start = datetime.datetime.now(datetime.UTC).astimezone() if now is None else now
     info = {
         "date": start.isoformat(timespec="seconds"),
         "commit": commit,

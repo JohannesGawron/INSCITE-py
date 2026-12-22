@@ -2441,7 +2441,7 @@ def _write_run_info(tmp_path: Path, repo: Path) -> dict:
         config=_CONFIG,
         run_id="2026-12-22a",
         repo_dir=repo,
-        now=datetime.datetime(2026, 12, 22, 9, 30, 5),
+        now=datetime.datetime(2026, 12, 22, 9, 30, 5, tzinfo=datetime.UTC),
     )
     return json.loads(path.read_text())
 
@@ -2451,7 +2451,7 @@ def test_run_info_records_date_commit_run_id_and_config(tmp_path):
 
     info = _write_run_info(tmp_path, repo)
 
-    assert info["date"] == "2026-12-22T09:30:05"
+    assert info["date"] == "2026-12-22T09:30:05+00:00"
     assert info["commit"] == _git(repo, "rev-parse", "HEAD")
     assert info["run_id"] == "2026-12-22a"
     assert info["config"] == _CONFIG
