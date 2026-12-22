@@ -52,11 +52,40 @@ inscite_fit_params:
   n_restarts: 10 # random restarts per fit() call (see CappseqModel.fit)
   random_seed: 0 # fixed by default so the pipeline's own plots are reproducible
   # Pseudotime units (months -- pseudotime_points is each CAPP-seq sample's real
-  # elapsed time since the patient's first draw, from metadata.csv; see
+  # elapsed time since the patient's single-cell biopsy, from metadata.csv; see
   # preprocess_cappseq.py) the growth-rate ("dependent") mode's fish plot projects
   # past the last observed timepoint. Not used by the independent mode's plot (no
   # dynamics model to extrapolate with).
   prediction_horizon: 2.0
+
+# Names the tree-search run: its outputs go to inscite_tree/<run_id>/, so runs never
+# overwrite each other. Required for `rule all`; set it per run, e.g.
+# `--config run_id=2026-12-22a`, or name it in an explicit target path.
+# run_id: 2026-12-22a
+
+# INSCITE's own tree search on single-cell + CAPP-seq data (rules inscite_tree_search,
+# one job per chain, and inscite_fit_best_tree), then the dependent fit with tumour
+# purity on the best chain's tree. See scripts/run_inscite_tree_search.py.
+inscite_tree_search_params:
+  n_chains: 4 # independent chains, run as separate jobs
+  n_iterations: 500000 # per chain
+  max_subclones: 20
+  start_subclones: 5 # subclones of each chain's random start tree
+  seed: 0 # chain c uses seed + c
+  runtime_minutes: 2880 # 48 h per chain
+  # Single-cell site model (fixed, not learned): SCATI's defaults for e, d, b.
+  error_rate: 0.02
+  concentration: 4.0
+  dropout_rate: 0.03
+  background_rate: 0.04
+  # Gaussian-process prior on logit purity over time (months). Preliminary guesses,
+  # to be learned across patients once outputs exist.
+  purity_length_scale: 6.0
+  purity_amplitude: 1.5
+  purity_mean: 0.1
+  n_restarts: 10 # of the dependent fit
+  random_seed: 0
+  prediction_horizon: 2.0 # months projected past the last time point
 
 # One entry per MONDRIAN library to convert. Libraries whose COMPASS run failed (the
 # cell-assignment file is only an error message) make the rule fail — leave them out.

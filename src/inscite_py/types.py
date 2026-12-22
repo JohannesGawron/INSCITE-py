@@ -623,6 +623,55 @@ class CappseqData(VariantData):
             )
             object.__setattr__(self, "data", self.data[order].copy())
 
+    def with_empty_time_point(self, time: float) -> Self:
+        """A copy with an extra time point at `time` without data: zero depth (0 total
+        and 0 alt reads) for every variant, so it contributes nothing to a likelihood,
+        but models still evaluate that time (e.g. the single-cell sample's time when
+        no CAPP-seq sample was taken then). Rows stay in time order; other layers and
+        `obs` columns get missing values (NaN) in the new row.
+
+        Raises:
+            ValueError: if `time` is already one of the time points.
+        """
+        adata = self.data
+        times = adata.obs[_OBS_PSEUDOTIME_COL].to_numpy(dtype=float)
+        if np.any(times == time):
+            raise ValueError(f"Time point {time} is already in the data.")
+        name = f"no_sample_{time:g}"
+        while name in adata.obs_names:
+            name += "_"
+        new_obs = pd.DataFrame(
+            {column: [np.nan] for column in adata.obs.columns}, index=[name]
+        )
+        new_obs[_OBS_PSEUDOTIME_COL] = float(time)
+        obs = pd.concat([adata.obs, new_obs])
+        obs[_OBS_PSEUDOTIME_COL] = obs[_OBS_PSEUDOTIME_COL].astype(float)
+        order = np.argsort(obs[_OBS_PSEUDOTIME_COL].to_numpy(), kind="stable")
+
+        def extended(matrix, fill: float) -> np.ndarray:
+            """`matrix` with the new row appended, then rows in time order."""
+            values = np.asarray(matrix)
+            dtype = values.dtype if fill == 0 else np.result_type(values.dtype, float)
+            row = np.full((1, values.shape[1]), fill, dtype=dtype)
+            return np.vstack([values.astype(dtype), row])[order]
+
+        layers = {
+            key: extended(
+                value,
+                0 if key in (_LAYER_TOTAL_ALLELES, _LAYER_VARIANT_ALLELES) else np.nan,
+            )
+            for key, value in adata.layers.items()
+        }
+        new = ad.AnnData(
+            X=np.zeros((adata.n_obs + 1, adata.n_vars)),
+            obs=obs.iloc[order],
+            var=adata.var.copy(),
+            layers=layers,
+            varm={key: np.asarray(value).copy() for key, value in adata.varm.items()},
+            uns=copy.deepcopy(dict(adata.uns)),
+        )
+        return type(self)(new)
+
     def plot(
         self,
         *,
@@ -1578,6 +1627,7 @@ class ClonalEvolution:
         n_smooth_points: int = 500,
         title: str | None = None,
         most_recent_time_point: float | None = None,
+        end_time: float | None = None,
     ) -> "Axes":
         """Fish plot (stacked-area / Muller-style plot) of clonal fractions over
         `self.pseudotime_points`.
@@ -1599,6 +1649,10 @@ class ClonalEvolution:
           `growth.predict_clonal_fraction_timepoints` is used. With
           `appearance_fraction` set, the curves jump at each appearance time: the
           appearing clone enters with its fraction, the others drop to make room.
+          With `purity` set, `growth.predict_clonal_fractions_with_purity` is used:
+          the tumour clones stack up to the purity (the fitted values at the
+          observed time points, the Gaussian process's forecast between and after
+          them); clone 0 (1 - purity) is not drawn.
 
         Args:
             path: If given, save the figure here via `savefig` (300 DPI, matching the
@@ -1610,6 +1664,10 @@ class ClonalEvolution:
             most_recent_time_point: If given, draws a vertical dashed line there and
                 fades the plot out after it (matching the old script's "last
                 measurement" behavior).
+            end_time: If given, the curve runs to this time instead of the last
+                observed time point (a projection with the growth model, and with
+                the purity forecast if `purity` is set). Growth-model results only;
+                at least the last observed time point.
 
         Returns:
             The matplotlib `Axes` the plot was drawn on.
@@ -1618,7 +1676,9 @@ class ClonalEvolution:
             ValueError: if `pseudotime_points` is `None` (normally populated by
                 `CappseqModel.fit()`/`SimulationData.simulate()`), or if neither
                 `clonal_fractions` nor `relative_fitness` + `initial_condition` is set —
-                there is nothing to plot.
+                there is nothing to plot; if `end_time` is given for
+                `clonal_fractions` or lies before the last observed time point; if
+                `purity` is set without `purity_hyperparameters`.
         """
         if self.pseudotime_points is None:
             raise ValueError(
@@ -1637,11 +1697,24 @@ class ClonalEvolution:
         timepoints = jnp.asarray(self.pseudotime_points)
 
         if self.clonal_fractions is not None:
+            if end_time is not None:
+                raise ValueError(
+                    "end_time needs a growth model; clonal_fractions alone can't be "
+                    "projected past the observed time points."
+                )
             times = timepoints
             predicted_fractions = self.clonal_fractions
         elif self.relative_fitness is not None and self.initial_condition is not None:
+            last_observed = float(jnp.max(timepoints))
+            if end_time is not None and end_time < last_observed:
+                raise ValueError(
+                    f"end_time ({end_time}) lies before the last observed time point "
+                    f"({last_observed})."
+                )
             times = jnp.linspace(
-                jnp.min(timepoints), jnp.max(timepoints), n_smooth_points
+                jnp.min(timepoints),
+                last_observed if end_time is None else end_time,
+                n_smooth_points,
             )
             # __post_init__ always defaults clone_first_appearance to zeros whenever
             # relative_fitness/initial_condition are set (see its docstring) — so it
@@ -1659,7 +1732,16 @@ class ClonalEvolution:
                     "relative_fitness/initial_condition being set — __post_init__ "
                     "should have defaulted it to zeros. This should never happen."
                 )
-            if not bool(jnp.all(clone_first_appearance == clone_first_appearance[0])):
+            if self.purity is not None:
+                times = jnp.sort(
+                    jnp.unique(
+                        jnp.concatenate([times, clone_first_appearance, timepoints])
+                    )
+                )
+                predicted_fractions = growth.predict_clonal_fractions_with_purity(
+                    self, times
+                )
+            elif not bool(jnp.all(clone_first_appearance == clone_first_appearance[0])):
                 times = jnp.sort(
                     jnp.unique(jnp.concatenate([times, clone_first_appearance]))
                 )

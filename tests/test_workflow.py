@@ -2000,3 +2000,672 @@ def test_annotate_simplified_end_to_end(tmp_path):
     assert summary.loc["simplified_clone_1", "driver_mutations"] == "chr1:1:A/G"
     assert summary.loc["simplified_clone_1", "driver_genes"] == "MYD88"
     assert summary.loc["simplified_clone_2", "driver_mutations"] == "chr1:1:A/G"
+
+
+# ---------------------------------------------------------------------------
+# run_inscite_tree_search.py: tree search on single-cell + CAPP-seq data (one job
+# per chain), then the dependent fit with purity on the best chain's tree.
+# ---------------------------------------------------------------------------
+
+tree_search = _load_script("run_inscite_tree_search")
+
+_SITE = {
+    "error_rate": 0.02,
+    "concentration": 4.0,
+    "dropout_rate": 0.03,
+    "background_rate": 0.04,
+}
+_PURITY = {"length_scale": 6.0, "amplitude": 1.5, "mean_purity": 0.3}
+
+
+def _tree_search_simulation(seed: int = 0):
+    """4 clones with 3 SNVs each, 3 time points, 100 cells at time 0 only."""
+    from inscite_py.simulate import SingleCellSimulation
+
+    return SingleCellSimulation.simulate_with_single_cells(
+        n_clones=4,
+        snvs_per_clone=3,
+        relative_fitness=np.array([1.3, 0.9, 1.2]),
+        n_pseudotime_points=3,
+        cells_per_timepoint=[100, 0, 0],
+        doublet_rate=0.0,
+        error_rate=0.02,
+        dropout_rate=0.03,
+        sc_depth_n=5.0,
+        sc_depth_p=0.2,
+        cappseq_depth_n=50.0,
+        cappseq_depth_p=0.05,
+        rng=np.random.default_rng(seed),
+        min_founding_clones=2,
+    )
+
+
+def _undatable(sim, variant: str):
+    """The simulation's data with `variant` absent from the single-cell data and
+    never supported by a CAPP-seq read: it can't be dated."""
+    from inscite_py.types import _restricted
+
+    sc = _restricted(
+        sim.scDNA_data, [v for v in sim.scDNA_data.variant_names if v != variant]
+    )
+    adata = sim.capp_data.data.copy()
+    column = list(adata.var_names).index(variant)
+    adata.layers["variant_alleles"][:, column] = 0
+    return sc, CappseqData(adata)
+
+
+def _write_inputs(tmp_path: Path, sc, capp) -> tuple[Path, Path]:
+    sc_path, capp_path = tmp_path / "single_cell.h5ad", tmp_path / "cappseq_data.h5ad"
+    sc.data.write_h5ad(sc_path)
+    capp.data.write_h5ad(capp_path)
+    return sc_path, capp_path
+
+
+def test_prepare_data_reconciles_and_drops_undatable_variants():
+    sim = _tree_search_simulation()
+    undatable = sim.tree.variant_names[0]
+    sc, capp = _undatable(sim, undatable)
+
+    sc_out, capp_out, names, dropped = tree_search.prepare_data(sc, capp)
+
+    assert dropped == [undatable]
+    assert set(names) == set(sim.tree.variant_names) - {undatable}
+    assert tuple(sc_out.variant_names) == tuple(names)
+    assert tuple(capp_out.variant_names) == tuple(names)
+
+
+def test_prepare_data_keeps_variants_of_only_one_technology():
+    """A variant only CAPP-seq measures is kept (zero single-cell coverage), as
+    long as CAPP-seq detects it."""
+    from inscite_py.types import _restricted
+
+    sim = _tree_search_simulation()
+    capp_only = sim.tree.variant_names[-1]
+    sc = _restricted(
+        sim.scDNA_data, [v for v in sim.scDNA_data.variant_names if v != capp_only]
+    )
+    assert np.asarray(sim.capp_data.data[:, capp_only].layers["variant_alleles"]).any()
+
+    sc_out, _, names, dropped = tree_search.prepare_data(sc, sim.capp_data)
+
+    assert dropped == []
+    assert capp_only in names
+    assert np.asarray(sc_out.data[:, capp_only].layers["total_alleles"]).sum() == 0
+
+
+def test_tree_json_round_trip():
+    tree = _tree_search_simulation().tree
+
+    restored = tree_search.tree_from_json(tree_search.tree_to_json(tree))
+
+    np.testing.assert_array_equal(restored.parent, tree.parent)
+    np.testing.assert_array_equal(restored.mutation_node, tree.mutation_node)
+    assert restored.variant_names == tree.variant_names
+
+
+def test_evolution_json_holds_the_fit():
+    import jax.numpy as jnp
+
+    from inscite_py.types import ClonalEvolution, PurityHyperparameters
+
+    evolution = ClonalEvolution(
+        relative_fitness=jnp.array([1.0, 0.8]),
+        initial_condition=jnp.array([0.0, 1.0, 0.0]),
+        clone_first_appearance=jnp.array([0.0, 0.0, 2.0]),
+        appearance_fraction=jnp.array([0.0, 0.0, 0.1]),
+        pseudotime_points=jnp.array([0.0, 1.0, 2.0]),
+        purity=jnp.array([0.2, 0.3, 0.25]),
+        purity_hyperparameters=PurityHyperparameters(**_PURITY),
+    )
+
+    result = tree_search.evolution_to_json(evolution)
+
+    assert result["relative_fitness"] == pytest.approx([1.0, 0.8])
+    assert result["initial_condition"] == pytest.approx([0.0, 1.0, 0.0])
+    assert result["clone_first_appearance"] == pytest.approx([0.0, 0.0, 2.0])
+    assert result["appearance_fraction"][2] == pytest.approx(0.1)
+    assert result["pseudotime_points"] == pytest.approx([0.0, 1.0, 2.0])
+    assert result["purity"] == pytest.approx([0.2, 0.3, 0.25])
+    assert result["purity_hyperparameters"] == pytest.approx(_PURITY)
+
+
+def _run_chain(tmp_path: Path, sc_path: Path, capp_path: Path, *, seed: int, name: str):
+    out = tmp_path / name
+    out.mkdir()
+    paths = {
+        "tree_path": out / "best_tree.json",
+        "trace_path": out / "score_trace.txt",
+        "summary_path": out / "summary.json",
+    }
+    tree_search.search(
+        single_cell_path=sc_path,
+        cappseq_data_path=capp_path,
+        n_iterations=50,
+        max_subclones=5,
+        start_subclones=2,
+        seed=seed,
+        **_SITE,
+        **paths,
+    )
+    return paths
+
+
+def test_search_writes_the_best_tree_trace_and_summary(tmp_path):
+    import json
+
+    sim = _tree_search_simulation()
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, sim.capp_data)
+
+    paths = _run_chain(tmp_path, sc_path, capp_path, seed=3, name="chain_0")
+
+    tree = tree_search.tree_from_json(json.loads(paths["tree_path"].read_text()))
+    summary = json.loads(paths["summary_path"].read_text())
+    trace = np.loadtxt(paths["trace_path"])
+    _, _, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    assert tree.variant_names == tuple(names)
+    assert tree.n_nodes <= 6  # root + max_subclones
+    assert summary["seed"] == 3
+    assert summary["n_iterations"] == 50
+    assert summary["best_log_posterior"] == pytest.approx(trace.max())
+    assert sum(summary["proposed"].values()) == 50
+
+
+def test_search_is_reproducible_for_a_seed(tmp_path):
+    sim = _tree_search_simulation()
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, sim.capp_data)
+
+    a = _run_chain(tmp_path, sc_path, capp_path, seed=3, name="a")
+    b = _run_chain(tmp_path, sc_path, capp_path, seed=3, name="b")
+
+    assert a["tree_path"].read_text() == b["tree_path"].read_text()
+    np.testing.assert_array_equal(
+        np.loadtxt(a["trace_path"]), np.loadtxt(b["trace_path"])
+    )
+
+
+def test_search_starts_from_a_random_tree_with_start_subclones(tmp_path):
+    """With zero iterations the best tree is the start tree."""
+    import json
+
+    sim = _tree_search_simulation()
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, sim.capp_data)
+    out = tmp_path / "zero"
+    out.mkdir()
+
+    tree_search.search(
+        single_cell_path=sc_path,
+        cappseq_data_path=capp_path,
+        n_iterations=0,
+        max_subclones=5,
+        start_subclones=2,
+        seed=0,
+        **_SITE,
+        tree_path=out / "best_tree.json",
+        trace_path=out / "score_trace.txt",
+        summary_path=out / "summary.json",
+    )
+
+    tree = tree_search.tree_from_json(json.loads((out / "best_tree.json").read_text()))
+    assert tree.n_nodes == 3
+
+
+def test_search_rejects_more_start_subclones_than_allowed(tmp_path):
+    sim = _tree_search_simulation()
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, sim.capp_data)
+
+    with pytest.raises(ValueError, match="start_subclones"):
+        tree_search.search(
+            single_cell_path=sc_path,
+            cappseq_data_path=capp_path,
+            n_iterations=10,
+            max_subclones=2,
+            start_subclones=3,
+            seed=0,
+            **_SITE,
+            tree_path=tmp_path / "t.json",
+            trace_path=tmp_path / "t.txt",
+            summary_path=tmp_path / "s.json",
+        )
+
+
+def _write_chain(tmp_path: Path, name: str, tree, best_log_posterior: float):
+    """A chain's outputs as `search` writes them, with a chosen score."""
+    import json
+
+    out = tmp_path / name
+    out.mkdir()
+    (out / "best_tree.json").write_text(json.dumps(tree_search.tree_to_json(tree)))
+    (out / "summary.json").write_text(
+        json.dumps({"best_log_posterior": best_log_posterior})
+    )
+    return out / "best_tree.json", out / "summary.json"
+
+
+def _fit_best(tmp_path, sc_path, capp_path, chains):
+    out = {
+        "evolution_path": tmp_path / "clonal_evolution.json",
+        "fish_plot_path": tmp_path / "fish.png",
+        "summary_path": tmp_path / "fit_summary.json",
+    }
+    tree_search.fit_best(
+        single_cell_path=sc_path,
+        cappseq_data_path=capp_path,
+        tree_paths=[tree for tree, _ in chains],
+        chain_summary_paths=[summary for _, summary in chains],
+        **_PURITY,
+        **_SITE,
+        n_restarts=1,
+        random_seed=0,
+        prediction_horizon=2.0,
+        **out,
+    )
+    return out
+
+
+def test_fit_best_fits_the_tree_of_the_best_chain(tmp_path):
+    import json
+
+    sim = _tree_search_simulation()
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, sim.capp_data)
+    _, _, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    true_tree = tree_search.tree_from_json(
+        {
+            "parent": sim.tree.parent.tolist(),
+            "mutation_node": [
+                int(sim.tree.mutation_node[sim.tree.variant_names.index(n)])
+                for n in names
+            ],
+            "variant_names": list(names),
+        }
+    )
+    single_node = tree_search.tree_from_json(
+        {
+            "parent": [-1, 0],
+            "mutation_node": [1] * len(names),
+            "variant_names": list(names),
+        }
+    )
+    chains = [
+        _write_chain(tmp_path, "chain_0", single_node, -1000.0),
+        _write_chain(tmp_path, "chain_1", true_tree, -900.0),
+        _write_chain(tmp_path, "chain_2", single_node, -950.0),
+    ]
+
+    out = _fit_best(tmp_path, sc_path, capp_path, chains)
+
+    summary = json.loads(out["summary_path"].read_text())
+    evolution = json.loads(out["evolution_path"].read_text())
+    assert summary["best_chain"] == 1
+    assert summary["chain_best_log_posteriors"] == [-1000.0, -900.0, -950.0]
+    assert len(evolution["relative_fitness"]) == true_tree.n_nodes - 1
+    assert len(evolution["purity"]) == 3
+    assert all(0.0 < p < 1.0 for p in evolution["purity"])
+    assert evolution["purity_hyperparameters"] == pytest.approx(_PURITY)
+    assert out["fish_plot_path"].exists()
+
+
+def _parse_gv(text: str) -> tuple[dict[str, str], set[tuple[str, str]]]:
+    """Node labels and edges of a `digraph` written as one statement per line."""
+    import re
+
+    labels, edges = {}, set()
+    for line in text.splitlines():
+        node = re.fullmatch(r'\s*(\d+) \[label="(.*)"\];', line)
+        edge = re.fullmatch(r"\s*(\d+) -> (\d+);", line)
+        if node:
+            labels[node.group(1)] = node.group(2)
+        elif edge:
+            edges.add((edge.group(1), edge.group(2)))
+    return labels, edges
+
+
+def _write_fit_outputs(tmp_path: Path):
+    """A fit's summary.json and clonal_evolution.json for a 4-node tree
+    0 -> 1 -> {2, 3}: clone 1 the reference, clone 3 appearing at month 4.5."""
+    import json
+
+    from inscite_py.tree import Tree
+
+    tree = Tree(
+        parent=np.array([-1, 0, 1, 1]),
+        mutation_node=np.array([1, 1, 1, 2, 2, 3]),
+        variant_names=tuple(f"chr1:{100 * (i + 1)}:A/G" for i in range(6)),
+    )
+    summary_path = tmp_path / "summary.json"
+    summary_path.write_text(json.dumps({"tree": tree_search.tree_to_json(tree)}))
+    evolution_path = tmp_path / "clonal_evolution.json"
+    evolution_path.write_text(
+        json.dumps(
+            {
+                "relative_fitness": [1.0, 1.25, 0.8],
+                "clone_first_appearance": [0.0, 0.0, 0.0, 4.5],
+            }
+        )
+    )
+    return summary_path, evolution_path
+
+
+def test_tree_graph_has_one_node_per_clone_and_the_tree_s_edges(tmp_path):
+    summary_path, evolution_path = _write_fit_outputs(tmp_path)
+    gv_path = tmp_path / "clonal_tree.gv"
+
+    tree_search.tree_graph(
+        fit_summary_path=summary_path, evolution_path=evolution_path, gv_path=gv_path
+    )
+
+    text = gv_path.read_text()
+    labels, edges = _parse_gv(text)
+    assert text.startswith("digraph")
+    assert set(labels) == {"0", "1", "2", "3"}
+    assert edges == {("0", "1"), ("1", "2"), ("1", "3")}
+
+
+def test_tree_graph_labels_variants_appearance_and_fitness(tmp_path):
+    summary_path, evolution_path = _write_fit_outputs(tmp_path)
+    gv_path = tmp_path / "clonal_tree.gv"
+
+    tree_search.tree_graph(
+        fit_summary_path=summary_path, evolution_path=evolution_path, gv_path=gv_path
+    )
+
+    labels, _ = _parse_gv(gv_path.read_text())
+    assert labels["0"] == "clone 0 (healthy)\\n0 variant(s)"
+    assert (
+        labels["1"] == "clone 1\\n3 variant(s)\\nfirst seen 0\\nfitness 1 (reference)"
+    )
+    assert labels["2"] == "clone 2\\n2 variant(s)\\nfirst seen 0\\nfitness 1.25"
+    assert labels["3"] == "clone 3\\n1 variant(s)\\nfirst seen 4.5\\nfitness 0.8"
+
+
+def test_tree_graph_counts_variants_on_the_root(tmp_path):
+    """Mutations may sit on the root (present in healthy tissue too)."""
+    import json
+
+    summary_path, evolution_path = _write_fit_outputs(tmp_path)
+    summary = json.loads(summary_path.read_text())
+    summary["tree"]["mutation_node"][0] = 0
+    summary_path.write_text(json.dumps(summary))
+    gv_path = tmp_path / "clonal_tree.gv"
+
+    tree_search.tree_graph(
+        fit_summary_path=summary_path, evolution_path=evolution_path, gv_path=gv_path
+    )
+
+    labels, _ = _parse_gv(gv_path.read_text())
+    assert labels["0"] == "clone 0 (healthy)\\n1 variant(s)"
+    assert labels["1"].startswith("clone 1\\n2 variant(s)")
+
+
+# ---------------------------------------------------------------------------
+# run_info.json: when a run started, which commit it ran, with which config
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    """A git repository with one commit."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "code.py").write_text("x = 1\n")
+    _git(repo, "add", "code.py")
+    _git(repo, "commit", "-q", "-m", "first")
+    return repo
+
+
+_CONFIG = {
+    "run_id": "2026-12-22a",
+    "inscite_tree_search_params": {"n_iterations": 500000, "purity_mean": 0.1},
+    "samples": [{"patient": "P", "sample": "S", "library": "L"}],
+}
+
+
+def _write_run_info(tmp_path: Path, repo: Path) -> dict:
+    import datetime
+    import json
+
+    path = tmp_path / "out" / "run_info.json"
+    tree_search.write_run_info(
+        path=path,
+        config=_CONFIG,
+        run_id="2026-12-22a",
+        repo_dir=repo,
+        now=datetime.datetime(2026, 12, 22, 9, 30, 5, tzinfo=datetime.UTC),
+    )
+    return json.loads(path.read_text())
+
+
+def test_run_info_records_date_commit_run_id_and_config(tmp_path):
+    repo = _repo(tmp_path)
+
+    info = _write_run_info(tmp_path, repo)
+
+    assert info["date"] == "2026-12-22T09:30:05+00:00"
+    assert info["commit"] == _git(repo, "rev-parse", "HEAD")
+    assert info["run_id"] == "2026-12-22a"
+    assert info["config"] == _CONFIG
+
+
+def test_run_info_records_the_commit_head_points_to_after_a_new_commit(tmp_path):
+    repo = _repo(tmp_path)
+    first = _git(repo, "rev-parse", "HEAD")
+    (repo / "code.py").write_text("x = 2\n")
+    _git(repo, "commit", "-q", "-am", "second")
+
+    info = _write_run_info(tmp_path, repo)
+
+    assert info["commit"] == _git(repo, "rev-parse", "HEAD")
+    assert info["commit"] != first
+
+
+def test_run_info_flags_uncommitted_changes_to_tracked_files(tmp_path):
+    repo = _repo(tmp_path)
+    assert _write_run_info(tmp_path, repo)["uncommitted_changes"] is False
+
+    (repo / "code.py").write_text("x = 3\n")
+
+    assert _write_run_info(tmp_path, repo)["uncommitted_changes"] is True
+
+
+def test_run_info_ignores_untracked_files(tmp_path):
+    """Untracked files (e.g. slurm logs) aren't code that ran."""
+    repo = _repo(tmp_path)
+    (repo / "slurm-1.out").write_text("log\n")
+
+    assert _write_run_info(tmp_path, repo)["uncommitted_changes"] is False
+
+
+def test_run_info_raises_outside_a_git_repository(tmp_path):
+    not_a_repo = tmp_path / "plain"
+    not_a_repo.mkdir()
+
+    with pytest.raises(ValueError, match="git"):
+        _write_run_info(tmp_path, not_a_repo)
+
+
+# ---------------------------------------------------------------------------
+# The single-cell sample is at time 0. Without a CAPP-seq sample at 0, prepare_data
+# adds an empty (zero-depth) time point there: the model then still evaluates time 0
+# (dating, start of the growth model, purity from the GP prior) without data.
+# ---------------------------------------------------------------------------
+
+
+def _without_first_time_point(capp):
+    """CAPP-seq data without its time-0 sample (the first row)."""
+    return CappseqData(capp.data[1:].copy())
+
+
+def test_prepare_data_adds_an_empty_time_point_at_0_when_missing(caplog):
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+
+    _, capp_out, _, _ = tree_search.prepare_data(sim.scDNA_data, capp)
+
+    times = capp_out.data.obs["pseudotime_points"].astype(float).tolist()
+    assert times == [0.0, 1.0, 2.0]
+    assert np.asarray(capp_out.data.layers["total_alleles"])[0].sum() == 0
+    assert "time 0" in caplog.text
+
+
+def test_prepare_data_keeps_a_measured_time_point_at_0():
+    sim = _tree_search_simulation()
+
+    _, capp_out, _, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+
+    times = capp_out.data.obs["pseudotime_points"].astype(float).tolist()
+    assert times == [0.0, 1.0, 2.0]
+    assert np.asarray(capp_out.data.layers["total_alleles"])[0].sum() > 0
+
+
+def test_prepare_data_rejects_capp_seq_samples_before_the_single_cells():
+    sim = _tree_search_simulation()
+    adata = sim.capp_data.data.copy()
+    adata.obs["pseudotime_points"] = adata.obs["pseudotime_points"].astype(float) - 1.0
+
+    with pytest.raises(ValueError, match="before"):
+        tree_search.prepare_data(sim.scDNA_data, CappseqData(adata))
+
+
+def test_search_and_fit_without_a_capp_seq_sample_at_0(tmp_path):
+    """The whole path on data whose first CAPP-seq sample is at time 1: the fit has
+    a purity for time 0 as well."""
+    import json
+
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, capp)
+    paths = _run_chain(tmp_path, sc_path, capp_path, seed=1, name="chain_0")
+
+    out = _fit_best(
+        tmp_path, sc_path, capp_path, [(paths["tree_path"], paths["summary_path"])]
+    )
+
+    evolution = json.loads(out["evolution_path"].read_text())
+    assert evolution["pseudotime_points"] == pytest.approx([0.0, 1.0, 2.0])
+    assert len(evolution["purity"]) == 3
+    assert out["fish_plot_path"].exists()
+
+
+# ---------------------------------------------------------------------------
+# Without a CAPP-seq sample at 0, the initial tumour composition is fixed from the
+# single cells: each clone's posterior-mean number of attached cells (under the
+# attachment prior the search used: only clones present at 0), plus 0.5 per clone
+# present at 0, normalised.
+# ---------------------------------------------------------------------------
+
+
+def _masked_likelihood(sc, capp, names):
+    from inscite_py.model import SingleCellModel
+    from inscite_py.sc_likelihood import ReadCountLikelihood
+
+    model = SingleCellModel(sc, ReadCountLikelihood(sc, variant_names=names, **_SITE))
+    return model._present_at_time_zero_likelihood(capp, names)
+
+
+def _true_tree_over(sim, names):
+    return tree_search.tree_from_json(
+        {
+            "parent": sim.tree.parent.tolist(),
+            "mutation_node": [
+                int(sim.tree.mutation_node[sim.tree.variant_names.index(n)])
+                for n in names
+            ],
+            "variant_names": list(names),
+        }
+    )
+
+
+def test_attachment_proportions_are_posterior_mean_counts_plus_a_pseudo_count():
+    from inscite_py.tree_structure import (
+        clone_first_appearance,
+        variant_first_appearance,
+    )
+
+    sim = _tree_search_simulation()
+    sc, capp, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    tree = _true_tree_over(sim, names)
+    posterior = _masked_likelihood(sc, capp, names).attachment_posterior(tree)
+    present = (
+        clone_first_appearance(tree, variant_first_appearance(capp, sc, names)) == 0
+    )
+    counts = posterior.sum(axis=0) + 0.5 * present
+    expected = counts / counts.sum()
+
+    result = tree_search.attachment_proportions(sc, capp, tree, **_SITE)
+
+    np.testing.assert_allclose(result, expected, rtol=1e-12)
+    assert np.all(result[~present] == 0.0)
+    assert np.all(result[present] > 0.0)
+
+
+def test_attachment_proportions_keep_a_present_clone_without_cells_above_0():
+    """A clone present at 0 that no cell attaches to still gets 0.5 cells."""
+    from inscite_py.tree_structure import (
+        clone_first_appearance,
+        variant_first_appearance,
+    )
+
+    sim = _tree_search_simulation()
+    sc, capp, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    tree = _true_tree_over(sim, names)
+    present = (
+        clone_first_appearance(tree, variant_first_appearance(capp, sc, names)) == 0
+    )
+    n_cells = sc.data.n_obs
+
+    result = tree_search.attachment_proportions(sc, capp, tree, **_SITE)
+
+    floor = 0.5 / (n_cells + 0.5 * present.sum())
+    assert np.all(result[present] >= floor * (1 - 1e-12))
+
+
+def _fit_on_chain(tmp_path, sim, capp):
+    import json
+
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, capp)
+    paths = _run_chain(tmp_path, sc_path, capp_path, seed=1, name="chain_0")
+    out = _fit_best(
+        tmp_path, sc_path, capp_path, [(paths["tree_path"], paths["summary_path"])]
+    )
+    tree = tree_search.tree_from_json(json.loads(paths["tree_path"].read_text()))
+    return (
+        tree,
+        json.loads(out["evolution_path"].read_text()),
+        json.loads(out["summary_path"].read_text()),
+    )
+
+
+def test_fit_best_fixes_the_initial_composition_without_a_capp_seq_sample_at_0(
+    tmp_path,
+):
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+    sc, capp_prepared, _, _ = tree_search.prepare_data(sim.scDNA_data, capp)
+
+    tree, evolution, summary = _fit_on_chain(tmp_path, sim, capp)
+
+    proportions = tree_search.attachment_proportions(sc, capp_prepared, tree, **_SITE)
+    tumour = proportions.copy()
+    tumour[0] = 0.0
+    tumour /= tumour.sum()
+    assert summary["initial_condition_fixed"] is True
+    np.testing.assert_allclose(evolution["initial_condition"], tumour, atol=1e-9)
+
+
+def test_fit_best_leaves_the_initial_composition_free_with_a_sample_at_0(tmp_path):
+    sim = _tree_search_simulation()
+
+    _, _, summary = _fit_on_chain(tmp_path, sim, sim.capp_data)
+
+    assert summary["initial_condition_fixed"] is False

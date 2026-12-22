@@ -16,7 +16,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from inscite_py.types import CappseqData, ClonalEvolution, ClonalStructure
+from inscite_py.types import (
+    CappseqData,
+    ClonalEvolution,
+    ClonalStructure,
+    PurityHyperparameters,
+)
 
 # ---------------------------------------------------------------------------
 # Small factories, mirroring test_types.py's style but with 3 variants/clones
@@ -253,6 +258,126 @@ def test_plot_fish_saves_to_path(tmp_path):
     evolution.plot_fish(path=str(out_path))
 
     assert out_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# ClonalEvolution.plot_fish with purity, and projection past the last time point
+#
+# The stack is drawn with baseline="sym", so its total height at a time is the sum
+# of the plotted fractions there: clones 1.. (clone 0 is not drawn), i.e. the purity.
+# ---------------------------------------------------------------------------
+
+_PURITY = np.array([0.6, 0.45, 0.3, 0.25, 0.35, 0.5])
+_HYPERPARAMETERS = PurityHyperparameters(
+    length_scale=2.0, amplitude=1.5, mean_purity=0.4
+)
+
+
+def _purity_evolution(**fields) -> ClonalEvolution:
+    """4 clones, all present from the start, purity at 6 time points."""
+    base = {
+        "relative_fitness": jnp.array([1.3, 0.8, 1.1]),
+        "initial_condition": jnp.array([0.7, 0.1, 0.15, 0.05]),
+        "pseudotime_points": jnp.arange(6.0),
+        "purity": jnp.asarray(_PURITY),
+        "purity_hyperparameters": _HYPERPARAMETERS,
+    }
+    return ClonalEvolution(**{**base, **fields})
+
+
+def _stack_height(ax, time: float) -> float:
+    """Total height of the drawn stack at `time`, from the filled areas' vertices."""
+    ys = [
+        y
+        for collection in ax.collections
+        for path in collection.get_paths()
+        for x, y in path.vertices
+        if np.isclose(x, time, atol=1e-9)
+    ]
+    assert ys, f"nothing drawn at {time}"
+    return max(ys) - min(ys)
+
+
+def _max_drawn_time(ax) -> float:
+    return max(
+        float(path.vertices[:, 0].max())
+        for collection in ax.collections
+        for path in collection.get_paths()
+    )
+
+
+def test_plot_fish_with_purity_stacks_the_tumour_clones_to_the_purity():
+    ax = _purity_evolution().plot_fish(n_smooth_points=51)
+
+    for time, purity in enumerate(_PURITY):
+        assert _stack_height(ax, float(time)) == pytest.approx(purity, abs=1e-6)
+
+
+def test_plot_fish_without_purity_stacks_to_one_minus_clone_0():
+    """The existing behaviour, pinned for comparison: the growth model's clone 0."""
+    from inscite_py import growth
+
+    evolution = _purity_evolution(purity=None, purity_hyperparameters=None)
+    clone_0 = np.asarray(
+        growth.predict_clonal_fraction_timepoints(evolution, jnp.arange(6.0))
+    )[0]
+
+    ax = evolution.plot_fish(n_smooth_points=51)
+
+    for time in range(6):
+        assert _stack_height(ax, float(time)) == pytest.approx(
+            1.0 - clone_0[time], abs=1e-6
+        )
+
+
+def test_plot_fish_projects_the_purity_to_end_time():
+    from inscite_py import growth
+
+    expected = growth.forecast_purity(
+        jnp.asarray(_PURITY), np.arange(6.0), np.array([8.0]), _HYPERPARAMETERS
+    )[0]
+
+    ax = _purity_evolution().plot_fish(
+        n_smooth_points=81, end_time=8.0, most_recent_time_point=5.0
+    )
+
+    assert _max_drawn_time(ax) == pytest.approx(8.0)
+    assert _stack_height(ax, 8.0) == pytest.approx(float(expected), abs=1e-6)
+    assert any(line.get_linestyle() == "--" for line in ax.get_lines())
+
+
+def test_plot_fish_projects_the_growth_model_to_end_time_without_purity():
+    from inscite_py import growth
+
+    evolution = _purity_evolution(purity=None, purity_hyperparameters=None)
+    clone_0 = np.asarray(
+        growth.predict_clonal_fraction_timepoints(evolution, jnp.array([0.0, 8.0]))
+    )[0, 1]
+
+    ax = evolution.plot_fish(n_smooth_points=81, end_time=8.0)
+
+    assert _max_drawn_time(ax) == pytest.approx(8.0)
+    assert _stack_height(ax, 8.0) == pytest.approx(1.0 - clone_0, abs=1e-6)
+
+
+def test_plot_fish_rejects_an_end_time_before_the_last_time_point():
+    with pytest.raises(ValueError, match="end_time"):
+        _purity_evolution().plot_fish(end_time=4.0)
+
+
+def test_plot_fish_rejects_end_time_for_fractions_without_a_growth_model():
+    fractions = jnp.array([[0.6, 0.5], [0.4, 0.5]])
+    evolution = ClonalEvolution(
+        clonal_fractions=fractions, pseudotime_points=jnp.arange(2.0)
+    )
+
+    with pytest.raises(ValueError, match="end_time"):
+        evolution.plot_fish(end_time=3.0)
+
+
+def test_plot_fish_with_purity_needs_the_purity_hyperparameters():
+    with pytest.raises(ValueError, match="purity_hyperparameters"):
+        _purity_evolution(purity_hyperparameters=None).plot_fish()
 
 
 # ---------------------------------------------------------------------------

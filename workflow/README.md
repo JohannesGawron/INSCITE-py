@@ -36,6 +36,15 @@ results/{patient}/{sample}/{library}/inscite_simplified/clonal_structure.png  # 
 results/{patient}/{sample}/{library}/inscite_simplified/cappseq_data.png
 results/{patient}/{sample}/{library}/inscite_simplified/fish_independent.png
 results/{patient}/{sample}/{library}/inscite_simplified/fish_dependent_projected.png
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/run_info.json  # start time, commit, uncommitted changes, config
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/best_tree.json  # INSCITE tree search, one dir per chain
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/score_trace.txt
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/chain_{c}/summary.json
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_evolution.json  # dependent fit with purity on the best chain's tree
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/fish.png
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/summary.json
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_tree.gv   # the fitted tree: variants, first appearance, fitness per clone
+results/{patient}/{sample}/{library}/inscite_tree/{run_id}/clonal_tree.png  # rendered clonal_tree.gv
 ```
 
 Pipeline: `mondrian_to_single_cell` → `preprocess_bscite` (scDNA-only) → `reconcile_bscite`
@@ -51,14 +60,82 @@ independent of the B-SCITE side entirely — see "CappseqData" below. `run_insci
 configured) is where the two meet again — see "Fitting INSCITE" below.
 `run_inscite_simplified` is exactly `run_inscite`, but against
 `simplify_clonal_structure`'s simplified clonal structure instead.
+`inscite_tree_search` → `inscite_fit_best_tree` (if configured) is the path without
+B-SCITE: INSCITE's own tree search on `single_cell.h5ad` + `cappseq_data.h5ad`, then
+the dependent fit with tumour purity — see "INSCITE tree search" below.
 
-List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
+## Running the pipeline
+
+All commands run from `workflow/`.
+
+**1. Configure.** List the libraries in a config file (`samples`, with
+`cappseq_patient` for the CAPP-seq-dependent rules) and set MONDRIAN's and CAPP-seq's
+directories. `config/config.yaml` is the default; for another file, pass
+`--configfile` instead of editing the Snakefile's `configfile:` line. `--configfile`
+(like `--config` and `--allowed-rules`) takes several values, so put targets *before*
+it, or end the options with `--`:
 
 ```bash
-cd workflow
-pixi run -e workflow snakemake --cores 4 -n   # dry run
-pixi run -e workflow snakemake --cores 4
+pixi run -e workflow snakemake -n <targets> --configfile config/<file>.yaml
+pixi run -e workflow snakemake -n --configfile config/<file>.yaml -- <targets>
 ```
+
+A target's patient/sample/library must match a `samples` entry of the loaded config
+exactly; otherwise rules that look the sample up (e.g. `preprocess_cappseq`) fail
+with a `KeyError`.
+
+**2. Choose a run ID (tree search only).** Every INSCITE tree-search run writes to
+`results/<patient>/<sample>/<library>/inscite_tree/<run_id>/`, so runs never
+overwrite each other. Use a new ID per run, e.g. the date plus a letter
+(`2026-12-22a`). Name it in the target path, or pass `--config run_id=…`; `rule all`
+refuses to run without it. Reusing an ID doesn't start a new run: Snakemake keeps
+the existing outputs.
+
+**3. Commit, then dry-run.** Commit the code and config first: the run's
+`run_info.json` records the commit HEAD points to and whether tracked files had
+uncommitted changes, so a committed state is what makes a result traceable. Then
+check what would run:
+
+```bash
+# everything in the config (B-SCITE path, INSCITE fits, tree search for run_id)
+pixi run -e workflow snakemake -n --config run_id=2026-12-22a
+
+# only the tree search for one library
+pixi run -e workflow snakemake -n \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/fish.png \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/clonal_tree.png
+```
+
+Check each job's "reason" line: if a rule you didn't expect reruns (e.g.
+`preprocess_cappseq` after its script changed), decide whether that is wanted before
+running.
+
+**4. Run on the cluster.** Don't run on a login node. Either submit one job that runs
+the whole pipeline, with enough cores for the 4 chains in parallel and enough time
+for the longest chain plus the fit:
+
+```bash
+sbatch --cpus-per-task=4 --time=50:00:00 --wrap="pixi run -e workflow snakemake --cores 4 \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/fish.png \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/clonal_tree.png"
+```
+
+or let Snakemake submit every job separately with the SLURM executor (in the
+`workflow` environment); each chain job then asks for its own `runtime`
+(`inscite_tree_search_params.runtime_minutes`, 48 h by default):
+
+```bash
+pixi run -e workflow snakemake --executor slurm --jobs 8 --config run_id=2026-12-22a
+```
+
+With the executor, Snakemake itself must stay alive for the whole run (start it in
+`tmux`/`screen`, or inside a small long-running `sbatch` job).
+
+**5. Record the run.** Outputs are listed above; for the tree search, look first at
+each chain's best score in `inscite_tree/<run_id>/chain_*/summary.json`: chains whose
+best scores differ by much more than a few log units haven't found the same mode.
+Note the run ID, what changed against the previous run and the result in a lab
+journal.
 
 The `workflow` pixi environment (see `pyproject.toml`) has Snakemake, the SLURM executor
 plugin, and INSCITE's dependencies, so `--use-conda` isn't needed; outside pixi,
@@ -344,7 +421,8 @@ position, with a warning about any variant present in only one of them).
 
 One row per pseudotime (one per CAPP-seq bulk table for that sample's
 `cappseq_patient`); `pseudotime_points` is each table's real elapsed time in months
-since the patient's first CAPP-seq draw, looked up from `metadata.csv`'s own
+since the patient's single-cell biopsy (time 0; the first CAPP-seq sample can be
+later, see "INSCITE tree search"), looked up from `metadata.csv`'s own
 `CAPP-ID`/`months` columns (a manually-curated reference file, not generated by this
 pipeline — see `scripts/preprocess_cappseq.py`'s module docstring) — not an arbitrary
 per-pseudotime ordinal, since `run_inscite`/`run_inscite_purity_corrected` (below)
@@ -382,3 +460,50 @@ pipeline's own plots are reproducible across runs).
 `bscite_clonal_structure`'s original one (output under `inscite_simplified/` rather
 than `inscite/`) — same `inscite_fit_params`, same algorithm, just fewer, coarser
 clones to fit against.
+
+## INSCITE tree search
+
+`inscite_tree_search` and `inscite_fit_best_tree` (`scripts/run_inscite_tree_search.py`)
+infer the clonal tree with INSCITE itself instead of B-SCITE, from
+`single_cell.h5ad` and `cappseq_data.h5ad`:
+
+0. **Run directory and record:** every run writes to `inscite_tree/<run_id>/`, so runs
+   never overwrite each other. `run_id` is required: name it in the target path, or
+   pass `--config run_id=…` (needed for `rule all`). Before the chains start,
+   `inscite_run_info` writes `run_info.json`: the start time, the commit HEAD points
+   to, whether tracked files had uncommitted changes, the run ID and the complete
+   config. Commit before a real-data run, so the commit identifies the code.
+
+1. **Variants:** the union of both data sets' variants
+   (`inscite_py.types.reconcile_variants`, zero coverage where a technology doesn't
+   measure a variant), minus variants that can't be dated: not in the single-cell
+   data and never supported by a CAPP-seq read (logged and listed in each chain's
+   `summary.json`). **Time 0** is the single-cell sample: CAPP-seq samples must not
+   lie before it, and if no CAPP-seq sample was taken at 0, an empty (zero-depth)
+   time point is added there, so dating and the growth model still start at 0.
+2. **Tree search** (`inscite_tree_search`, one job per chain, `n_chains` chains,
+   chain c with seed `seed + c`): `SingleCellModel.search_tree` with the independent
+   CAPP-seq score, from a random tree with `start_subclones` subclones, for
+   `n_iterations` iterations, with at most `max_subclones` subclones. The single-cell
+   site parameters are fixed in the config. Each chain writes its best tree, score
+   trace and a summary (scores, acceptance per move, run time).
+3. **Fit** (`inscite_fit_best_tree`): the tree of the chain with the highest log
+   posterior, fitted with `CappseqModel.fit(mode="dependent", tree=...)` and a
+   Gaussian-process prior on tumour purity (`purity_length_scale`,
+   `purity_amplitude`, `purity_mean`; months). Writes `clonal_evolution.json`, a fish
+   plot projected `prediction_horizon` months past the last time point, and a summary
+   with the chosen chain and every chain's score. Without a CAPP-seq sample at 0,
+   the initial tumour composition is fixed from the single cells: each clone's
+   posterior-mean number of attached cells, plus 0.5 per clone present at 0,
+   normalised (`initial_condition_fixed` in the summary); the purity at 0 is still
+   fitted, since the cells' healthy fraction is the tissue's, not the plasma's.
+4. **Tree graph** (`inscite_tree_graph` → `render_inscite_tree`): the fitted tree as
+   `clonal_tree.gv` and `clonal_tree.png`. Each clone shows its own number of
+   variants (not inherited ones), its first appearance (months) and its relative
+   fitness; the fitness reference (fitness 1, the lowest-numbered tumour clone
+   present at the first time point) is marked. Clone 0 is healthy tissue.
+
+Chains are only compared by their best score; there is no convergence check yet.
+Each chain job asks for `runtime_minutes` (48 h by default; about 0.035 s per
+iteration was measured on simulated data with 99 variants, more with more variants).
+All settings: `inscite_tree_search_params` in `config/config.yaml`.

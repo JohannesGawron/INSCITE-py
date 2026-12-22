@@ -36,8 +36,10 @@ abundance over pseudotime.
      tumour clone present at the first time point (fitness 1). The purity has a
      Gaussian-process prior on the logit scale with user-given length scale,
      amplitude and mean (MAP fit); `growth.forecast_purity` gives the GP's
-     conditional mean at new times. Only in this mode, and not with
-     `fix_initial_timepoint`.
+     conditional mean at new times. Only in this mode. With
+     `fix_initial_timepoint`, only the composition among tumour clones is fixed
+     (the structure's proportions without clone 0, renormalised); the purity at
+     the first time point is still fitted.
    - **`mode="independent"`** — clone fractions are free, fit separately at each
      timepoint with no temporal model.
 4. **`SimulationData.simulate()`** is the generative counterpart: it samples a

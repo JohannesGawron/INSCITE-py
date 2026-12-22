@@ -28,6 +28,7 @@ from inscite_py.growth import (
     clonal_fractions_with_purity,
     forecast_purity,
     predict_clonal_fractions_with_appearing_subclones,
+    predict_clonal_fractions_with_purity,
     purity_log_prior,
 )
 from inscite_py.model import CappseqModel
@@ -336,17 +337,54 @@ def test_independent_fit_rejects_purity_hyperparameters():
         )
 
 
-def test_purity_hyperparameters_rejects_a_fixed_initial_timepoint():
-    """The structure's proportions include clone 0, which has no initial fraction
-    with purity."""
+def _fixed_fit(sim):
+    return CappseqModel(sim.capp_data, sim.structure).fit(
+        mode="dependent",
+        clone_first_appearance=sim.clonal_evolution.clone_first_appearance,
+        purity_hyperparameters=HYPERPARAMETERS,
+        fix_initial_timepoint=True,
+        n_restarts=1,
+        random_seed=0,
+    )
+
+
+def _tumour_proportions(structure) -> np.ndarray:
+    """The structure's proportions without clone 0, renormalised."""
+    proportions = np.asarray(
+        structure.data.obs["relative_proportions"], dtype=float
+    ).copy()
+    proportions[0] = 0.0
+    return proportions / proportions.sum()
+
+
+def test_fixed_initial_timepoint_with_purity_fixes_the_tumour_composition():
+    """With purity, fix_initial_timepoint fixes only the composition among tumour
+    clones: the structure's proportions without clone 0, renormalised. Clone 0's
+    proportion is the tissue's healthy fraction, not 1 - purity, so it's ignored."""
     sim = _simulation()
-    with pytest.raises(ValueError, match="fix_initial_timepoint"):
-        CappseqModel(sim.capp_data, sim.structure).fit(
-            mode="dependent",
-            clone_first_appearance=sim.clonal_evolution.clone_first_appearance,
-            purity_hyperparameters=HYPERPARAMETERS,
-            fix_initial_timepoint=True,
-        )
+
+    evolution, result = _fixed_fit(sim)
+
+    assert result.success, result.message
+    np.testing.assert_allclose(
+        evolution.initial_condition, _tumour_proportions(sim.structure), atol=1e-12
+    )
+
+
+def test_fixed_initial_timepoint_with_purity_fits_the_purity_at_time_0():
+    """Purity at 0 is a parameter: the fitted fractions at 0 are clone 0 = 1 - the
+    fitted purity, tumour clones = purity x the fixed composition."""
+    sim = _simulation()
+
+    evolution, _ = _fixed_fit(sim)
+
+    fractions = np.asarray(clonal_fractions_with_purity(evolution, TIMES))
+    purity_0 = float(evolution.purity[0])
+    assert fractions[0, 0] == pytest.approx(1.0 - purity_0, rel=1e-9)
+    np.testing.assert_allclose(
+        fractions[1:, 0], purity_0 * _tumour_proportions(sim.structure)[1:], rtol=1e-9
+    )
+    np.testing.assert_allclose(evolution.purity[0], TRUE_PURITY[0], atol=0.05)
 
 
 def test_purity_hyperparameters_needs_a_tumour_clone_at_the_first_time_point():
@@ -415,3 +453,68 @@ def test_simulation_without_purity_is_unchanged():
 def test_simulation_rejects_purity_of_the_wrong_length():
     with pytest.raises(ValueError, match="purity"):
         _simulation(purity=TRUE_PURITY[:4])
+
+
+# ---------------------------------------------------------------------------
+# Fractions at arbitrary times (for plotting and projection)
+# ---------------------------------------------------------------------------
+
+
+def _fitted_like(**fields) -> ClonalEvolution:
+    """A purity evolution as `fit` returns it: purity at the observed times plus the
+    hyperparameters it was fitted with."""
+    return _evolution(
+        purity=jnp.asarray(TRUE_PURITY),
+        purity_hyperparameters=HYPERPARAMETERS,
+        **fields,
+    )
+
+
+def test_predicted_fractions_at_the_observed_times_use_the_fitted_purity():
+    evolution = _fitted_like()
+
+    result = predict_clonal_fractions_with_purity(evolution, TIMES)
+
+    np.testing.assert_allclose(
+        result, clonal_fractions_with_purity(evolution, TIMES), rtol=1e-6
+    )
+
+
+def test_predicted_fractions_between_and_after_the_observed_times():
+    """Purity at new times is the GP forecast, at observed times (0 and 5 here) the
+    fitted purity; the tumour composition is the growth model without clone 0,
+    evaluated at the same times."""
+    evolution = _fitted_like()
+    times = np.array([0.0, 0.5, 2.5, 5.0, 6.5, 9.0])
+    purity = np.asarray(
+        forecast_purity(jnp.asarray(TRUE_PURITY), TIMES, times, HYPERPARAMETERS)
+    )
+    purity[[0, 3]] = TRUE_PURITY[[0, 5]]
+    without_clone_0 = _evolution(initial_condition=jnp.array([0.0, 0.1, 0.15, 0.05]))
+    composition = np.asarray(
+        predict_clonal_fractions_with_appearing_subclones(without_clone_0, times)
+    )[1:]
+
+    result = np.asarray(predict_clonal_fractions_with_purity(evolution, times))
+
+    np.testing.assert_allclose(result[0], 1.0 - purity, rtol=1e-6)
+    np.testing.assert_allclose(result[1:], purity * composition, rtol=1e-6)
+
+
+def test_predicted_fractions_need_the_purity_hyperparameters():
+    evolution = _evolution(purity=jnp.asarray(TRUE_PURITY))
+
+    with pytest.raises(ValueError, match="purity_hyperparameters"):
+        predict_clonal_fractions_with_purity(evolution, np.array([0.0, 6.5]))
+
+
+def test_predicted_fractions_need_the_observed_times():
+    evolution = ClonalEvolution(
+        relative_fitness=jnp.array([1.3, 0.8, 1.1]),
+        initial_condition=jnp.array([0.7, 0.1, 0.15, 0.05]),
+        purity=jnp.asarray(TRUE_PURITY),
+        purity_hyperparameters=HYPERPARAMETERS,
+    )
+
+    with pytest.raises(ValueError, match="pseudotime_points"):
+        predict_clonal_fractions_with_purity(evolution, np.array([0.0, 6.5]))
