@@ -64,13 +64,78 @@ configured) is where the two meet again — see "Fitting INSCITE" below.
 B-SCITE: INSCITE's own tree search on `single_cell.h5ad` + `cappseq_data.h5ad`, then
 the dependent fit with tumour purity — see "INSCITE tree search" below.
 
-List the libraries to convert and MONDRIAN's `output_directory` in `config/config.yaml`, then:
+## Running the pipeline
+
+All commands run from `workflow/`.
+
+**1. Configure.** List the libraries in a config file (`samples`, with
+`cappseq_patient` for the CAPP-seq-dependent rules) and set MONDRIAN's and CAPP-seq's
+directories. `config/config.yaml` is the default; for another file, pass
+`--configfile` instead of editing the Snakefile's `configfile:` line. `--configfile`
+(like `--config` and `--allowed-rules`) takes several values, so put targets *before*
+it, or end the options with `--`:
 
 ```bash
-cd workflow
-pixi run -e workflow snakemake --cores 4 -n   # dry run
-pixi run -e workflow snakemake --cores 4
+pixi run -e workflow snakemake -n <targets> --configfile config/<file>.yaml
+pixi run -e workflow snakemake -n --configfile config/<file>.yaml -- <targets>
 ```
+
+A target's patient/sample/library must match a `samples` entry of the loaded config
+exactly; otherwise rules that look the sample up (e.g. `preprocess_cappseq`) fail
+with a `KeyError`.
+
+**2. Choose a run ID (tree search only).** Every INSCITE tree-search run writes to
+`results/<patient>/<sample>/<library>/inscite_tree/<run_id>/`, so runs never
+overwrite each other. Use a new ID per run, e.g. the date plus a letter
+(`2026-12-22a`). Name it in the target path, or pass `--config run_id=…`; `rule all`
+refuses to run without it. Reusing an ID doesn't start a new run: Snakemake keeps
+the existing outputs.
+
+**3. Commit, then dry-run.** Commit the code and config first: the run's
+`run_info.json` records the commit HEAD points to and whether tracked files had
+uncommitted changes, so a committed state is what makes a result traceable. Then
+check what would run:
+
+```bash
+# everything in the config (B-SCITE path, INSCITE fits, tree search for run_id)
+pixi run -e workflow snakemake -n --config run_id=2026-12-22a
+
+# only the tree search for one library
+pixi run -e workflow snakemake -n \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/fish.png \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/clonal_tree.png
+```
+
+Check each job's "reason" line: if a rule you didn't expect reruns (e.g.
+`preprocess_cappseq` after its script changed), decide whether that is wanted before
+running.
+
+**4. Run on the cluster.** Don't run on a login node. Either submit one job that runs
+the whole pipeline, with enough cores for the 4 chains in parallel and enough time
+for the longest chain plus the fit:
+
+```bash
+sbatch --cpus-per-task=4 --time=50:00:00 --wrap="pixi run -e workflow snakemake --cores 4 \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/fish.png \
+    results/<patient>/<sample>/<library>/inscite_tree/2026-12-22a/clonal_tree.png"
+```
+
+or let Snakemake submit every job separately with the SLURM executor (in the
+`workflow` environment); each chain job then asks for its own `runtime`
+(`inscite_tree_search_params.runtime_minutes`, 48 h by default):
+
+```bash
+pixi run -e workflow snakemake --executor slurm --jobs 8 --config run_id=2026-12-22a
+```
+
+With the executor, Snakemake itself must stay alive for the whole run (start it in
+`tmux`/`screen`, or inside a small long-running `sbatch` job).
+
+**5. Record the run.** Outputs are listed above; for the tree search, look first at
+each chain's best score in `inscite_tree/<run_id>/chain_*/summary.json`: chains whose
+best scores differ by much more than a few log units haven't found the same mode.
+Note the run ID, what changed against the previous run and the result in a lab
+journal.
 
 The `workflow` pixi environment (see `pyproject.toml`) has Snakemake, the SLURM executor
 plugin, and INSCITE's dependencies, so `--use-conda` isn't needed; outside pixi,

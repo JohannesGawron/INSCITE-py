@@ -50,16 +50,34 @@ def prepare_data(
     """Both data sets over one variant set: the union of their variants, minus the
     variants that can't be dated.
 
+    The single cells are the sample at time 0. If the CAPP-seq data have no sample
+    at 0, an empty (zero-depth) time point is added there, so the models still
+    evaluate time 0 (dating, start of the growth model) without CAPP-seq data.
+
     Returns:
         `(single_cell_data, capp_data, variant_names, dropped)`: both data sets over
         `variant_names` in the same order, and the dropped (undatable) variants.
 
     Raises:
-        ValueError: if no variant can be dated.
+        ValueError: if no variant can be dated, or a CAPP-seq sample lies before 0
+            (before the single cells).
     """
     from inscite_py.tree_structure import variant_first_appearance
-    from inscite_py.types import _restricted, reconcile_variants
+    from inscite_py.types import _OBS_PSEUDOTIME_COL, _restricted, reconcile_variants
 
+    times = capp_data.data.obs[_OBS_PSEUDOTIME_COL].to_numpy(dtype=float)
+    if np.any(times < 0):
+        raise ValueError(
+            f"CAPP-seq time points {sorted(times[times < 0].tolist())} lie before the "
+            "single-cell sample (time 0); the single cells must be the first sample."
+        )
+    if not np.any(times == 0):
+        logger.warning(
+            "No CAPP-seq sample at time 0 (the single-cell sample): adding an empty "
+            "time point there; the initial tumour composition is then fixed from the "
+            "single cells."
+        )
+        capp_data = capp_data.with_empty_time_point(0.0)
     capp, sc = reconcile_variants(capp_data, single_cell_data)
     names = tuple(capp.variant_names)
     dates = variant_first_appearance(capp, sc, names)
@@ -124,6 +142,59 @@ def evolution_to_json(evolution: "ClonalEvolution") -> dict[str, Any]:
             "mean_purity": hyperparameters.mean_purity,
         },
     }
+
+
+def attachment_proportions(
+    single_cell_data: "SingleCellData",
+    capp_data: "CappseqData",
+    tree: "Tree",
+    *,
+    error_rate: float,
+    concentration: float,
+    dropout_rate: float,
+    background_rate: float,
+    pseudo_count: float = 0.5,
+) -> np.ndarray:
+    """Clone proportions in the single-cell sample: each clone's posterior-mean
+    number of attached cells, under the attachment prior the tree search uses (only
+    clones present at time 0), plus `pseudo_count` cells for every clone present at
+    0, normalised. Clones not present at 0 get 0; a present clone without cells
+    keeps a small proportion, so the growth model can still grow it.
+
+    Args:
+        single_cell_data, capp_data: As returned by `prepare_data`.
+        tree: A tree over `prepare_data`'s variant names.
+
+    Returns:
+        (n_nodes,) proportions summing to 1; entry 0 is the root (healthy cells).
+    """
+    from inscite_py.model import SingleCellModel
+    from inscite_py.sc_likelihood import ReadCountLikelihood
+    from inscite_py.tree_structure import (
+        clone_first_appearance,
+        variant_first_appearance,
+    )
+
+    names = tree.variant_names
+    likelihood = ReadCountLikelihood(
+        single_cell_data,
+        variant_names=names,
+        error_rate=error_rate,
+        concentration=concentration,
+        dropout_rate=dropout_rate,
+        background_rate=background_rate,
+    )
+    masked = SingleCellModel(
+        single_cell_data, likelihood
+    )._present_at_time_zero_likelihood(capp_data, names)
+    present = (
+        clone_first_appearance(
+            tree, variant_first_appearance(capp_data, single_cell_data, names)
+        )
+        == 0
+    )
+    counts = masked.attachment_posterior(tree).sum(axis=0) + pseudo_count * present
+    return counts / counts.sum()
 
 
 def _load(single_cell_path, cappseq_data_path):
@@ -232,6 +303,10 @@ def fit_best(
     length_scale: float,
     amplitude: float,
     mean_purity: float,
+    error_rate: float,
+    concentration: float,
+    dropout_rate: float,
+    background_rate: float,
     n_restarts: int,
     random_seed: int,
     prediction_horizon: float,
@@ -240,7 +315,13 @@ def fit_best(
     summary_path: str | Path,
 ) -> None:
     """The dependent fit with purity on the best chain's tree; see the module
-    docstring. Ties between chains go to the lowest chain index."""
+    docstring. Ties between chains go to the lowest chain index.
+
+    Without a CAPP-seq sample at time 0 (`prepare_data` then added an empty one),
+    the initial tumour composition is fixed from the single cells
+    (`attachment_proportions`; `fix_initial_timepoint`); the purity at 0 is still
+    fitted. With a sample at 0 the initial composition is free.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -248,7 +329,12 @@ def fit_best(
 
     from inscite_py.model import CappseqModel
     from inscite_py.tree_structure import TreeToStructure
-    from inscite_py.types import PurityHyperparameters
+    from inscite_py.types import (
+        _LAYER_TOTAL_ALLELES,
+        _OBS_PSEUDOTIME_COL,
+        ClonalStructure,
+        PurityHyperparameters,
+    )
 
     if len(tree_paths) != len(chain_summary_paths) or not tree_paths:
         raise ValueError(
@@ -270,11 +356,27 @@ def fit_best(
         length_scale=length_scale, amplitude=amplitude, mean_purity=mean_purity
     )
     structure = TreeToStructure(capp)(tree)
+    times = capp.data.obs[_OBS_PSEUDOTIME_COL].to_numpy(dtype=float)
+    depth_at_0 = np.asarray(capp.data.layers[_LAYER_TOTAL_ALLELES])[times == 0]
+    fix_initial = bool(depth_at_0.sum() == 0)
+    if fix_initial:
+        adata = structure.data.copy()
+        adata.obs["relative_proportions"] = attachment_proportions(
+            sc,
+            capp,
+            tree,
+            error_rate=error_rate,
+            concentration=concentration,
+            dropout_rate=dropout_rate,
+            background_rate=background_rate,
+        )
+        structure = ClonalStructure(adata)
     model = CappseqModel(capp, structure, single_cell_data=sc)
     evolution, result = model.fit(
         mode="dependent",
         tree=tree,
         purity_hyperparameters=hyperparameters,
+        fix_initial_timepoint=fix_initial,
         n_restarts=n_restarts,
         random_seed=random_seed,
     )
@@ -292,6 +394,7 @@ def fit_best(
         "best_chain": best,
         "chain_best_log_posteriors": scores,
         "tree": tree_to_json(tree),
+        "initial_condition_fixed": fix_initial,
         "objective": float(result.fun),
         "success": bool(result.success),
         "message": str(result.message),
@@ -431,6 +534,10 @@ if "snakemake" in globals():  # run via Snakemake's `script:` directive
             length_scale=smk.params.length_scale,
             amplitude=smk.params.amplitude,
             mean_purity=smk.params.mean_purity,
+            error_rate=smk.params.error_rate,
+            concentration=smk.params.concentration,
+            dropout_rate=smk.params.dropout_rate,
+            background_rate=smk.params.background_rate,
             n_restarts=smk.params.n_restarts,
             random_seed=smk.params.random_seed,
             prediction_horizon=smk.params.prediction_horizon,

@@ -733,7 +733,11 @@ class CappseqModel:
                 `growth.purity_log_prior`). Clone 0 then has ``1 - purity`` and no
                 dynamics; the fitness reference (fitness 1) is the lowest-numbered
                 tumour clone present at the first time point, so `relative_fitness`
-                is relative to that clone. Not with `fix_initial_timepoint`.
+                is relative to that clone. With `fix_initial_timepoint`, only the
+                composition among tumour clones is fixed: `structure`'s proportions
+                without clone 0, renormalised (clone 0's proportion is the tissue's
+                healthy fraction, not ``1 - purity``); the purity at the first time
+                point is still fitted.
 
         Returns:
             A `(clonal_evolution, optimize_result)` pair: the fitted parameters as a
@@ -745,9 +749,10 @@ class CappseqModel:
         Raises:
             ValueError: if `mode` is neither `"independent"` nor `"dependent"`; if
                 `clone_first_appearance`, `tree` or `purity_hyperparameters` is passed
-                with `mode="independent"`; if `purity_hyperparameters` is passed with
-                `fix_initial_timepoint`, or no tumour clone is present at the first
-                time point;
+                with `mode="independent"`; if `purity_hyperparameters` is passed and
+                no tumour clone is present at the first time point, or, with
+                `fix_initial_timepoint`, `structure` gives the tumour clones no
+                proportion;
                 if both are passed; if `tree` is passed without `single_cell_data`; if
                 a tree variant is unsupported by data; or if the dates are invalid
                 (see above).
@@ -893,7 +898,9 @@ class CappseqModel:
         Args:
             fix_initial_timepoint: If True, `initial_condition` is fixed at `structure`'s
                 own `relative_proportions` and only `relative_fitness` is optimized. If
-                False, both are free parameters. Not with `purity_hyperparameters`.
+                False, both are free parameters. With `purity_hyperparameters`, only
+                the tumour clones' composition is fixed (clone 0 set to 0,
+                renormalised); the purity stays free.
             clone_first_appearance: Fixed (not fit) per-clone first-appearance pseudotimes,
                 normally from `tree_structure.clone_first_appearance`.
             n_restarts: Number of random restarts (see `_optimize_parameters`).
@@ -904,8 +911,9 @@ class CappseqModel:
             A `(clonal_evolution, optimize_result)` pair, as documented on `fit`.
 
         Raises:
-            ValueError: with `purity_hyperparameters`, if `fix_initial_timepoint` is
-                set or no tumour clone is present at the first time point.
+            ValueError: with `purity_hyperparameters`, if no tumour clone is present
+                at the first time point, or, with `fix_initial_timepoint`, the
+                structure gives the tumour clones no proportion.
         """
         n_clones = self.structure.n_clones
         pseudotimes = jnp.asarray(
@@ -917,12 +925,6 @@ class CappseqModel:
         n_fitness = n_clones - 1
         with_purity = purity_hyperparameters is not None
         if with_purity:
-            if fix_initial_timepoint:
-                raise ValueError(
-                    "purity_hyperparameters can't be combined with "
-                    "fix_initial_timepoint: the structure's proportions include clone "
-                    "0, which has no initial fraction with purity."
-                )
             tumour_founders = np.flatnonzero(appearance[1:] == appearance.min()) + 1
             if len(tumour_founders) == 0:
                 raise ValueError(
@@ -946,13 +948,25 @@ class CappseqModel:
         purity_start = seeds_start + len(appearing)
         # Fixed initial_condition: structure's own relative_proportions, same convention
         # as _fit_independent's fixed t0.
-        fixed_ic = (
-            jnp.asarray(
-                self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy()
+        fixed_ic = None
+        if fix_initial_timepoint:
+            proportions = np.asarray(
+                self.structure.data.obs[_OBS_RELATIVE_PROPORTION_COL].to_numpy(),
+                dtype=float,
             )
-            if fix_initial_timepoint
-            else None
-        )
+            if with_purity:
+                # Only the tumour composition: clone 0's proportion is the tissue's
+                # healthy fraction, not 1 - purity, which stays a parameter.
+                proportions = proportions.copy()
+                proportions[0] = 0.0
+                total = proportions.sum()
+                if not total > 0:
+                    raise ValueError(
+                        "fix_initial_timepoint with purity_hyperparameters: the "
+                        "structure gives the tumour clones no proportion."
+                    )
+                proportions = proportions / total
+            fixed_ic = jnp.asarray(proportions)
 
         def evolution_of(params: jnp.ndarray, **extra) -> ClonalEvolution:
             """The flat optimizer ``params`` as a `ClonalEvolution`."""

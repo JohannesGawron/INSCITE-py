@@ -1285,3 +1285,74 @@ def test_reconcile_variants_rejects_variant_sets_without_a_shared_variant(make_o
 def test_reconcile_variants_rejects_other_kinds_of_data():
     with pytest.raises(TypeError, match="SingleCellData or ClonalStructure"):
         reconcile_variants(_capp_over([V_CHR1_100]), _capp_over([V_CHR1_100]))
+
+
+# ---------------------------------------------------------------------------
+# CappseqData.with_empty_time_point: a time point without CAPP-seq data (zero depth),
+# e.g. the single-cell sample's time when no plasma was drawn then.
+# ---------------------------------------------------------------------------
+
+
+def _capp_at(times: list[float]) -> CappseqData:
+    total = pd.DataFrame(
+        {
+            "pseudotime_points": times,
+            "chr1:100:C/T": [50 + i for i in range(len(times))],
+            "chr1:200:A/G": [40 + i for i in range(len(times))],
+        }
+    )
+    variant = pd.DataFrame(
+        {
+            "pseudotime_points": times,
+            "chr1:100:C/T": [5 + i for i in range(len(times))],
+            "chr1:200:A/G": [i for i in range(len(times))],
+        }
+    )
+    return CappseqData.from_matrices(total_alleles=total, variant_alleles=variant)
+
+
+def _times(data: CappseqData) -> list[float]:
+    return data.data.obs["pseudotime_points"].astype(float).tolist()
+
+
+def test_with_empty_time_point_adds_a_zero_depth_row_in_time_order():
+    data = _capp_at([4.0, 7.0])
+
+    result = data.with_empty_time_point(0.0)
+
+    assert _times(result) == [0.0, 4.0, 7.0]
+    np.testing.assert_array_equal(
+        np.asarray(result.data.layers["total_alleles"]), [[0, 0], [50, 40], [51, 41]]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(result.data.layers["variant_alleles"]), [[0, 0], [5, 0], [6, 1]]
+    )
+    assert list(result.variant_names) == list(data.variant_names)
+
+
+def test_with_empty_time_point_inserts_between_existing_time_points():
+    result = _capp_at([0.0, 7.0]).with_empty_time_point(4.0)
+
+    assert _times(result) == [0.0, 4.0, 7.0]
+    np.testing.assert_array_equal(
+        np.asarray(result.data.layers["total_alleles"])[1], [0, 0]
+    )
+
+
+def test_with_empty_time_point_leaves_the_original_unchanged():
+    data = _capp_at([4.0, 7.0])
+
+    data.with_empty_time_point(0.0)
+
+    assert _times(data) == [4.0, 7.0]
+
+
+def test_with_empty_time_point_gives_the_new_row_a_unique_name():
+    result = _capp_at([4.0, 7.0]).with_empty_time_point(0.0)
+
+    assert result.data.obs_names.is_unique
+
+
+def test_with_empty_time_point_rejects_an_existing_time_point():
+    with pytest.raises(ValueError, match="already"):
+        _capp_at([0.0, 7.0]).with_empty_time_point(0.0)

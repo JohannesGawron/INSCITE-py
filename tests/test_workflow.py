@@ -2253,6 +2253,7 @@ def _fit_best(tmp_path, sc_path, capp_path, chains):
         tree_paths=[tree for tree, _ in chains],
         chain_summary_paths=[summary for _, summary in chains],
         **_PURITY,
+        **_SITE,
         n_restarts=1,
         random_seed=0,
         prediction_horizon=2.0,
@@ -2491,3 +2492,180 @@ def test_run_info_raises_outside_a_git_repository(tmp_path):
 
     with pytest.raises(ValueError, match="git"):
         _write_run_info(tmp_path, not_a_repo)
+
+
+# ---------------------------------------------------------------------------
+# The single-cell sample is at time 0. Without a CAPP-seq sample at 0, prepare_data
+# adds an empty (zero-depth) time point there: the model then still evaluates time 0
+# (dating, start of the growth model, purity from the GP prior) without data.
+# ---------------------------------------------------------------------------
+
+
+def _without_first_time_point(capp):
+    """CAPP-seq data without its time-0 sample (the first row)."""
+    return CappseqData(capp.data[1:].copy())
+
+
+def test_prepare_data_adds_an_empty_time_point_at_0_when_missing(caplog):
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+
+    _, capp_out, _, _ = tree_search.prepare_data(sim.scDNA_data, capp)
+
+    times = capp_out.data.obs["pseudotime_points"].astype(float).tolist()
+    assert times == [0.0, 1.0, 2.0]
+    assert np.asarray(capp_out.data.layers["total_alleles"])[0].sum() == 0
+    assert "time 0" in caplog.text
+
+
+def test_prepare_data_keeps_a_measured_time_point_at_0():
+    sim = _tree_search_simulation()
+
+    _, capp_out, _, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+
+    times = capp_out.data.obs["pseudotime_points"].astype(float).tolist()
+    assert times == [0.0, 1.0, 2.0]
+    assert np.asarray(capp_out.data.layers["total_alleles"])[0].sum() > 0
+
+
+def test_prepare_data_rejects_capp_seq_samples_before_the_single_cells():
+    sim = _tree_search_simulation()
+    adata = sim.capp_data.data.copy()
+    adata.obs["pseudotime_points"] = adata.obs["pseudotime_points"].astype(float) - 1.0
+
+    with pytest.raises(ValueError, match="before"):
+        tree_search.prepare_data(sim.scDNA_data, CappseqData(adata))
+
+
+def test_search_and_fit_without_a_capp_seq_sample_at_0(tmp_path):
+    """The whole path on data whose first CAPP-seq sample is at time 1: the fit has
+    a purity for time 0 as well."""
+    import json
+
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, capp)
+    paths = _run_chain(tmp_path, sc_path, capp_path, seed=1, name="chain_0")
+
+    out = _fit_best(
+        tmp_path, sc_path, capp_path, [(paths["tree_path"], paths["summary_path"])]
+    )
+
+    evolution = json.loads(out["evolution_path"].read_text())
+    assert evolution["pseudotime_points"] == pytest.approx([0.0, 1.0, 2.0])
+    assert len(evolution["purity"]) == 3
+    assert out["fish_plot_path"].exists()
+
+
+# ---------------------------------------------------------------------------
+# Without a CAPP-seq sample at 0, the initial tumour composition is fixed from the
+# single cells: each clone's posterior-mean number of attached cells (under the
+# attachment prior the search used: only clones present at 0), plus 0.5 per clone
+# present at 0, normalised.
+# ---------------------------------------------------------------------------
+
+
+def _masked_likelihood(sc, capp, names):
+    from inscite_py.model import SingleCellModel
+    from inscite_py.sc_likelihood import ReadCountLikelihood
+
+    model = SingleCellModel(sc, ReadCountLikelihood(sc, variant_names=names, **_SITE))
+    return model._present_at_time_zero_likelihood(capp, names)
+
+
+def _true_tree_over(sim, names):
+    return tree_search.tree_from_json(
+        {
+            "parent": sim.tree.parent.tolist(),
+            "mutation_node": [
+                int(sim.tree.mutation_node[sim.tree.variant_names.index(n)])
+                for n in names
+            ],
+            "variant_names": list(names),
+        }
+    )
+
+
+def test_attachment_proportions_are_posterior_mean_counts_plus_a_pseudo_count():
+    from inscite_py.tree_structure import (
+        clone_first_appearance,
+        variant_first_appearance,
+    )
+
+    sim = _tree_search_simulation()
+    sc, capp, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    tree = _true_tree_over(sim, names)
+    posterior = _masked_likelihood(sc, capp, names).attachment_posterior(tree)
+    present = (
+        clone_first_appearance(tree, variant_first_appearance(capp, sc, names)) == 0
+    )
+    counts = posterior.sum(axis=0) + 0.5 * present
+    expected = counts / counts.sum()
+
+    result = tree_search.attachment_proportions(sc, capp, tree, **_SITE)
+
+    np.testing.assert_allclose(result, expected, rtol=1e-12)
+    assert np.all(result[~present] == 0.0)
+    assert np.all(result[present] > 0.0)
+
+
+def test_attachment_proportions_keep_a_present_clone_without_cells_above_0():
+    """A clone present at 0 that no cell attaches to still gets 0.5 cells."""
+    from inscite_py.tree_structure import (
+        clone_first_appearance,
+        variant_first_appearance,
+    )
+
+    sim = _tree_search_simulation()
+    sc, capp, names, _ = tree_search.prepare_data(sim.scDNA_data, sim.capp_data)
+    tree = _true_tree_over(sim, names)
+    present = (
+        clone_first_appearance(tree, variant_first_appearance(capp, sc, names)) == 0
+    )
+    n_cells = sc.data.n_obs
+
+    result = tree_search.attachment_proportions(sc, capp, tree, **_SITE)
+
+    floor = 0.5 / (n_cells + 0.5 * present.sum())
+    assert np.all(result[present] >= floor * (1 - 1e-12))
+
+
+def _fit_on_chain(tmp_path, sim, capp):
+    import json
+
+    sc_path, capp_path = _write_inputs(tmp_path, sim.scDNA_data, capp)
+    paths = _run_chain(tmp_path, sc_path, capp_path, seed=1, name="chain_0")
+    out = _fit_best(
+        tmp_path, sc_path, capp_path, [(paths["tree_path"], paths["summary_path"])]
+    )
+    tree = tree_search.tree_from_json(json.loads(paths["tree_path"].read_text()))
+    return (
+        tree,
+        json.loads(out["evolution_path"].read_text()),
+        json.loads(out["summary_path"].read_text()),
+    )
+
+
+def test_fit_best_fixes_the_initial_composition_without_a_capp_seq_sample_at_0(
+    tmp_path,
+):
+    sim = _tree_search_simulation()
+    capp = _without_first_time_point(sim.capp_data)
+    sc, capp_prepared, _, _ = tree_search.prepare_data(sim.scDNA_data, capp)
+
+    tree, evolution, summary = _fit_on_chain(tmp_path, sim, capp)
+
+    proportions = tree_search.attachment_proportions(sc, capp_prepared, tree, **_SITE)
+    tumour = proportions.copy()
+    tumour[0] = 0.0
+    tumour /= tumour.sum()
+    assert summary["initial_condition_fixed"] is True
+    np.testing.assert_allclose(evolution["initial_condition"], tumour, atol=1e-9)
+
+
+def test_fit_best_leaves_the_initial_composition_free_with_a_sample_at_0(tmp_path):
+    sim = _tree_search_simulation()
+
+    _, _, summary = _fit_on_chain(tmp_path, sim, sim.capp_data)
+
+    assert summary["initial_condition_fixed"] is False
